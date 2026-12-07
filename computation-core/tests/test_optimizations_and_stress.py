@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -12,6 +13,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import quote
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -39,6 +41,7 @@ from g2a_core.schemas import (
 )
 from g2a_core.sqlite_memory import SQLiteCompanionStore
 from g2a_core.ssrf import validate_outbound_url_against_ssrf
+from g2a_core.workbench import _read_dashboard_csrf
 from g2a_origin.demo_host import build_spatial_demo_sdk
 from g2a_origin.origin_sdk import (
     ActiveMethodGrant as OrigGrant,
@@ -367,6 +370,7 @@ class TestOptimizationsAndStress(unittest.TestCase):
                         "-outbound-relay", relay_url,
                         "-hub-id", "hub-hol",
                         "-relay-token", "tok-relay-hol",
+                        "-core-tokens", "core-hol=core-hol",
                         "-print-ports-json",
                     ],
                     stdout=subprocess.PIPE,
@@ -375,7 +379,11 @@ class TestOptimizationsAndStress(unittest.TestCase):
                 )
                 try:
                     assert hub_proc.stdout is not None
-                    ports = json.loads(hub_proc.stdout.readline().strip())
+                    startup_line = hub_proc.stdout.readline().strip()
+                    if not startup_line:
+                        startup_error = hub_proc.stderr.read() if hub_proc.stderr else ""
+                        self.fail(f"Hub NAT startup failed: {startup_error}")
+                    ports = json.loads(startup_line)
                     origin_url = f"http://{ports['origin_addr']}"
                     end_wait = time.time() + 4.0
                     while time.time() < end_wait and not relay.is_hub_connected("hub-hol"):
@@ -786,9 +794,9 @@ class TestOptimizationsAndStress(unittest.TestCase):
                 c_sse.close()
 
             deadline = time.time() + 1.0
-            while time.time() < deadline and "sess-clean-1" in relay._sse_subscribers:
+            while time.time() < deadline and ("h1", "sess-clean-1") in relay._sse_subscribers:
                 time.sleep(0.02)
-            self.assertNotIn("sess-clean-1", relay._sse_subscribers)
+            self.assertNotIn(("h1", "sess-clean-1"), relay._sse_subscribers)
         finally:
             relay.stop()
 
@@ -873,11 +881,18 @@ class TestOptimizationsAndStress(unittest.TestCase):
         # 3. Verify Godot 4 addon & demo_project mirror stay byte-for-byte identical + Unity UPM static registry
         addon_dir = os.path.join(ROOT_DIR, "interaction-origin", "gdscript", "addons", "g2a_origin")
         mirror_dir = os.path.join(ROOT_DIR, "interaction-origin", "gdscript", "demo_project", "addons", "g2a_origin")
-        addon_files = sorted(os.listdir(addon_dir))
-        self.assertEqual(addon_files, sorted(os.listdir(mirror_dir)))
-        for fn in addon_files:
-            with open(os.path.join(addon_dir, fn), "rb") as fa, open(os.path.join(mirror_dir, fn), "rb") as fm:
-                self.assertEqual(fa.read(), fm.read(), f"Godot addon mirror drift in {fn}")
+        def published_sources(directory: str) -> dict[str, str]:
+            root = Path(directory)
+            return {
+                path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in root.rglob("*")
+                if path.is_file() and path.suffix in (".gd", ".cfg")
+            }
+
+        addon_sources = published_sources(addon_dir)
+        mirror_sources = published_sources(mirror_dir)
+        self.assertTrue(addon_sources)
+        self.assertEqual(addon_sources, mirror_sources, "Godot published addon source mirror drift")
 
         unity_bridge_path = os.path.join(
             ROOT_DIR,
@@ -1144,6 +1159,7 @@ class TestOptimizationsAndStress(unittest.TestCase):
                         "-outbound-relay", relay_url,
                         "-hub-id", "hub-w15-home",
                         "-relay-token", "w15-rel-tok",
+                        "-core-tokens", "core-legit-1=core-legit-1,attacker-other-core=attacker-other-core",
                         "-print-ports-json",
                     ],
                     stdout=subprocess.PIPE,
@@ -1152,7 +1168,11 @@ class TestOptimizationsAndStress(unittest.TestCase):
                 )
                 try:
                     assert hub_proc.stdout is not None
-                    ports = json.loads(hub_proc.stdout.readline().strip())
+                    startup_line = hub_proc.stdout.readline().strip()
+                    if not startup_line:
+                        startup_error = hub_proc.stderr.read() if hub_proc.stderr else ""
+                        self.fail(f"Hub NAT startup failed: {startup_error}")
+                    ports = json.loads(startup_line)
                     deadline = time.time() + 4.0
                     while time.time() < deadline and not relay.is_hub_connected("hub-w15-home"):
                         time.sleep(0.03)
@@ -1193,6 +1213,15 @@ class TestOptimizationsAndStress(unittest.TestCase):
                             self.assertEqual(r_unauth.status, 401)
                             self.assertEqual(r_unauth.getheader("Connection"), "keep-alive")
 
+                            # Unknown tokens are unauthenticated; a valid token for another principal is forbidden.
+                            c_unauth.request(
+                                "GET",
+                                f"/hubs/hub-w15-home/g2a/v1/core/events?session_id={sid}",
+                                headers={"Authorization": "Bearer unregistered-token"},
+                            )
+                            r_invalid = c_unauth.getresponse()
+                            _ = r_invalid.read()
+                            self.assertEqual(r_invalid.status, 401)
                             # Reuse SAME Keep-Alive socket with wrong Core principal token -> 403 permission_denied!
                             c_unauth.request(
                                 "GET",
@@ -1249,9 +1278,9 @@ class TestOptimizationsAndStress(unittest.TestCase):
                         orig.report_player_command("first relay event")
                         orig.report_player_command("second relay event")
                         deadline = time.time() + 3.0
-                        while time.time() < deadline and len(relay._event_history.get(sid, [])) < 2:
+                        while time.time() < deadline and len(relay._event_history.get(("hub-w15-home", sid), [])) < 2:
                             time.sleep(0.02)
-                        hist = relay._event_history[sid]
+                        hist = relay._event_history[("hub-w15-home", sid)]
                         self.assertGreaterEqual(len(hist), 2)
                         first_ev_id = hist[-2]["event_id"]
                         second_ev_id = hist[-1]["event_id"]
@@ -1909,6 +1938,7 @@ class TestOptimizationsAndStress(unittest.TestCase):
                 while time.time() < deadline and not os.path.exists(runtime_path):
                     time.sleep(0.02)
                 consent_url = discover_local_hub_manifest(runtime_file=runtime_path)["dashboard_url"].rstrip("/")
+                consent_csrf = _read_dashboard_csrf(no_proxy, consent_url)
 
                 world = {"near_altar": False, "altar_cleansed": False, "seal_detonated": False}
 
@@ -2057,7 +2087,7 @@ class TestOptimizationsAndStress(unittest.TestCase):
                                                 }
                                             ).encode("utf-8"),
                                             method="POST",
-                                            headers={"Content-Type": "application/json"},
+                                            headers={"Content-Type": "application/json", "X-G2A-CSRF": consent_csrf},
                                         )
                                         with no_proxy.open(d_req, timeout=2.0):
                                             pass
@@ -2121,6 +2151,7 @@ class TestOptimizationsAndStress(unittest.TestCase):
                         "-outbound-relay", relay_url,
                         "-hub-id", "hub-w22-ws",
                         "-relay-token", "w22-rel-tok",
+                        "-core-tokens", "core-w22-ws=core-w22-ws",
                         "-print-ports-json",
                     ],
                     stdout=subprocess.PIPE,
@@ -2131,7 +2162,11 @@ class TestOptimizationsAndStress(unittest.TestCase):
                 orig = None
                 try:
                     assert hub_proc_1.stdout is not None
-                    ports_1 = json.loads(hub_proc_1.stdout.readline().strip())
+                    startup_line = hub_proc_1.stdout.readline().strip()
+                    if not startup_line:
+                        startup_error = hub_proc_1.stderr.read() if hub_proc_1.stderr else ""
+                        self.fail(f"Hub NAT startup failed: {startup_error}")
+                    ports_1 = json.loads(startup_line)
                     origin_addr = ports_1["origin_addr"]
 
                     deadline = time.time() + 4.0

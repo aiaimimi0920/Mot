@@ -3,7 +3,10 @@ extends RefCounted
 ## RFC 8785 (JCS) Canonical JSON & Domain-Separated SHA-256 Utility for Godot 4.x (G2A V0.0.1).
 
 static func compute_sha256(domain_tag: String, value: Variant) -> String:
-	var canon_utf8 := canonicalize(value).to_utf8_buffer()
+	var canonical := canonicalize(value)
+	if canonical == "":
+		return ""
+	var canon_utf8 := canonical.to_utf8_buffer()
 	var ctx := HashingContext.new()
 	ctx.start(HashingContext.HASH_SHA256)
 	ctx.update(domain_tag.to_utf8_buffer())
@@ -12,6 +15,12 @@ static func compute_sha256(domain_tag: String, value: Variant) -> String:
 	return "sha256:" + ctx.finish().hex_encode()
 
 static func canonicalize(val: Variant) -> String:
+	# Assertions are disabled in release exports; invalid input must fail closed there too.
+	if not G2AStrictJson.is_json_value(val):
+		return ""
+	return _canonicalize(val)
+
+static func _canonicalize(val: Variant) -> String:
 	match typeof(val):
 		TYPE_NIL:
 			return "null"
@@ -21,29 +30,27 @@ static func canonicalize(val: Variant) -> String:
 			return str(val)
 		TYPE_FLOAT:
 			var f: float = val
-			assert(not is_nan(f) and not is_inf(f), "G2A strict JSON forbids NaN/Infinity")
 			if f == 0.0:
 				return "0"
-			if is_equal_approx(f, trunc(f)) and abs(f) <= 9007199254740991.0:
+			if f == floor(f) and abs(f) <= 9007199254740991.0:
 				return str(int(f))
-			return JSON.stringify(f)
+			return G2AJcsNumber.format_float(f)
 		TYPE_STRING, TYPE_STRING_NAME:
 			return _escape_string(str(val))
 		TYPE_ARRAY:
 			var parts: PackedStringArray = []
 			for item in val:
-				parts.append(canonicalize(item))
+				parts.append(_canonicalize(item))
 			return "[" + ",".join(parts) + "]"
 		TYPE_DICTIONARY:
 			var keys: Array = val.keys()
 			keys.sort_custom(_less_utf16)
 			var kv_parts: PackedStringArray = []
 			for k in keys:
-				kv_parts.append(_escape_string(str(k)) + ":" + canonicalize(val[k]))
+				kv_parts.append(_escape_string(str(k)) + ":" + _canonicalize(val[k]))
 			return "{" + ",".join(kv_parts) + "}"
 		_:
-			push_error("Unsupported Variant in G2AJcs: %s" % str(val))
-			return "null"
+			return ""
 
 static func _less_utf16(a: Variant, b: Variant) -> bool:
 	var sa := str(a)

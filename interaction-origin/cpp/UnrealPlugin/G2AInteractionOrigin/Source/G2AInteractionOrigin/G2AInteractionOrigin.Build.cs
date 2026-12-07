@@ -7,8 +7,11 @@ public class G2AInteractionOrigin : ModuleRules
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         CppStandard = CppStandardVersion.Cpp17;
+        bEnableExceptions = true;
 
-        PublicIncludePaths.Add(Path.Combine(ModuleDirectory, "..", "..", "..", "include"));
+        string EmbeddedHeaders = Path.Combine(ModuleDirectory, "ThirdParty", "include");
+        string RepositoryHeaders = Path.GetFullPath(Path.Combine(ModuleDirectory, "..", "..", "..", "..", "include"));
+        PublicIncludePaths.Add(Directory.Exists(EmbeddedHeaders) ? EmbeddedHeaders : RepositoryHeaders);
 
         PublicDependencyModuleNames.AddRange(new string[]
         {

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"reflect"
 	"sort"
@@ -316,9 +315,7 @@ func (s *strictScanner) scanNumber() error {
 		return ErrInvalidJSON
 	}
 
-	hasExpOrFrac := false
 	if s.pos < len(s.b) && s.b[s.pos] == '.' {
-		hasExpOrFrac = true
 		s.pos++
 		if s.pos >= len(s.b) || s.b[s.pos] < '0' || s.b[s.pos] > '9' {
 			return ErrInvalidJSON
@@ -328,7 +325,6 @@ func (s *strictScanner) scanNumber() error {
 		}
 	}
 	if s.pos < len(s.b) && (s.b[s.pos] == 'e' || s.b[s.pos] == 'E') {
-		hasExpOrFrac = true
 		s.pos++
 		if s.pos < len(s.b) && (s.b[s.pos] == '+' || s.b[s.pos] == '-') {
 			s.pos++
@@ -340,13 +336,11 @@ func (s *strictScanner) scanNumber() error {
 			s.pos++
 		}
 	}
-	if hasExpOrFrac {
-		numSlice := s.b[start:s.pos]
-		numStr := unsafe.String(unsafe.SliceData(numSlice), len(numSlice))
-		f64, err := strconv.ParseFloat(numStr, 64)
-		if err != nil || math.IsNaN(f64) || math.IsInf(f64, 0) {
-			return ErrNonFiniteFloat
-		}
+	numSlice := s.b[start:s.pos]
+	numStr := unsafe.String(unsafe.SliceData(numSlice), len(numSlice))
+	f64, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || math.IsNaN(f64) || math.IsInf(f64, 0) {
+		return ErrNonFiniteFloat
 	}
 	return nil
 }
@@ -354,89 +348,15 @@ func (s *strictScanner) scanNumber() error {
 // ParseStrictJSON parses UTF-8 JSON bytes while rejecting duplicate keys at any depth,
 // trailing tokens, and non-finite numbers.
 func ParseStrictJSON(raw []byte) (any, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	val, err := parseValue(dec)
-	if err != nil {
+	if err := ValidateStrictJSONBytes(raw); err != nil {
 		return nil, err
 	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, ErrInvalidJSON
-	}
-	return val, nil
-}
-
-func parseValue(dec *json.Decoder) (any, error) {
-	tok, err := dec.Token()
-	if err != nil {
+	// JCS numbers use IEEE-754 binary64, including integer JSON tokens.
+	var val any
+	if err := json.Unmarshal(raw, &val); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidJSON, err)
 	}
-	return parseToken(dec, tok)
-}
-
-func parseToken(dec *json.Decoder, tok json.Token) (any, error) {
-	switch v := tok.(type) {
-	case json.Delim:
-		switch v {
-		case '{':
-			obj := make(map[string]any)
-			for dec.More() {
-				kt, err := dec.Token()
-				if err != nil {
-					return nil, fmt.Errorf("%w: %v", ErrInvalidJSON, err)
-				}
-				key, ok := kt.(string)
-				if !ok {
-					return nil, ErrInvalidJSON
-				}
-				if _, exists := obj[key]; exists {
-					return nil, fmt.Errorf("%w: %q", ErrDuplicateKey, key)
-				}
-				child, err := parseValue(dec)
-				if err != nil {
-					return nil, err
-				}
-				obj[key] = child
-			}
-			endTok, err := dec.Token()
-			if err != nil || endTok != json.Delim('}') {
-				return nil, ErrInvalidJSON
-			}
-			return obj, nil
-		case '[':
-			arr := make([]any, 0)
-			for dec.More() {
-				elem, err := parseValue(dec)
-				if err != nil {
-					return nil, err
-				}
-				arr = append(arr, elem)
-			}
-			endTok, err := dec.Token()
-			if err != nil || endTok != json.Delim(']') {
-				return nil, ErrInvalidJSON
-			}
-			return arr, nil
-		default:
-			return nil, ErrInvalidJSON
-		}
-	case json.Number:
-		s := v.String()
-		if !strings.ContainsAny(s, ".eE") {
-			if i64, err := strconv.ParseInt(s, 10, 64); err == nil {
-				return i64, nil
-			}
-		}
-		f64, err := strconv.ParseFloat(s, 64)
-		if err != nil || math.IsNaN(f64) || math.IsInf(f64, 0) {
-			return nil, ErrNonFiniteFloat
-		}
-		return f64, nil
-	case string, bool, nil:
-		return v, nil
-	default:
-		return nil, ErrInvalidJSON
-	}
+	return val, nil
 }
 
 // ValidateStrictValue recursively checks an in-memory Go value for NaN/Infinity before serialization.
@@ -457,6 +377,11 @@ func ValidateStrictValue(v any) error {
 			return ErrNonFiniteFloat
 		}
 		return nil
+	case reflect.String:
+		if !utf8.ValidString(rv.String()) {
+			return ErrInvalidJSON
+		}
+		return nil
 	case reflect.Slice, reflect.Array:
 		for i := 0; i < rv.Len(); i++ {
 			if err := ValidateStrictValue(rv.Index(i).Interface()); err != nil {
@@ -467,6 +392,9 @@ func ValidateStrictValue(v any) error {
 	case reflect.Map:
 		iter := rv.MapRange()
 		for iter.Next() {
+			if err := ValidateStrictValue(iter.Key().Interface()); err != nil {
+				return err
+			}
 			if err := ValidateStrictValue(iter.Value().Interface()); err != nil {
 				return err
 			}
@@ -560,11 +488,14 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 			buf.WriteString("false")
 		}
 	case string:
+		if !utf8.ValidString(val) {
+			return ErrInvalidJSON
+		}
 		writeCanonicalString(buf, val)
 	case int:
-		buf.WriteString(strconv.Itoa(val))
+		return writeCanonical(buf, float64(val))
 	case int64:
-		buf.WriteString(strconv.FormatInt(val, 10))
+		return writeCanonical(buf, float64(val))
 	case float64:
 		s, err := formatRFC8785Float(val)
 		if err != nil {
@@ -585,6 +516,9 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 	case map[string]any:
 		keys := make([]string, 0, len(val))
 		for k := range val {
+			if !utf8.ValidString(k) {
+				return ErrInvalidJSON
+			}
 			keys = append(keys, k)
 		}
 		sort.Slice(keys, func(i, j int) bool {

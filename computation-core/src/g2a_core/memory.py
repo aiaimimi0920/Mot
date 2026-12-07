@@ -45,6 +45,8 @@ def _keyword_score(query_hint: Optional[str], content: str) -> int:
 def filter_and_rank_safe_memories(records: List[MemoryRecord], guard: SpoilerGuard) -> List[MemoryRecord]:
     safe: List[MemoryRecord] = []
     for rec in records:
+        if rec.max_disclosure_scope not in ("same_game_companion", "cross_game_companion"):
+            continue
         if guard.game_origin_id and rec.game_origin_id and rec.game_origin_id != guard.game_origin_id:
             if rec.max_disclosure_scope != "cross_game_companion":
                 continue
@@ -104,6 +106,24 @@ class MemoryRecord:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "MemoryRecord":
+        if not isinstance(d, dict):
+            raise ValueError("Memory record must be an object")
+        if not isinstance(d.get("memory_id"), str) or not d["memory_id"]:
+            raise ValueError("memory_id must be a non-empty string")
+        if type(d.get("created_at_ms")) is not int or d["created_at_ms"] < 0:
+            raise ValueError("created_at_ms must be a non-negative integer")
+        if not isinstance(d.get("content"), str) or not isinstance(d.get("epistemic_source"), str):
+            raise ValueError("Memory content and epistemic_source must be strings")
+        if not isinstance(d.get("pinned_by_player", False), bool):
+            raise ValueError("pinned_by_player must be boolean")
+        if not isinstance(d.get("max_disclosure_scope", "private_player_only"), str):
+            raise ValueError("max_disclosure_scope must be a string")
+        for key in ("imported_at_ms", "observed_epoch"):
+            if d.get(key) is not None and (type(d[key]) is not int or d[key] < 0):
+                raise ValueError(f"{key} must be a non-negative integer")
+        for key in ("game_origin_id", "timeline_tag"):
+            if d.get(key) is not None and not isinstance(d[key], str):
+                raise ValueError(f"{key} must be a string")
         return cls(
             memory_id=d["memory_id"],
             created_at_ms=int(d["created_at_ms"]),
@@ -137,8 +157,19 @@ class MemoryBundleV1:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "MemoryBundleV1":
+        if not isinstance(d, dict):
+            raise ValueError("Memory bundle must be an object")
         if d.get("format") != "g2a.memory.bundle.v1":
             raise ValueError(f"Unsupported memory bundle format: {d.get('format')!r}")
+        if type(d.get("exported_at_ms")) is not int or d["exported_at_ms"] < 0:
+            raise ValueError("exported_at_ms must be a non-negative integer")
+        if not isinstance(d.get("records", []), list):
+            raise ValueError("records must be an array")
+        for key in ("persona_settings", "autonomy_preferences"):
+            if not isinstance(d.get(key, {}), dict):
+                raise ValueError(f"{key} must be an object")
+        if any(not isinstance(v, str) for v in d.get("autonomy_preferences", {}).values()):
+            raise ValueError("autonomy_preferences values must be strings")
         return cls(
             exported_at_ms=int(d["exported_at_ms"]),
             persona_settings=dict(d.get("persona_settings", {})),
@@ -203,6 +234,8 @@ class InMemoryCompanionStore:
     def autonomous_compact(self, player_id: str, summary_record: MemoryRecord) -> None:
         """Autonomous compaction MUST NEVER overwrite player edits or delete pinned records."""
         bucket = self._records.setdefault(player_id, {})
+        if self.is_record_protected(player_id, summary_record.memory_id):
+            raise ValueError("Compaction summary must not overwrite a protected memory")
         kept: Dict[str, MemoryRecord] = {}
         for mid, rec in bucket.items():
             if rec.pinned_by_player or rec.epistemic_source == "player_edited":

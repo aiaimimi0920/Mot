@@ -88,7 +88,12 @@ export function parseStrictJson<T = unknown>(raw: string): T {
   scanValue(0);
   skipWs();
   if (pos !== n) throw new Error("Trailing characters in strict JSON");
-  return JSON.parse(raw) as T;
+  return JSON.parse(raw, (_key, value) => {
+    if (typeof value === "number" && !Number.isFinite(value)) {
+      throw new Error("Non-finite JSON number");
+    }
+    return value;
+  }) as T;
 }
 
 export function canonicalizeJcs(val: unknown): string {

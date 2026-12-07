@@ -3,6 +3,7 @@
 void UG2AOriginSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
     Super::Initialize(Collection);
+    Stopping = false;
 
     std::string ResolvedUrl = TCHAR_TO_UTF8(*FallbackHubOriginUrl);
     try
@@ -28,7 +29,27 @@ void UG2AOriginSubsystem::Initialize(FSubsystemCollectionBase& Collection)
         TCHAR_TO_UTF8(*RoleKind),
         TCHAR_TO_UTF8(*BillingMode));
 
-    Listener = std::make_unique<g2a::http::LoopbackExecuteListener>(*Sdk, 0, TokenStd);
+    Sdk->bind_actor_subject("companion");
+    if (RoleKind != TEXT("independent_npc")) Sdk->bind_actor_subject("player");
+    Sdk->bind_chat_handler([this](const std::string& Audience, const std::string& Text, bool VerifiedAi)
+    {
+        check(IsInGameThread());
+        check(VerifiedAi);
+        OnCompanionChatDelivered.Broadcast(UTF8_TO_TCHAR(Audience.c_str()), UTF8_TO_TCHAR(Text.c_str()));
+    });
+    Listener = std::make_unique<g2a::http::LoopbackExecuteListener>(*Sdk, 0, TokenStd,
+        [this](const g2a::OriginExecuteRequest& Request)
+        {
+            auto Pending = std::make_shared<PendingExecute>();
+            Pending->Request = Request;
+            auto Future = Pending->Reply.get_future();
+            {
+                std::lock_guard<std::mutex> Lock(PendingMutex);
+                if (Stopping) throw g2a::OriginRequestError("unavailable", 503, "Origin is stopping");
+                PendingRequests.push(Pending);
+            }
+            return Future.get();
+        });
     Sdk->publish_capabilities_and_baseline(Listener->execute_url());
 
     TickerHandle = FTSTicker::GetCoreTicker().AddTicker(
@@ -37,15 +58,25 @@ void UG2AOriginSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UG2AOriginSubsystem::Deinitialize()
 {
+    {
+        std::lock_guard<std::mutex> Lock(PendingMutex);
+        Stopping = true;
+        while (!PendingRequests.empty())
+        {
+            PendingRequests.front()->Reply.set_exception(std::make_exception_ptr(
+                g2a::OriginRequestError("unavailable", 503, "Origin is stopping")));
+            PendingRequests.pop();
+        }
+    }
     if (TickerHandle.IsValid())
     {
         FTSTicker::GetCoreTicker().RemoveTicker(TickerHandle);
     }
+    Listener.reset();
     if (Sdk)
     {
         try { Sdk->report_player_presence(false, 0); } catch (...) {}
     }
-    Listener.reset();
     Sdk.reset();
     Transport.reset();
     Super::Deinitialize();
@@ -53,6 +84,19 @@ void UG2AOriginSubsystem::Deinitialize()
 
 bool UG2AOriginSubsystem::TickGameThread(float DeltaTime)
 {
+    check(IsInGameThread());
+    std::queue<std::shared_ptr<PendingExecute>> Ready;
+    {
+        std::lock_guard<std::mutex> Lock(PendingMutex);
+        Ready.swap(PendingRequests);
+    }
+    while (!Ready.empty())
+    {
+        auto Pending = Ready.front();
+        Ready.pop();
+        try { Pending->Reply.set_value(Sdk->handle_origin_execute(Pending->Request)); }
+        catch (...) { Pending->Reply.set_exception(std::current_exception()); }
+    }
     SyncAccumulator += DeltaTime;
     if (SyncAccumulator >= 0.2f && Sdk)
     {

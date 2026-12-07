@@ -85,7 +85,12 @@ export function parseStrictJson<T = unknown>(raw: string): T {
         if (sep !== ",") throw new Error("Expected ',' or ']' in JSON array");
       }
     } else {
+      const start = pos;
       while (pos < n && !",]} \t\r\n".includes(raw[pos])) pos++;
+      const token = raw.slice(start, pos);
+      if (/^-?\d/.test(token) && !Number.isFinite(Number(token))) {
+        throw new Error("Non-finite float is forbidden in strict G2A JSON");
+      }
     }
   };
   scanValue(0);
@@ -156,10 +161,7 @@ export function validateOutboundUrlAgainstSsrf(url: string, allowLoopback = fals
     normalized === "localhost" ||
     normalized.endsWith(".localhost") ||
     normalized === "::1" ||
-    normalized.startsWith("127.") ||
-    normalized.startsWith("2002:7f") ||
-    normalized.startsWith("64:ff9b::7f") ||
-    normalized.startsWith("64:ff9b::127.");
+    normalized.startsWith("127.");
   if (isLoopback) {
     if (!allowLoopback) {
       throw new G2ACoreError("permission_denied", 403, "Loopback Hub address blocked by remote SSRF policy");
@@ -185,7 +187,11 @@ export function validateOutboundUrlAgainstSsrf(url: string, allowLoopback = fals
     normalized.startsWith("169.254.") ||
     /^172\.(1[6-9]|2\d|3[01])\./.test(normalized) ||
     /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(normalized) ||
-    /^198\.1[89]\./.test(normalized);
+    /^198\.1[89]\./.test(normalized) ||
+    /^192\.0\.[02]\./.test(normalized) ||
+    normalized.startsWith("198.51.100.") ||
+    normalized.startsWith("203.0.113.") ||
+    (/^\d+\.\d+\.\d+\.\d+$/.test(normalized) && Number(normalized.split(".")[0]) >= 224);
   if (isNonGlobalOrTunnel) {
     throw new G2ACoreError("permission_denied", 403, `Non-global or transition-tunnel host ${host} blocked by SSRF guard`);
   }
@@ -360,9 +366,7 @@ export class InMemoryCompanionStore {
         if (r.max_disclosure_scope === "private_player_only") return false;
         if (
           r.max_disclosure_scope === "same_game_companion" &&
-          r.game_origin_id &&
-          guard.game_origin_id &&
-          r.game_origin_id !== guard.game_origin_id
+          (!r.game_origin_id || !guard.game_origin_id || r.game_origin_id !== guard.game_origin_id)
         ) {
           return false;
         }
@@ -403,7 +407,7 @@ export class MemoryService {
     if (bundle.format !== MEMORY_BUNDLE_FORMAT_V1) {
       throw new G2ACoreError("invalid_arguments", 400, `Unsupported memory bundle format: ${bundle.format}`);
     }
-    const sel = selectedIds?.length ? new Set(selectedIds) : null;
+    const sel = selectedIds === undefined ? null : new Set(selectedIds);
     const applied: string[] = [];
     const unsupported: string[] = [];
     const statuses: Record<string, "imported" | "transformed" | "rejected"> = {};
@@ -591,6 +595,7 @@ export class OpenAICompatibleLLMPlanner {
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
     const resp = await fetch(endpoint, {
       method: "POST",
+      redirect: "error",
       headers,
       body: JSON.stringify({
         model: this.model,
@@ -872,6 +877,7 @@ export class CoreSDK {
   private sseAbort: AbortController | null = null;
   private hbTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private streamGeneration = 0;
   private playerId = "player-local";
   private connectedBase = "";
   private connectedToken = "";
@@ -1040,6 +1046,7 @@ export class CoreSDK {
   async resumeSession(base = this.connectedBase, authToken = this.connectedToken): Promise<Record<string, unknown>> {
     const res = await this.postEnvelope(base.replace(/\/$/, ""), authToken, "session.resume", {}, this.sessionId ?? undefined);
     this.actionsPaused = Boolean(res.actions_paused);
+    if (res.latest_context) this.latestContext = res.latest_context as ProjectedContext;
     return res;
   }
 
@@ -1082,6 +1089,7 @@ export class CoreSDK {
 
   shutdown(): void {
     this.closed = true;
+    this.streamGeneration++;
     if (this.hbTimer) clearInterval(this.hbTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.ws?.close();
@@ -1181,7 +1189,9 @@ export class CoreSDK {
     const base = isShort ? this.connectedBase : baseOrQueueId;
     const tok = isShort ? this.connectedToken : (authToken ?? "");
     const qid = isShort ? baseOrQueueId : (queueId ?? "");
-    return this.postEnvelope(base.replace(/\/$/, ""), tok, "queue.query", { queue_id: qid }, this.sessionId ?? undefined);
+    const receipt = await this.postEnvelope(base.replace(/\/$/, ""), tok, "queue.query", { queue_id: qid }, this.sessionId ?? undefined);
+    this.validateQueueReceipt(qid, receipt);
+    return receipt;
   }
 
   async cancelQueue(queueId: string): Promise<Record<string, unknown>>;
@@ -1191,18 +1201,28 @@ export class CoreSDK {
     const base = isShort ? this.connectedBase : baseOrQueueId;
     const tok = isShort ? this.connectedToken : (authToken ?? "");
     const qid = isShort ? baseOrQueueId : (queueId ?? "");
-    return this.postEnvelope(base.replace(/\/$/, ""), tok, "queue.cancel", { queue_id: qid }, this.sessionId ?? undefined);
+    const receipt = await this.postEnvelope(base.replace(/\/$/, ""), tok, "queue.cancel", { queue_id: qid }, this.sessionId ?? undefined);
+    this.validateQueueReceipt(qid, receipt);
+    return receipt;
+  }
+
+  private validateQueueReceipt(queueId: string, receipt: any): void {
+    if (!receipt || receipt.queue_id !== queueId) {
+      throw new G2ACoreError("invalid_response", 502, `Receipt queue_id does not match '${queueId}'`);
+    }
   }
 
   async waitForQueueTerminal(queueId: string, initialReceipt: any = null, timeoutMs = 5000): Promise<any> {
     const isNonTerminal = (st: unknown) => st === "running" || st === "executing" || st === "awaiting_confirmation";
     let rec = initialReceipt;
+    if (rec !== null) this.validateQueueReceipt(queueId, rec);
     if (rec && !isNonTerminal(rec.queue_state)) return rec;
     const end = Date.now() + timeoutMs;
     while (Date.now() < end && !this.closed) {
       if (this.declinedQueueIds.has(queueId)) return { queue_id: queueId, queue_state: "cancelled", step_receipts: [] };
       const confRec = this.confirmedReceipts.get(queueId);
       if (confRec) {
+        this.validateQueueReceipt(queueId, confRec);
         if (!isNonTerminal(confRec.queue_state)) return confRec;
         rec = confRec;
       }
@@ -1214,7 +1234,8 @@ export class CoreSDK {
       }
       try {
         rec = await this.queryQueue(queueId);
-      } catch {
+      } catch (err) {
+        if (err instanceof G2ACoreError && err.code === "invalid_response") throw err;
         break;
       }
       if (rec && !isNonTerminal(rec.queue_state)) return rec;
@@ -1347,6 +1368,7 @@ export class CoreSDK {
 
   async submitQueueWithRecovery(base: string, authToken: string, queue: MethodCallQueue, depth = 0): Promise<unknown> {
     if (this.closed || !this.sessionId) return null;
+    if (this.actionsPaused) throw new G2ACoreError("conflict", 409, "Session actions are paused");
     const cleanBase = base.replace(/\/$/, "");
     const now = Date.now();
     for (const [fpKey, until] of this.refusalCooldowns.entries()) {
@@ -1358,8 +1380,13 @@ export class CoreSDK {
     }
 
     try {
+      // Fingerprinting may yield while a disconnected stream pauses the session.
+      if (this.closed || !this.sessionId) return null;
+      if (this.actionsPaused) throw new G2ACoreError("conflict", 409, "Session actions are paused");
       this.metrics.queuesSubmitted++;
-      return await this.postEnvelope(cleanBase, authToken, "queue.submit", queue, this.sessionId);
+      const receipt = await this.postEnvelope(cleanBase, authToken, "queue.submit", queue, this.sessionId);
+      this.validateQueueReceipt(queue.queue_id, receipt);
+      return receipt;
     } catch (err) {
       if (!(err instanceof G2ACoreError)) throw err;
       if (err.code === "confirmation_required") {
@@ -1380,15 +1407,13 @@ export class CoreSDK {
       }
       if (err.code === "stale_context" && err.freshContext) {
         this.latestContext = err.freshContext;
-        if (depth < 2) {
-          return this.onContextReceived(cleanBase, authToken, err.freshContext, depth + 1);
-        }
-        return null;
+        // A new plan is a different queue, never a receipt for this call.
+        throw err;
       }
       if (err.code === "outcome_unknown") {
         return this.queryQueue(cleanBase, authToken, queue.queue_id);
       }
-      return null;
+      throw err;
     }
   }
 
@@ -1443,7 +1468,10 @@ export class CoreSDK {
       if (q) {
         this.pendingConfirmQueues.delete(q.queue_id);
         const rec = await this.submitQueueWithRecovery(base, authToken, q);
-        if (rec) this.confirmedReceipts.set(q.queue_id, rec);
+        if (rec) {
+          this.validateQueueReceipt(q.queue_id, rec);
+          this.confirmedReceipts.set(q.queue_id, rec);
+        }
       } else if (qid) {
         this.earlyConfirmedQueues.add(qid);
       }
@@ -1470,21 +1498,47 @@ export class CoreSDK {
 
   private async resumeBeforeReconnect(base: string, authToken: string): Promise<boolean> {
     if (this.closed || !this.sessionId) return false;
+    const generation = this.streamGeneration;
+    this.actionsPaused = true;
     try {
       const res = await this.postEnvelope(base, authToken, "session.resume", {}, this.sessionId);
+      if (this.closed || generation !== this.streamGeneration) return false;
       this.actionsPaused = Boolean(res.actions_paused);
+      if (res.latest_context) this.latestContext = res.latest_context as ProjectedContext;
       return true;
     } catch (err) {
+      if (this.closed || generation !== this.streamGeneration) return false;
       if (err instanceof G2ACoreError && (err.code === "revoked" || err.code === "permission_denied")) {
         this.shutdown();
         return false;
       }
-      return true;
+      return false;
     }
+  }
+
+  private scheduleStreamReconnect(base: string, authToken: string, open: () => Promise<void>, generation = this.streamGeneration): void {
+    if (this.closed || !this.sessionId || generation !== this.streamGeneration) return;
+    this.actionsPaused = true;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(async () => {
+      if (generation !== this.streamGeneration) return;
+      this.reconnectTimer = null;
+      try {
+        if (await this.resumeBeforeReconnect(base, authToken)) {
+          await open();
+          return;
+        }
+      } catch {
+        // A failed handshake is recoverable, but never authorizes actions.
+      }
+      this.scheduleStreamReconnect(base, authToken, open, generation);
+    }, 200);
+    (this.reconnectTimer as any)?.unref?.();
   }
 
   private async openWebSocketStream(base: string, authToken: string, isReconnect: boolean): Promise<void> {
     if (this.closed || !this.sessionId) return;
+    const generation = this.streamGeneration;
     let replay = isReconnect ? "&replay=1" : "";
     if (isReconnect && this.lastEventId) {
       replay += `&last_event_id=${encodeURIComponent(this.lastEventId)}`;
@@ -1502,17 +1556,12 @@ export class CoreSDK {
         sock.addEventListener("error", () => { clearTimeout(t); resolve(); }, { once: true });
       });
       sock.onmessage = async (ev: MessageEvent) => {
+        if (this.closed || generation !== this.streamGeneration) return;
         const env = parseStrictJson<Record<string, any>>(String(ev.data));
         await this.handlePushEnvelope(base, authToken, env);
       };
       sock.onclose = () => {
-        if (this.closed) return;
-        this.reconnectTimer = setTimeout(async () => {
-          if (await this.resumeBeforeReconnect(base, authToken)) {
-            await this.openWebSocketStream(base, authToken, true);
-          }
-        }, 200);
-        (this.reconnectTimer as any)?.unref?.();
+        this.scheduleStreamReconnect(base, authToken, () => this.openWebSocketStream(base, authToken, true), generation);
       };
       return;
     }
@@ -1521,9 +1570,11 @@ export class CoreSDK {
   }
 
   private async openNodeRfc6455WebSocket(base: string, authToken: string, isReconnect: boolean): Promise<void> {
+    const generation = this.streamGeneration;
     const netMod = await import("node:net");
     const tlsMod = await import("node:tls");
     const cryptoMod = await import("node:crypto");
+    if (this.closed || generation !== this.streamGeneration) return;
     const parsed = new URL(base);
     const isTls = parsed.protocol === "https:";
     const port = parsed.port ? Number(parsed.port) : isTls ? 443 : 80;
@@ -1581,6 +1632,7 @@ export class CoreSDK {
       };
 
       sock.on("data", (chunk: Buffer) => {
+        if (this.closed || generation !== this.streamGeneration) return;
         buf = Buffer.concat([buf, chunk]);
         if (!upgraded) {
           const idx = buf.indexOf("\r\n\r\n");
@@ -1632,13 +1684,7 @@ export class CoreSDK {
 
       const scheduleReconnect = () => {
         markReady();
-        if (this.closed) return;
-        this.reconnectTimer = setTimeout(async () => {
-          if (await this.resumeBeforeReconnect(base, authToken)) {
-            await this.openNodeRfc6455WebSocket(base, authToken, true);
-          }
-        }, 200);
-        (this.reconnectTimer as any)?.unref?.();
+        this.scheduleStreamReconnect(base, authToken, () => this.openNodeRfc6455WebSocket(base, authToken, true), generation);
       };
       sock.on("close", scheduleReconnect);
       sock.on("error", () => markReady());
@@ -1647,6 +1693,7 @@ export class CoreSDK {
 
   private async openUniversalSseStream(base: string, authToken: string, isReconnect: boolean): Promise<void> {
     if (this.closed || !this.sessionId) return;
+    const generation = this.streamGeneration;
     const abort = new AbortController();
     this.sseAbort = abort;
     const url =
@@ -1658,8 +1705,27 @@ export class CoreSDK {
     };
     if (this.lastEventId) headers["Last-Event-ID"] = this.lastEventId;
 
-    const resp = await fetch(url, { headers, signal: abort.signal });
-    if (!resp.ok || !resp.body) return;
+    const reconnect = () => this.scheduleStreamReconnect(base, authToken, () => this.openUniversalSseStream(base, authToken, true), generation);
+    const handshakeTimer = setTimeout(() => abort.abort(), this.requestTimeoutMs);
+    (handshakeTimer as any)?.unref?.();
+    let resp: Response;
+    try {
+      resp = await fetch(url, { headers, signal: abort.signal, redirect: "error" });
+      if (this.closed || generation !== this.streamGeneration) {
+        await resp.body?.cancel();
+        return;
+      }
+      if (!resp.ok || !resp.body) {
+        await resp.body?.cancel();
+        reconnect();
+        return;
+      }
+    } catch {
+      reconnect();
+      return;
+    } finally {
+      clearTimeout(handshakeTimer);
+    }
 
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
@@ -1667,9 +1733,9 @@ export class CoreSDK {
       let leftover = "";
       let dataLines: string[] = [];
       try {
-        while (!this.closed) {
+        while (!this.closed && generation === this.streamGeneration) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done || this.closed || generation !== this.streamGeneration) break;
           leftover += dec.decode(value, { stream: true });
           let nl: number;
           while ((nl = leftover.indexOf("\n")) >= 0) {
@@ -1686,14 +1752,15 @@ export class CoreSDK {
             }
           }
         }
-      } catch {}
-      if (!this.closed) {
-        this.reconnectTimer = setTimeout(async () => {
-          if (await this.resumeBeforeReconnect(base, authToken)) {
-            await this.openUniversalSseStream(base, authToken, true);
-          }
-        }, 200);
-        (this.reconnectTimer as any)?.unref?.();
+      } catch {
+        // EOF and transport/parse failures share the authenticated recovery path.
+      } finally {
+        reader.releaseLock();
+        abort.abort();
+        if (this.sseAbort === abort) {
+          this.sseAbort = null;
+          reconnect();
+        }
       }
     })();
   }
@@ -1712,6 +1779,7 @@ export class CoreSDK {
       const signal = typeof (AbortSignal as any)?.timeout === "function" ? (AbortSignal as any).timeout(this.requestTimeoutMs) : undefined;
       resp = await fetch(`${base}/g2a/v1/core`, {
         method: "POST",
+        redirect: "error",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${authToken}`,

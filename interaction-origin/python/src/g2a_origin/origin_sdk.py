@@ -19,6 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Literal, Optional, Protocol, Sequence, Tuple, Union, get_args, get_origin, get_type_hints
 
 from .jcs import StrictJSONError, jcs_sha256, parse_strict_json
+from .execution_protocol import G2AOriginError, validate_execute_envelope, validate_execute_payload
+from .sync import flush_sync
 
 G2A_WIRE_VERSION = "0.0.1"
 MAX_CANDIDATE_TARGETS_PER_METHOD = 24
@@ -27,14 +29,6 @@ MAX_EXECUTION_LEDGER_ENTRIES = 512
 
 def _gen_id(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
-
-
-class G2AOriginError(Exception):
-    def __init__(self, code: str, http_status: int, message: str) -> None:
-        super().__init__(f"{code} ({http_status}): {message}")
-        self.code = code
-        self.http_status = http_status
-        self.message = message
 
 
 @dataclass
@@ -177,14 +171,15 @@ class OriginExecuteRequest:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "OriginExecuteRequest":
+        validate_execute_payload(d)
         return cls(
             slot_id=d["slot_id"],
-            epoch=int(d["epoch"]),
+            epoch=d["epoch"],
             kind=d["kind"],
             execution_id=d["execution_id"],
             method_id=d.get("method_id"),
             actor=d.get("actor"),
-            args=dict(d.get("args") or {}),
+            args=dict(d.get("args", {})),
         )
 
 
@@ -550,7 +545,7 @@ def _validate_args_schema(
         if req_key not in args:
             qual = f"{prefix}.{req_key}" if prefix else str(req_key)
             raise G2AOriginError("invalid_arguments", 400, f"Missing required argument {qual!r}")
-    props = schema.get("properties")
+    props = schema.get("properties", {})
     if isinstance(props, dict):
         if schema.get("additionalProperties") is False:
             for k in args:
@@ -829,6 +824,7 @@ class OriginSDK:
         self.allowed_timeline_tags: Optional[List[str]] = None
         self.extensions_data: Dict[str, Dict[str, Any]] = {}
         self._last_cap_payload: Optional[Dict[str, Any]] = None
+        self._sync_gate = threading.Lock()
 
         self._http_server: Optional[ThreadingHTTPServer] = None
         self._outbound_stop = threading.Event()
@@ -915,6 +911,10 @@ class OriginSDK:
                 return
 
             def do_POST(self) -> None:
+                if self.path != "/g2a/v1/origin/execute":
+                    self.close_connection = True
+                    self._write_error("", "not_found", 404, "Unknown Origin route")
+                    return
                 if sdk_ref.shared_token:
                     auth = self.headers.get("Authorization", "")
                     cand = auth[7:].strip() if auth.startswith("Bearer ") else ""
@@ -932,10 +932,12 @@ class OriginSDK:
                     self._write_error("", "invalid_request", 413, "Execute payload exceeds 4 MiB limit")
                     return
                 raw = self.rfile.read(length)
+                req_id = ""
                 try:
                     env = parse_strict_json(raw)
-                    if env.get("operation") != "origin.execute":
-                        raise G2AOriginError("invalid_request", 400, "Only origin.execute is accepted")
+                    if isinstance(env, dict) and isinstance(env.get("request_id"), str):
+                        req_id = env["request_id"]
+                    validate_execute_envelope(env, G2A_WIRE_VERSION)
                     req_obj = OriginExecuteRequest.from_dict(env["payload"])
                     reply_obj = sdk_ref.handle_origin_execute(req_obj)
                     resp = {
@@ -954,16 +956,16 @@ class OriginSDK:
                     self.end_headers()
                     self.wfile.write(out)
                 except StrictJSONError as jerr:
-                    self._write_error("", "invalid_request", 400, str(jerr))
+                    self._write_error(req_id, "invalid_request", 400, str(jerr))
                 except G2AOriginError as gerr:
-                    self._write_error("", gerr.code, gerr.http_status, gerr.message)
+                    self._write_error(req_id, gerr.code, gerr.http_status, gerr.message)
 
             def _write_error(self, req_id: str, code: str, status: int, msg: str) -> None:
                 resp = {
                     "g2a_version": G2A_WIRE_VERSION,
                     "request_id": req_id,
                     "timestamp_ms": int(time.time() * 1000),
-                    "acceptance": "not_accepted",
+                    "acceptance": "unknown" if code == "outcome_unknown" else "not_accepted",
                     "result": None,
                     "error": {"code": code, "http_status": status, "message": msg},
                 }
@@ -1089,15 +1091,16 @@ class OriginSDK:
                                     joined = "\n".join(data_lines)
                                     data_lines.clear()
                                     env = parse_strict_json(joined)
-                                    req_id = env.get("request_id", "")
+                                    req_id = env.get("request_id", "") if isinstance(env, dict) else ""
                                     try:
+                                        validate_execute_envelope(env, G2A_WIRE_VERSION)
                                         exec_req = OriginExecuteRequest.from_dict(env["payload"])
                                         exec_rep = self.handle_origin_execute(exec_req)
                                         _post_reply(req_id, "accepted", exec_rep.to_dict(), None)
                                     except G2AOriginError as gerr:
                                         _post_reply(
                                             req_id,
-                                            "not_accepted",
+                                            "unknown" if gerr.code == "outcome_unknown" else "not_accepted",
                                             None,
                                             {"code": gerr.code, "http_status": gerr.http_status, "message": gerr.message},
                                         )
@@ -1290,11 +1293,16 @@ class OriginSDK:
             self.flush_dirty_sync(significant_event=significant_event)
 
     def advance_epoch(self) -> None:
-        self.current_epoch += 1
-        self.current_rev = 0
-        self.last_sent_methods.clear()
-        self._cancel_all_in_flight("epoch_advanced")
-        self.flush_full_sync()
+        self._enter_sync()
+        try:
+            self.current_epoch += 1
+            self.current_rev = 0
+            self.last_sent_methods.clear()
+            self.last_sent_brief_digest = ""
+            self._cancel_all_in_flight("epoch_advanced")
+            self._flush_full_sync()
+        finally:
+            self._sync_gate.release()
 
     def report_player_command(self, command_text: str) -> None:
         self.flush_dirty_sync(significant_event=True)
@@ -1423,165 +1431,57 @@ class OriginSDK:
         return brief, grants
 
     def flush_dirty_sync(self, significant_event: bool = False) -> bool:
-        if not self.sync_enabled and not self.pending_settled_executions:
-            return False
-
-        def _snap() -> Tuple[Dict[str, Any], Dict[Tuple[str, str], Dict[str, Any]], List[OriginExecuteReply]]:
-            b, g_map = self.collect_current_view()
-            serialized_grants = {k: v.to_dict() for k, v in g_map.items()}
-            settled_objs = list(self.pending_settled_executions)
-            self.pending_settled_executions.clear()
-            return b, serialized_grants, settled_objs
-
-        brief, current_grants, settled_objs = self.engine_dispatcher.run_on_game_thread(_snap)
-        settled_batch = [s.to_dict() for s in settled_objs]
-        brief_digest = jcs_sha256(
-            "g2a.brief.v1",
-            {
-                "brief": brief,
-                "visual": self.latest_visual_ref,
-                "audio": self.latest_audio_ref,
-                "timelines": self.allowed_timeline_tags,
-                "extensions": self.extensions_data or None,
-            },
-        )
-
-        upserted: List[Dict[str, Any]] = []
-        removed: List[Dict[str, str]] = []
-        for key, g_dict in current_grants.items():
-            if key not in self.last_sent_methods or self.last_sent_methods[key] != g_dict:
-                upserted.append(g_dict)
-        for m_id, act in self.last_sent_methods:
-            if (m_id, act) not in current_grants:
-                removed.append({"method_id": m_id, "actor": act})
-
-        # Zero-change zero-packet invariant!
-        if (
-            brief_digest == self.last_sent_brief_digest
-            and not upserted
-            and not removed
-            and not settled_batch
-        ):
-            self.metrics.zero_change_skips += 1
-            return False
-
-        prev_rev = self.current_rev
-        prev_brief_digest = self.last_sent_brief_digest
-        prev_sent_methods = dict(self.last_sent_methods)
-        self.current_rev += 1
-        self.metrics.frames_synced += 1
-        frame = {
-            "slot_id": self.slot_id,
-            "epoch": self.current_epoch,
-            "rev": self.current_rev,
-            "base_rev": prev_rev,
-            "mode": "delta",
-            "significant_event": significant_event,
-            "state_brief": brief,
-            "upserted_methods": upserted,
-            "removed_methods": removed,
-            "settled_executions": settled_batch,
-        }
-        if self.latest_visual_ref is not None:
-            frame["visual_ref"] = self.latest_visual_ref
-        if self.latest_audio_ref is not None:
-            frame["audio_ref"] = self.latest_audio_ref
-        if self.allowed_timeline_tags is not None:
-            frame["allowed_timeline_tags"] = self.allowed_timeline_tags
-        if self.extensions_data:
-            frame["extensions_data"] = dict(self.extensions_data)
-        self.last_sent_brief_digest = brief_digest
-        self.last_sent_methods = current_grants
+        self._enter_sync()
         try:
-            self.hub_transport.post_to_hub("origin.sync", frame)
-        except Exception as exc:
-            if settled_objs:
-                self.engine_dispatcher.run_on_game_thread(
-                    lambda: setattr(
-                        self,
-                        "pending_settled_executions",
-                        settled_objs + self.pending_settled_executions,
-                    )
-                )
-            self.current_rev = prev_rev
-            self.last_sent_brief_digest = prev_brief_digest
-            self.last_sent_methods = prev_sent_methods
-            if isinstance(exc, G2AOriginError) and exc.code in ("stale_context", "not_found"):
-                if self._last_cap_payload is not None:
-                    self.hub_transport.post_to_hub("origin.capabilities", self._last_cap_payload)
-                self.flush_full_sync()
-                return True
-            raise
-        return True
+            return self._flush_dirty_sync(significant_event)
+        finally:
+            self._sync_gate.release()
+
+    def _enter_sync(self) -> None:
+        # Never wait while another producer may be waiting for the game thread.
+        if not self._sync_gate.acquire(blocking=False):
+            raise G2AOriginError("resource_limit", 429, "Origin sync already in progress; retry when idle")
+
+    def _flush_dirty_sync(self, significant_event: bool = False) -> bool:
+        return flush_sync(self, False, significant_event)
 
     def flush_full_sync(self) -> None:
-        def _snap() -> Tuple[Dict[str, Any], Dict[Tuple[str, str], Dict[str, Any]], List[OriginExecuteReply]]:
-            b, g_map = self.collect_current_view()
-            serialized_grants = {k: v.to_dict() for k, v in g_map.items()}
-            settled_objs = list(self.pending_settled_executions)
-            self.pending_settled_executions.clear()
-            return b, serialized_grants, settled_objs
-
-        brief, current_grants, settled_objs = self.engine_dispatcher.run_on_game_thread(_snap)
-        settled_batch = [s.to_dict() for s in settled_objs]
-        self.current_rev += 1
-        self.metrics.frames_synced += 1
-        frame = {
-            "slot_id": self.slot_id,
-            "epoch": self.current_epoch,
-            "rev": self.current_rev,
-            "mode": "full",
-            "significant_event": True,
-            "state_brief": brief,
-            "upserted_methods": list(current_grants.values()),
-            "removed_methods": [],
-            "settled_executions": settled_batch,
-        }
-        if self.latest_visual_ref is not None:
-            frame["visual_ref"] = self.latest_visual_ref
-        if self.latest_audio_ref is not None:
-            frame["audio_ref"] = self.latest_audio_ref
-        if self.allowed_timeline_tags is not None:
-            frame["allowed_timeline_tags"] = self.allowed_timeline_tags
-        if self.extensions_data:
-            frame["extensions_data"] = dict(self.extensions_data)
-        self.last_sent_brief_digest = jcs_sha256(
-            "g2a.brief.v1",
-            {
-                "brief": brief,
-                "visual": self.latest_visual_ref,
-                "audio": self.latest_audio_ref,
-                "timelines": self.allowed_timeline_tags,
-                "extensions": self.extensions_data or None,
-            },
-        )
-        self.last_sent_methods = current_grants
+        self._enter_sync()
         try:
-            self.hub_transport.post_to_hub("origin.sync", frame)
-        except Exception:
-            if settled_objs:
-                self.engine_dispatcher.run_on_game_thread(
-                    lambda: setattr(
-                        self,
-                        "pending_settled_executions",
-                        settled_objs + self.pending_settled_executions,
-                    )
-                )
-            raise
+            self._flush_full_sync()
+        finally:
+            self._sync_gate.release()
+
+    def _flush_full_sync(self) -> None:
+        flush_sync(self, True)
 
     # --- Origin Interface Execute Handler (§2.4) ---
 
     def handle_origin_execute(self, req: OriginExecuteRequest) -> OriginExecuteReply:
+        validate_execute_payload(vars(req))
+        if req.slot_id != self.slot_id:
+            raise G2AOriginError("permission_denied", 403, "Slot mismatch")
+        if req.epoch != self.current_epoch:
+            raise G2AOriginError("stale_context", 409, "Epoch mismatch")
         if req.kind == "cancel":
-            return self.cancel_in_flight_step(req.execution_id)
+            try:
+                return self.cancel_in_flight_step(req.execution_id)
+            except Exception as exc:
+                raise G2AOriginError("outcome_unknown", 504, "Cancellation outcome must be reconciled") from exc
         if req.kind == "deliver_chat":
             def _deliver() -> OriginExecuteReply:
-                self.chat_ui_handler(
-                    str(req.args.get("audience", "player_only")),
-                    str(req.args.get("text", "")),
-                    bool(req.args.get("ai_provenance", True)),
-                )
-                return OriginExecuteReply(req.execution_id, "succeeded")
+                if req.execution_id in self.execution_ledger:
+                    return self.execution_ledger[req.execution_id]
+                try:
+                    self.chat_ui_handler(
+                        str(req.args.get("audience", "player_only")),
+                        str(req.args.get("text", "")), True,
+                    )
+                    rep = OriginExecuteReply(req.execution_id, "succeeded")
+                except Exception as exc:
+                    rep = OriginExecuteReply(req.execution_id, "failed", failure_reason=f"chat_handler_error:{type(exc).__name__}")
+                self._store_ledger_reply(rep)
+                return rep
 
             return self.engine_dispatcher.run_on_game_thread(_deliver)
 
@@ -1603,7 +1503,10 @@ class OriginSDK:
 
             subject_instance = self.actors[req.actor]
             token = StepExecutionToken(req.execution_id, _sdk=self)
-            outcome = reg.effect_handler(req.actor, subject_instance, req.args, token)
+            try:
+                outcome = reg.effect_handler(req.actor, subject_instance, req.args, token)
+            except Exception as exc:
+                outcome = ImmediateFailed(f"handler_error:{type(exc).__name__}")
 
             if isinstance(outcome, ImmediateSucceeded):
                 rep = OriginExecuteReply(req.execution_id, "succeeded", effect_summary=outcome.effect_summary)
@@ -1621,11 +1524,16 @@ class OriginSDK:
                 rep = OriginExecuteReply(req.execution_id, "executing")
                 self._store_ledger_reply(rep)
                 return rep
-            raise G2AOriginError("invalid_request", 400, "Invalid EffectInvocationResult")
+            rep = OriginExecuteReply(req.execution_id, "failed", failure_reason="invalid_effect_result")
+            self._store_ledger_reply(rep)
+            return rep
 
         reply = self.engine_dispatcher.run_on_game_thread(_invoke)
         if sync_needed["flag"]:
-            self.flush_dirty_sync(significant_event=False)
+            try:
+                self.flush_dirty_sync(significant_event=False)
+            except Exception as exc:
+                raise G2AOriginError("outcome_unknown", 504, "Effect completed but state sync failed; reconcile execution_id") from exc
         return reply
 
     def _store_ledger_reply(self, rep: OriginExecuteReply) -> None:

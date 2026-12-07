@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
+import { testFullSyncRecovery } from "./sync_recovery.mjs";
+import { testSyncSnapshots } from "./sync_snapshot.mjs";
+import { testExecutionBoundaries } from "./execution_boundaries.mjs";
+import { testOriginStreamLoopback } from "./stream_loopback.mjs";
+import { testJcsNumberVectors } from "./jcs_vectors.mjs";
+import { testTransportBoundaries } from "./transport_boundaries.mjs";
 import {
   OriginSDK,
+  G2AOriginError,
   SchemaBuilder,
   canonicalizeJcs,
   formatPlayerDeicticAnchor,
@@ -17,6 +24,7 @@ const got = await jcsSha256("g2a.confirm.v1", {
   session_id: "sess-1",
 });
 assert.equal(got, golden);
+testJcsNumberVectors();
 
 assert.throws(() => parseStrictJson('{"a":1,"a":2}'));
 assert.throws(() => parseStrictJson('{"bad":"\\uD83D"}'));
@@ -50,7 +58,7 @@ npc.registerCapability(
   },
   () => ({ kind: "succeeded", effect_summary: { ok: true } })
 );
-const failRep = await npc.handleOriginExecute({
+await assert.rejects(npc.handleOriginExecute({
   slot_id: "slot-ts-npc",
   epoch: 1,
   kind: "invoke",
@@ -58,9 +66,7 @@ const failRep = await npc.handleOriginExecute({
   method_id: "#07",
   actor: "boss",
   args: {},
-});
-assert.equal(failRep.state, "failed");
-assert.equal(failRep.failure_reason, "missing_required_arg:volume");
+}), error => error instanceof G2AOriginError && error.code === "invalid_arguments" && error.message === "missing_required_arg:volume");
 
 // Verify fluent SchemaBuilder DSL, 0-arg startedExecuting(), and 5th-arg StepExecutionToken
 let capturedToken = null;
@@ -84,7 +90,7 @@ npc.registerCapability(
     return startedExecuting();
   }
 );
-const badEnum = await npc.handleOriginExecute({
+await assert.rejects(npc.handleOriginExecute({
   slot_id: "slot-ts-npc",
   epoch: 1,
   kind: "invoke",
@@ -92,8 +98,7 @@ const badEnum = await npc.handleOriginExecute({
   method_id: "#08",
   actor: "boss",
   args: { stance: "fly", power: 10 },
-});
-assert.equal(badEnum.state, "failed");
+}), error => error instanceof G2AOriginError && error.code === "invalid_arguments" && error.message === "invalid_enum:stance");
 const execOk = await npc.handleOriginExecute({
   slot_id: "slot-ts-npc",
   epoch: 1,
@@ -108,4 +113,9 @@ assert.equal(capturedToken.isInFlight, true);
 await capturedToken.completeSucceeded({ shielded: true });
 assert.equal(capturedToken.isInFlight, false);
 
+await testFullSyncRecovery();
+await testSyncSnapshots();
+await testExecutionBoundaries();
+await testTransportBoundaries();
+await testOriginStreamLoopback();
 console.log(`TypeScript @g2a/interaction-origin SelfTest PASSED | JCS=${got}`);

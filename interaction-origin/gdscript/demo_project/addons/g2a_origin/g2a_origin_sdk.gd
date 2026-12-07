@@ -8,6 +8,10 @@ extends Node
 const G2A_WIRE_VERSION := "0.0.1"
 const MAX_CANDIDATE_TARGETS := 24
 const MAX_EXECUTION_LEDGER := 512
+const G2AStepToken = preload("g2a_step_token.gd")
+const G2ASchemaBuilder = preload("g2a_schema_builder.gd")
+const LocalPairing = preload("g2a_local_pairing.gd")
+const StateView = preload("g2a_state_view.gd")
 
 @export var slot_id: String = "slot-companion"
 @export_enum("companion", "independent_npc") var slot_role_kind: String = "companion"
@@ -24,10 +28,18 @@ const MAX_EXECUTION_LEDGER := 512
 @export var allowlist_criteria_url: String = ""
 
 signal ai_chat_delivered(audience: String, text: String)
+signal outbound_outcome_unknown(operation: String, request_id: String)
+signal outbound_accepted(operation: String, request_id: String, payload: Dictionary)
+signal outbound_failed(operation: String, request_id: String, payload: Dictionary, http_status: int, transport_result: int)
 
 var current_epoch: int = 1
 var current_rev: int = 0
 var sync_enabled: bool = true
+var hub_pairing_trusted: bool = false
+var hub_discovery_error: String = ""
+var _discovery_blocked := false
+var _pairing_required := false
+var _offline_reported := false
 
 var _capabilities: Dictionary = {}        # method_id -> Dictionary { def, effect_callable, readiness_callable }
 var _actors: Dictionary = {}              # actor -> Variant (Node3D / RefCounted seat controller)
@@ -50,12 +62,21 @@ var _http_worker: HTTPRequest = null
 var _http_busy: bool = false
 var _outbound_queue: Array[Dictionary] = []
 var _inflight_env: Variant = null
+var _retry_attempts := 0
+var _retry_after_ms := 0
+var _retry_paused := false
+var _sync_suspended := false
+var _delivery_needs_reconciliation := false
 
 func _ready() -> void:
 	_ensure_http_worker()
+	_pump_outbound_queue()
+
+func _process(_delta: float) -> void:
+	_pump_outbound_queue()
 
 func _exit_tree() -> void:
-	if sync_enabled:
+	if sync_enabled and not _offline_reported:
 		report_player_presence(false, 0)
 
 ## One-step Godot 4 host bootstrap: discovers local Hub manifest (falling back to hub_origin_url),
@@ -73,20 +94,29 @@ func _ensure_http_worker() -> void:
 		return
 	_http_worker = HTTPRequest.new()
 	_http_worker.use_threads = true
+	_http_worker.timeout = 10.0
+	_http_worker.max_redirects = 0
 	add_child(_http_worker)
 	_http_worker.request_completed.connect(_on_worker_completed)
 
-func _on_worker_completed(result: int, code: int, _headers: PackedStringArray, _body: PackedByteArray) -> void:
+func _on_worker_completed(result: int, code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
 	var finished_env = _inflight_env
 	_inflight_env = null
 	_http_busy = false
-	if (result != HTTPRequest.RESULT_SUCCESS or code < 200 or code >= 300) and typeof(finished_env) == TYPE_DICTIONARY:
+	if typeof(finished_env) != TYPE_DICTIONARY:
+		return
+	var response := G2AStrictJson.parse(body.get_string_from_utf8())
+	var accepted: bool = result == HTTPRequest.RESULT_SUCCESS and code >= 200 and code < 300 and response["ok"] and typeof(response["data"]) == TYPE_DICTIONARY
+	if accepted:
+		var reply: Dictionary = response["data"]
+		accepted = reply.get("g2a_version") == G2A_WIRE_VERSION and reply.get("request_id") == finished_env.get("request_id") and reply.get("acceptance") == "accepted" and reply.get("error") == null
+	if not accepted and typeof(finished_env) == TYPE_DICTIONARY:
+		outbound_failed.emit(str(finished_env["operation"]), str(finished_env.get("request_id", "")), finished_env.get("payload", {}).duplicate(true), code, result)
 		if str(finished_env.get("operation", "")) == "origin.sync":
 			var pl: Dictionary = finished_env.get("payload", {})
-			var lost_settled: Array = pl.get("settled_executions", [])
-			if not lost_settled.is_empty():
-				_pending_settled = lost_settled + _pending_settled
 			if (code == 409 or code == 404) and str(pl.get("mode", "")) == "delta":
+				_pending_settled = pl.get("settled_executions", []) + _pending_settled
+				_discard_queued_syncs()
 				if _last_cap_payload != null:
 					_outbound_queue.push_front({
 						"g2a_version": G2A_WIRE_VERSION,
@@ -98,7 +128,29 @@ func _on_worker_completed(result: int, code: int, _headers: PackedStringArray, _
 					})
 				flush_full_sync()
 				return
+		_requeue_failed_request(finished_env)
+		if finished_env.get("operation") == "origin.player_event":
+			_delivery_needs_reconciliation = true
+			outbound_outcome_unknown.emit("origin.player_event", str(finished_env.get("request_id", "")))
+		return
+	_retry_attempts = 0
+	outbound_accepted.emit(str(finished_env["operation"]), str(finished_env.get("request_id", "")), finished_env.get("payload", {}).duplicate(true))
 	_pump_outbound_queue()
+
+func _requeue_failed_request(env: Dictionary) -> void:
+	_outbound_queue.push_front(env)
+	_retry_attempts += 1
+	_retry_after_ms = Time.get_ticks_msec() + 1000 * _retry_attempts
+	_retry_paused = _retry_attempts >= 3
+
+func _discard_queued_syncs() -> void:
+	var retained: Array[Dictionary] = []
+	for env in _outbound_queue:
+		if env.get("operation") == "origin.sync":
+			_pending_settled.append_array(env["payload"].get("settled_executions", []))
+		else:
+			retained.append(env)
+	_outbound_queue = retained
 
 func register_capability(def: Dictionary, effect_handler: Callable, readiness_check: Callable = Callable()) -> void:
 	var copy_def := def.duplicate(true)
@@ -117,24 +169,23 @@ func register_capability(def: Dictionary, effect_handler: Callable, readiness_ch
 func bind_actor_subject(actor: String, instance: Variant) -> void:
 	_actors[actor] = instance
 
-## Discovers the locally running Intelligent Hub via `hub.runtime.json` without hardcoding ports.
-func auto_discover_local_hub() -> bool:
-	var path := OS.get_environment("G2A_HUB_RUNTIME_FILE")
-	if path == "":
-		if OS.get_name() == "Windows":
-			var local_app := OS.get_environment("LOCALAPPDATA")
-			if local_app != "":
-				path = local_app.path_join("G2A/hub.runtime.json")
-		if path == "":
-			path = OS.get_environment("HOME").path_join(".g2a/hub.runtime.json")
-	if not FileAccess.file_exists(path):
+## A damaged sidecar blocks delivery; it never falls back to anonymous credentials.
+func auto_discover_local_hub(require_pairing: bool = false) -> bool:
+	_pairing_required = _pairing_required or require_pairing or hub_pairing_trusted
+	var result := LocalPairing.discover(_pairing_required)
+	if hub_pairing_trusted:
+		origin_token = ""
+	hub_pairing_trusted = false
+	hub_discovery_error = str(result.get("error", ""))
+	_discovery_blocked = not result["ok"] and (_pairing_required or not result.get("missing", false))
+	if not result["ok"]:
 		return false
-	var raw := FileAccess.get_file_as_string(path)
-	var parsed = JSON.parse_string(raw)
-	if typeof(parsed) == TYPE_DICTIONARY and parsed.has("origin_url"):
-		hub_origin_url = str(parsed["origin_url"])
-		return true
-	return false
+	hub_origin_url = result["origin_url"]
+	hub_pairing_trusted = result["paired"]
+	if hub_pairing_trusted:
+		_pairing_required = true
+		origin_token = result["origin_token"]
+	return true
 
 ## Connects directly to Godot feature modules exposing `signal changed` and `snapshot() -> Dictionary`.
 func bind_state_module(module_name: String, snapshot_fn: Callable, active_methods_fn: Callable, source_obj: Object = null) -> void:
@@ -176,6 +227,9 @@ func publish_capabilities_and_baseline(origin_execute_url: String = "") -> void:
 	for mid in ids:
 		defs.append(_capabilities[mid]["def"])
 	var cap_digest := G2AJcs.compute_sha256("g2a.cap.v1", defs)
+	if cap_digest == "":
+		push_error("G2A refused invalid capability JSON")
+		return
 	var cap_payload := {
 		"slot_id": slot_id,
 		"role_kind": slot_role_kind,
@@ -206,11 +260,15 @@ func publish_capabilities_and_baseline(origin_execute_url: String = "") -> void:
 	flush_full_sync()
 
 func advance_epoch() -> void:
+	_sync_suspended = true
+	for exec_id in _in_flight_steps.keys():
+		cancel_in_flight_step(exec_id)
+	_sync_suspended = false
+	_discard_queued_syncs()
 	current_epoch += 1
 	current_rev = 0
 	_last_sent_methods.clear()
-	for exec_id in _in_flight_steps.keys():
-		cancel_in_flight_step(exec_id)
+	_last_sent_brief_digest = ""
 	flush_full_sync()
 
 func report_player_command(command_text: String) -> void:
@@ -222,6 +280,7 @@ func report_player_command(command_text: String) -> void:
 	})
 
 func report_player_presence(online: bool, remaining_online_humans: int = 0) -> void:
+	_offline_reported = not online and remaining_online_humans == 0
 	sync_enabled = online or remaining_online_humans > 0
 	_post_to_hub("origin.player_event", {
 		"slot_id": slot_id,
@@ -266,8 +325,12 @@ func report_npc_host_handoff(new_player_id: String) -> void:
 	})
 
 func flush_dirty_sync(significant_event: bool = false) -> bool:
-	if not sync_enabled and _pending_settled.is_empty():
+	if _sync_suspended or (not sync_enabled and _pending_settled.is_empty()):
 		return false
+	_resume_outbound()
+	if current_rev == 0:
+		flush_full_sync()
+		return true
 	var view := _collect_current_view()
 	var brief: Dictionary = view["brief"]
 	var grants: Dictionary = view["grants"]
@@ -283,6 +346,9 @@ func flush_dirty_sync(significant_event: bool = false) -> bool:
 		"timelines": _allowed_timeline_tags,
 	} if has_extra else brief
 	var brief_digest := G2AJcs.compute_sha256("g2a.brief.v1", digest_doc)
+	if brief_digest == "" or not G2AStrictJson.is_json_value(grants):
+		_pending_settled = settled + _pending_settled
+		return false
 	var upserted: Array = []
 	var removed: Array = []
 	var current_serialized: Dictionary = {}
@@ -330,14 +396,14 @@ func flush_dirty_sync(significant_event: bool = false) -> bool:
 	return true
 
 func flush_full_sync() -> void:
+	if _sync_suspended:
+		return
 	var view := _collect_current_view()
 	var brief: Dictionary = view["brief"]
 	var grants: Dictionary = view["grants"]
 	var settled := _pending_settled.duplicate(true)
 	_pending_settled.clear()
 
-	current_rev += 1
-	frames_synced += 1
 	var has_extra := (not _extensions_data.is_empty()) or _visual_ref != null or _audio_ref != null or _allowed_timeline_tags != null
 	var digest_doc: Variant = {
 		"brief": brief,
@@ -346,7 +412,13 @@ func flush_full_sync() -> void:
 		"audio": _audio_ref,
 		"timelines": _allowed_timeline_tags,
 	} if has_extra else brief
-	_last_sent_brief_digest = G2AJcs.compute_sha256("g2a.brief.v1", digest_doc)
+	var brief_digest := G2AJcs.compute_sha256("g2a.brief.v1", digest_doc)
+	if brief_digest == "" or not G2AStrictJson.is_json_value(grants):
+		_pending_settled = settled + _pending_settled
+		return
+	current_rev += 1
+	frames_synced += 1
+	_last_sent_brief_digest = brief_digest
 	_last_sent_methods.clear()
 	for k in grants.keys():
 		_last_sent_methods[k] = G2AJcs.canonicalize(grants[k])
@@ -387,35 +459,40 @@ func _store_ledger_reply(rep: Dictionary) -> void:
 			_execution_ledger.erase(oldest)
 
 ## Handles `origin.execute` (`invoke` / `cancel` / `deliver_chat`) directly on the game thread.
+func validate_origin_execute(req: Variant) -> String:
+	var error := G2ARequestValidation.execute_error(req, slot_id, _capabilities)
+	if error != "":
+		return error
+	if int(req["epoch"]) != current_epoch:
+		return "stale_context"
+	if req["kind"] == "invoke":
+		var reg: Dictionary = _capabilities.get(req["method_id"], {})
+		if reg.is_empty() or not _actors.has(req["actor"]):
+			return "invalid_arguments"
+		if not reg["def"].get("permitted_actors", []).has(req["actor"]):
+			return "permission_denied"
+	return ""
+
 func handle_origin_execute(req: Dictionary) -> Dictionary:
+	var validation_error := validate_origin_execute(req)
+	if validation_error != "":
+		return {"execution_id": str(req.get("execution_id", "")), "state": "failed", "failure_reason": validation_error}
 	var exec_id: String = req["execution_id"]
-	var kind: String = req.get("kind", "invoke")
+	var kind: String = req["kind"]
 	if kind == "cancel":
 		return cancel_in_flight_step(exec_id)
+	if _execution_ledger.has(exec_id):
+		return _execution_ledger[exec_id]
 	if kind == "deliver_chat":
 		var args: Dictionary = req.get("args", {})
 		emit_signal("ai_chat_delivered", str(args.get("audience", "player_only")), str(args.get("text", "")))
-		return {"execution_id": exec_id, "state": "succeeded"}
+		var chat_reply := {"execution_id": exec_id, "state": "succeeded"}
+		_store_ledger_reply(chat_reply)
+		return chat_reply
 
-	if _execution_ledger.has(exec_id):
-		return _execution_ledger[exec_id]
-	if int(req.get("epoch", 0)) != current_epoch:
-		return {"execution_id": exec_id, "state": "failed", "failure_reason": "stale_epoch"}
-
-	var method_id: String = req.get("method_id", "")
-	var actor: String = req.get("actor", "")
-	var reg: Dictionary = _capabilities.get(method_id, {})
-	if reg.is_empty() or not _actors.has(actor):
-		return {"execution_id": exec_id, "state": "failed", "failure_reason": "invalid_method_or_actor"}
-	var permitted: Array = reg["def"].get("permitted_actors", [])
-	if not permitted.has(actor):
-		return {"execution_id": exec_id, "state": "failed", "failure_reason": "permission_denied"}
-	var step_args: Dictionary = req.get("args", {})
-	var schema: Dictionary = reg["def"].get("params_schema", {})
-	for req_key in schema.get("required", []):
-		if not step_args.has(req_key):
-			return {"execution_id": exec_id, "state": "failed", "failure_reason": "missing_required_arg:" + str(req_key)}
-
+	var actor: String = req["actor"]
+	var reg: Dictionary = _capabilities[req["method_id"]]
+	var step_args: Dictionary = req["args"]
 	var outcome: Dictionary = reg["effect_handler"].call(actor, _actors[actor], step_args, exec_id)
 	var state: String = outcome.get("state", "succeeded")
 	if state == "executing":
@@ -462,66 +539,6 @@ static func immediate_failed(reason: String) -> Dictionary:
 static func started_executing(cancel_fn: Callable = Callable()) -> Dictionary:
 	return {"state": "executing", "cancel_fn": cancel_fn}
 
-class G2AStepToken extends RefCounted:
-	var _sdk: G2AOriginSDK
-	var execution_id: String
-	func _init(sdk: G2AOriginSDK, eid: String) -> void:
-		_sdk = sdk
-		execution_id = eid
-	func is_in_flight() -> bool:
-		return _sdk != null and _sdk.is_step_in_flight(execution_id)
-	func complete_succeeded(summary: Dictionary = {}) -> void:
-		if _sdk != null:
-			_sdk.complete_step(execution_id, true, summary, "")
-	func complete_failed(reason: String) -> void:
-		if _sdk != null:
-			_sdk.complete_step(execution_id, false, {}, reason)
-
-class G2ASchemaBuilder extends RefCounted:
-	var _props: Dictionary = {}
-	var _required: Array[String] = []
-	var _allow_additional: bool = false
-	func _init(allow_additional: bool = false) -> void:
-		_allow_additional = allow_additional
-	func _add_prop(field_name: String, spec: Dictionary, required: bool) -> G2ASchemaBuilder:
-		_props[field_name] = spec
-		if required and not _required.has(field_name):
-			_required.append(field_name)
-		return self
-	func string_field(field_name: String, required: bool = true, min_length: int = -1, max_length: int = -1) -> G2ASchemaBuilder:
-		var spec := {"type": "string"}
-		if min_length >= 0:
-			spec["minLength"] = min_length
-		if max_length >= 0:
-			spec["maxLength"] = max_length
-		return _add_prop(field_name, spec, required)
-	func string_enum(field_name: String, values: Array, required: bool = true) -> G2ASchemaBuilder:
-		return _add_prop(field_name, {"type": "string", "enum": values.duplicate()}, required)
-	func integer_field(field_name: String, required: bool = true, has_bounds: bool = false, min_val: int = 0, max_val: int = 0) -> G2ASchemaBuilder:
-		var spec := {"type": "integer"}
-		if has_bounds:
-			spec["minimum"] = min_val
-			spec["maximum"] = max_val
-		return _add_prop(field_name, spec, required)
-	func number_field(field_name: String, required: bool = true) -> G2ASchemaBuilder:
-		return _add_prop(field_name, {"type": "number"}, required)
-	func boolean_field(field_name: String, required: bool = false) -> G2ASchemaBuilder:
-		return _add_prop(field_name, {"type": "boolean"}, required)
-	func string_array(field_name: String, required: bool = false) -> G2ASchemaBuilder:
-		return _add_prop(field_name, {"type": "array", "items": {"type": "string"}}, required)
-	func object_field(field_name: String, child_schema: Dictionary, required: bool = false) -> G2ASchemaBuilder:
-		return _add_prop(field_name, child_schema.duplicate(true), required)
-	func allow_additional(allow: bool = true) -> G2ASchemaBuilder:
-		_allow_additional = allow
-		return self
-	func build() -> Dictionary:
-		return {
-			"type": "object",
-			"required": _required.duplicate(),
-			"additionalProperties": _allow_additional,
-			"properties": _props.duplicate(true),
-		}
-
 ## Atomically settles multiple sustained steps and coalesces them into a single `origin.sync` delta frame.
 func complete_steps_batch(items: Array) -> int:
 	var settled_count := 0
@@ -562,83 +579,23 @@ func cancel_in_flight_step(execution_id: String) -> Dictionary:
 	return _execution_ledger.get(execution_id, {"execution_id": execution_id, "state": "cancelled"})
 
 static func _parse_anchor_meters(anchor: Variant) -> float:
-	var s := str(anchor).strip_edges()
-	if not s.ends_with("m"):
-		return 1e9
-	var core := s.substr(0, s.length() - 1)
-	var sp := core.rfind(" ")
-	if sp >= 0:
-		core = core.substr(sp + 1)
-	return float(core) if core.is_valid_float() else 1e9
+	return StateView._parse_anchor_meters(anchor)
 
 static func _prioritize_targets(raw_targets: Array) -> Array:
-	var dedup := {}
-	for t in raw_targets:
-		var tid := str(t.get("target_id", ""))
-		if not dedup.has(tid) or str(t.get("readiness", "")) == "ready":
-			dedup[tid] = t
-	var ordered: Array = dedup.values()
-	ordered.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
-		var a_alert := 0 if str(a.get("alert_tag", "")) != "" else 1
-		var b_alert := 0 if str(b.get("alert_tag", "")) != "" else 1
-		if a_alert != b_alert:
-			return a_alert < b_alert
-		var a_pt := 0 if str(a.get("player_anchor", "")).to_lower().find("pointed") >= 0 else 1
-		var b_pt := 0 if str(b.get("player_anchor", "")).to_lower().find("pointed") >= 0 else 1
-		if a_pt != b_pt:
-			return a_pt < b_pt
-		var a_rdy := 0 if str(a.get("readiness", "")) == "ready" else 1
-		var b_rdy := 0 if str(b.get("readiness", "")) == "ready" else 1
-		if a_rdy != b_rdy:
-			return a_rdy < b_rdy
-		var d_diff := _parse_anchor_meters(a.get("actor_anchor", "")) - _parse_anchor_meters(b.get("actor_anchor", ""))
-		if abs(d_diff) > 0.001:
-			return d_diff < 0.0
-		return str(a.get("target_id", "")) < str(b.get("target_id", ""))
-	)
-	return ordered.slice(0, MAX_CANDIDATE_TARGETS) if ordered.size() > MAX_CANDIDATE_TARGETS else ordered
+	return StateView.prioritize_targets(raw_targets)
 
 static func _merge_grant(grants: Dictionary, incoming: Dictionary) -> void:
-	var key := "%s|%s" % [incoming["method_id"], incoming["actor"]]
-	var inc_targets: Array = incoming.get("targets", [])
-	if grants.has(key):
-		var prev: Dictionary = grants[key]
-		var combined: Array = prev.get("targets", []) + inc_targets
-		var merged_targets := _prioritize_targets(combined)
-		var overall := "staged"
-		if prev.get("readiness", "") == "ready" or incoming.get("readiness", "") == "ready":
-			overall = "ready"
-		else:
-			for t in merged_targets:
-				if str(t.get("readiness", "")) == "ready":
-					overall = "ready"
-					break
-		grants[key] = {
-			"method_id": incoming["method_id"],
-			"actor": incoming["actor"],
-			"readiness": overall,
-			"targets": merged_targets,
-		}
-	else:
-		grants[key] = {
-			"method_id": incoming["method_id"],
-			"actor": incoming["actor"],
-			"readiness": incoming.get("readiness", "ready"),
-			"targets": _prioritize_targets(inc_targets),
-		}
+	StateView.merge_grant(grants, incoming)
 
 func _collect_current_view() -> Dictionary:
-	var brief := {}
-	var grants := {}
-	for mod_name in _signal_modules.keys():
-		var mod: Dictionary = _signal_modules[mod_name]
-		brief[mod_name] = mod["snapshot_fn"].call()
-		for g in mod["active_methods_fn"].call():
-			_merge_grant(grants, g)
-	return {"brief": brief, "grants": grants}
+	return StateView.collect(_signal_modules)
 
 func _post_to_hub(operation: String, payload: Dictionary) -> void:
-	if not is_inside_tree():
+	if _discovery_blocked:
+		outbound_failed.emit(operation, "", payload.duplicate(true), 0, ERR_UNAUTHORIZED)
+		return
+	if not G2AStrictJson.is_json_value(payload):
+		push_error("G2A refused non-JSON outbound payload")
 		return
 	_ensure_http_worker()
 	var env := {
@@ -646,14 +603,30 @@ func _post_to_hub(operation: String, payload: Dictionary) -> void:
 		"request_id": "gd-%d-%d" % [Time.get_ticks_usec(), _outbound_queue.size()],
 		"timestamp_ms": int(Time.get_unix_time_from_system() * 1000.0),
 		"operation": operation,
-		"payload": payload,
+		"payload": payload.duplicate(true),
 		"extensions": {},
 	}
 	_outbound_queue.append(env)
+	_resume_outbound()
+
+func _resume_outbound() -> void:
+	if _delivery_needs_reconciliation:
+		return
+	if _retry_paused:
+		_retry_paused = false
+		_retry_attempts = 0
 	_pump_outbound_queue()
 
+## Call only after reconciling an uncertain player event. Never silently replay it.
+func resume_outbound_delivery(retry_uncertain_event: bool) -> void:
+	if _delivery_needs_reconciliation:
+		if not retry_uncertain_event and not _outbound_queue.is_empty():
+			_outbound_queue.pop_front()
+		_delivery_needs_reconciliation = false
+	_resume_outbound()
+
 func _pump_outbound_queue() -> void:
-	if _http_busy or _http_worker == null or _outbound_queue.is_empty():
+	if _discovery_blocked or _http_busy or _http_worker == null or _outbound_queue.is_empty() or _retry_paused or _delivery_needs_reconciliation or Time.get_ticks_msec() < _retry_after_ms:
 		return
 	var next_env: Dictionary = _outbound_queue.pop_front()
 	_inflight_env = next_env
@@ -665,8 +638,10 @@ func _pump_outbound_queue() -> void:
 		hub_origin_url.trim_suffix("/") + "/g2a/v1/origin",
 		headers,
 		HTTPClient.METHOD_POST,
-		JSON.stringify(next_env)
+		JSON.stringify(next_env, "", true, true)
 	)
 	if err != OK:
 		_inflight_env = null
 		_http_busy = false
+		_requeue_failed_request(next_env)
+		outbound_failed.emit(str(next_env["operation"]), str(next_env.get("request_id", "")), next_env.get("payload", {}).duplicate(true), 0, err)

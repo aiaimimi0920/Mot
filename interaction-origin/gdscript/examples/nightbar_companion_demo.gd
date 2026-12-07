@@ -22,7 +22,7 @@ func _ready() -> void:
 		"name": "trade_resource",
 		"description": "Purchase crafting ingredients",
 		"permitted_actors": ["player"],
-		"params_schema": {"type": "object", "required": ["item", "qty"]},
+		"params_schema": G2AOriginSDK.schema_builder().string_enum("item", ["herbs"]).integer_field("qty", true, true, 1, 10000).build(),
 		"sustained": false,
 		"risk_flags": ["economy_spend"],
 		"default_policy": "allow",
@@ -33,7 +33,7 @@ func _ready() -> void:
 		"name": "craft",
 		"description": "Brew nightbar recipe",
 		"permitted_actors": ["companion", "player"],
-		"params_schema": {"type": "object", "required": ["recipe_id"]},
+		"params_schema": G2AOriginSDK.schema_builder().string_enum("recipe_id", ["moon_tea"]).build(),
 		"sustained": false,
 		"risk_flags": [],
 		"default_policy": "allow",
@@ -68,7 +68,7 @@ func _active_bar_methods() -> Array:
 
 func _effect_trade_resource(_actor: String, _subj: Variant, args: Dictionary, _exec_id: String) -> Dictionary:
 	var qty := int(args.get("qty", 1))
-	if gold < qty * 10:
+	if qty < 1 or qty > 10000 or gold < qty * 10:
 		return {"state": "failed", "failure_reason": "insufficient_gold"}
 	gold -= qty * 10
 	herbs += qty

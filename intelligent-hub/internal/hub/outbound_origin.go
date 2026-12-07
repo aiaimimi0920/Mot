@@ -125,17 +125,7 @@ func (b *OriginOutboundStreamBroker) DispatchOverStream(req model.OriginExecuteR
 
 	select {
 	case replyEnv := <-replyCh:
-		if replyEnv.Acceptance != model.AcceptanceAccepted {
-			if replyEnv.Error != nil {
-				return zero, replyEnv.Error
-			}
-			return zero, model.NewError(model.ErrUnavailable, 503, "Origin rejected execution")
-		}
-		var out model.OriginExecuteReply
-		if err := json.Unmarshal(replyEnv.Result, &out); err != nil {
-			return zero, model.NewError(model.ErrUnavailable, 503, "Malformed OriginExecuteReply")
-		}
-		return out, nil
+		return validateOriginReply(replyEnv, reqID, req.ExecutionID, 0)
 	case <-time.After(b.timeout):
 		b.mu.Lock()
 		delete(b.waiters, reqID)

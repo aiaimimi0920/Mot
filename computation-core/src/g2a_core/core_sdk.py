@@ -13,9 +13,7 @@ import struct
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -31,6 +29,7 @@ from .agent_runtime import (
 )
 from .jcs import jcs_sha256, parse_strict_json
 from .memory import InMemoryCompanionStore, MemoryRecord, SpoilerGuard
+from .network import OutboundHTTPConnection, connect_outbound_socket, open_http_response
 from .schemas import (
     G2A_WIRE_VERSION,
     CapabilityEntry,
@@ -43,6 +42,7 @@ from .schemas import (
     QueueStep,
 )
 from .ssrf import validate_outbound_url_against_ssrf
+from .websocket_frames import WebSocketMessages, validate_server_frame_header
 
 
 def generate_id(prefix: str) -> str:
@@ -68,8 +68,9 @@ def discover_local_hub_manifest(runtime_file: Optional[str] = None, verify_healt
         info = json.load(f)
     core_url = str(info["core_url"]).rstrip("/")
     if verify_health:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f"{core_url}/g2a/v1/health", timeout=2.0) as resp:
+        with open_http_response(f"{core_url}/g2a/v1/health", allow_loopback=True, timeout=2.0) as resp:
+            if resp.status != 200:
+                raise G2AError("unavailable", 503, "Local Intelligent Hub Core health check failed")
             health = json.loads(resp.read().decode("utf-8"))
             if health.get("status") != "ok":
                 raise G2AError("unavailable", 503, "Local Intelligent Hub Core health check failed")
@@ -96,9 +97,9 @@ class FunctionCognitivePlanner:
         self._fn = fn
         try:
             params = inspect.signature(fn).parameters
-            self._accepts_goal = "active_goal" in params or "recent_outcomes" in params
+            self._optional_args = {name for name in ("active_goal", "recent_outcomes") if name in params}
         except (TypeError, ValueError):
-            self._accepts_goal = False
+            self._optional_args = set()
 
     def plan(
         self,
@@ -108,15 +109,10 @@ class FunctionCognitivePlanner:
         active_goal: Optional[AgentGoalState] = None,
         recent_outcomes: Optional[List[ActionOutcomeRecord]] = None,
     ) -> PlanDecision:
-        if self._accepts_goal:
-            return self._fn(
-                capabilities,
-                context,
-                recalled_memories,
-                active_goal=active_goal,
-                recent_outcomes=recent_outcomes,
-            )
-        return self._fn(capabilities, context, recalled_memories)
+        kwargs = {"active_goal": active_goal, "recent_outcomes": recent_outcomes}
+        return self._fn(capabilities, context, recalled_memories, **{
+            key: kwargs[key] for key in self._optional_args
+        })
 
 
 class QueueBuilder:
@@ -500,7 +496,13 @@ class CoreSDK:
                 builder.add_step_auto(resolved_mid, resolved_actor, step_args)
             else:
                 builder.add_step(resolved_mid, resolved_actor, step_args)
-            res = builder.submit_and_wait(timeout_sec=timeout_sec) if wait_terminal else builder.submit()
+            try:
+                res = builder.submit_and_wait(timeout_sec=timeout_sec) if wait_terminal else builder.submit()
+            except G2AError as err:
+                if err.code == "stale_context" and err.fresh_context is not None and attempt == 0:
+                    ctx = err.fresh_context
+                    continue
+                raise
             if res is not None:
                 return res
             if (
@@ -565,6 +567,8 @@ class CoreSDK:
             raise G2AError("revoked", 403, "Session is closed")
         res = self._post_envelope("queue.query", {"queue_id": queue_id}, session_id=self.session_id)
         receipt = QueueReceipt.from_dict(res)
+        if receipt.queue_id != queue_id:
+            raise G2AError("invalid_request", 400, "Queue receipt identity does not match queried queue")
         self._record_receipt(receipt)
         return receipt
 
@@ -573,6 +577,8 @@ class CoreSDK:
             raise G2AError("revoked", 403, "Session is closed")
         res = self._post_envelope("queue.cancel", {"queue_id": queue_id}, session_id=self.session_id)
         receipt = QueueReceipt.from_dict(res)
+        if receipt.queue_id != queue_id:
+            raise G2AError("invalid_request", 400, "Queue receipt identity does not match cancelled queue")
         self._record_receipt(receipt)
         return receipt
 
@@ -601,8 +607,7 @@ class CoreSDK:
         except G2AError as err:
             if err.code in ("revoked", "permission_denied"):
                 self.shutdown_session_cleanly(notify_hub=False)
-            else:
-                time.sleep(0.25)
+            raise
 
     def on_event_session_resumed(self, fresh_ctx: ProjectedContext) -> None:
         self.actions_paused = False
@@ -647,17 +652,15 @@ class CoreSDK:
         plan_fn = self.planner.plan
         try:
             sig = inspect.signature(plan_fn)
-            if "active_goal" in sig.parameters or "recent_outcomes" in sig.parameters:
-                return plan_fn(  # type: ignore[call-arg]
-                    caps,
-                    ctx,
-                    memories,
-                    active_goal=self.goal_tracker.active_goal,
-                    recent_outcomes=self.goal_tracker.recent_outcomes,
-                )
         except (TypeError, ValueError):
-            pass
-        return plan_fn(caps, ctx, memories)
+            sig = None
+        kwargs: Dict[str, Any] = {}
+        if sig is not None:
+            if "active_goal" in sig.parameters:
+                kwargs["active_goal"] = self.goal_tracker.active_goal
+            if "recent_outcomes" in sig.parameters:
+                kwargs["recent_outcomes"] = self.goal_tracker.recent_outcomes
+        return plan_fn(caps, ctx, memories, **kwargs)
 
     def on_context_received(self, ctx: ProjectedContext, _replan_depth: int = 0) -> Optional[QueueReceipt]:
         if self.closed or self.actions_paused or not self.session_id or not self.scope:
@@ -751,7 +754,12 @@ class CoreSDK:
                 intent_summary=decision.intent_summary or "Execute planned companion queue",
                 steps=filtered_steps,
             )
-            rec = self.submit_queue_with_standard_recovery(queue, _replan_depth=_replan_depth, _submit_ctx=effective_ctx)
+            try:
+                rec = self.submit_queue_with_standard_recovery(queue, _replan_depth=_replan_depth, _submit_ctx=effective_ctx)
+            except G2AError as err:
+                if err.code == "stale_context" and err.fresh_context is not None and _replan_depth < 2:
+                    return self.on_context_received(err.fresh_context, _replan_depth=_replan_depth + 1)
+                raise
             if rec is not None and rec.queue_state == "completed" and decision.goal_status == "completed":
                 self.goal_tracker.clear_goal(status="completed")
             return rec
@@ -774,6 +782,8 @@ class CoreSDK:
           2. Player confirmation hold (`pending_confirm_queues`) waking reactively on `queue.confirmed` / `queue.declined`.
         """
         rec = initial_receipt
+        if rec is not None and rec.queue_id != queue_id:
+            raise G2AError("invalid_request", 400, "Queue receipt identity does not match requested queue")
         if rec is not None and rec.queue_state not in ("running", "executing", "awaiting_confirmation"):
             return rec
 
@@ -798,10 +808,7 @@ class CoreSDK:
                 self._goal_wakeup.wait(timeout=min(0.06, max(0.01, end_t - time.monotonic())))
                 continue
 
-            try:
-                rec = self.query_queue(queue_id)
-            except G2AError:
-                break
+            rec = self.query_queue(queue_id)
 
             if rec is not None and rec.queue_state not in ("running", "executing", "awaiting_confirmation"):
                 if submitted_steps is not None:
@@ -1044,6 +1051,8 @@ class CoreSDK:
     ) -> Optional[QueueReceipt]:
         if self.closed or not self.session_id:
             return None
+        if self.actions_paused:
+            raise G2AError("conflict", 409, "Session actions are paused")
         submitted_tuples = [(s.method_id, s.actor, s.args) for s in queue.steps]
         ctx_snap = _submit_ctx or self.latest_context
         # Client-side refusal cooldown pre-filter for proactive queues (avoids redundant 429 network round-trips)
@@ -1060,6 +1069,8 @@ class CoreSDK:
             self.metrics.queues_submitted += 1
             res = self._post_envelope("queue.submit", queue.to_dict(), session_id=self.session_id)
             receipt = QueueReceipt.from_dict(res)
+            if receipt.queue_id != queue.queue_id:
+                raise G2AError("invalid_request", 400, "Queue receipt identity does not match submitted queue")
             self.goal_tracker.record_receipt(receipt, submitted_tuples, ctx_snap)
             self._record_receipt(receipt)
             return receipt
@@ -1086,20 +1097,15 @@ class CoreSDK:
             if err.code == "stale_context":
                 if err.fresh_context is not None:
                     self.latest_context = err.fresh_context
-                    if not self._in_execute_goal and _replan_depth < 2:
-                        return self.on_context_received(err.fresh_context, _replan_depth=_replan_depth + 1)
-                return None
+                # A successor plan owns a different queue identity.
+                raise
             if err.code == "outcome_unknown":
                 # 504 timeout rule: NEVER blindly resend queue.submit or mint a new queue_id; reconcile via queue.query!
                 self.metrics.reconciled_unknowns += 1
                 return self.reconcile_unknown_queue(queue.queue_id)
-            if err.code == "resource_limit":
-                wait_sec = min((err.retry_after_ms or 500) / 1000.0, 2.0)
-                time.sleep(max(wait_sec, 0.01))
-                return None
             if err.code in ("revoked", "permission_denied") and "offline" in err.message.lower():
                 self.shutdown_session_cleanly(notify_hub=False)
-            return None
+            raise
 
     def on_event_queue_confirmed(self, queue_id: str) -> Optional[QueueReceipt]:
         with self._state_lock:
@@ -1136,6 +1142,8 @@ class CoreSDK:
             try:
                 res = self._post_envelope("queue.query", {"queue_id": queue_id}, session_id=self.session_id)
                 receipt = QueueReceipt.from_dict(res)
+                if receipt.queue_id != queue_id:
+                    raise G2AError("invalid_request", 400, "Queue receipt identity does not match queried queue")
                 self._record_receipt(receipt)
                 return receipt
             except G2AError as err:
@@ -1229,23 +1237,25 @@ class CoreSDK:
     def _get_keepalive_conn(self, host: str, port: int, is_https: bool) -> http.client.HTTPConnection:
         key = (host, port, is_https)
         cached = getattr(self._http_tls, "entry", None)
-        if cached is not None and cached[0] == key:
+        now = time.monotonic()
+        # The standalone Hub closes idle sockets after 90 seconds. Long model
+        # planning must not reuse one for a mutation: retire it BEFORE sending,
+        # never retry a POST whose delivery may already have happened.
+        if (cached is not None and cached[0] == key
+                and now - getattr(self._http_tls, "last_used_at", float("-inf")) < 60):
             return cached[1]
         if cached is not None:
-            try:
-                cached[1].close()
-            except Exception:
-                pass
-        if is_https:
-            ctx = self.ssl_context or ssl.create_default_context()
-            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-                host, port, timeout=self.request_timeout_sec, context=ctx
-            )
-        else:
-            conn = http.client.HTTPConnection(host, port, timeout=self.request_timeout_sec)
+            self._reset_keepalive_conn()
+        conn = OutboundHTTPConnection(
+            self.hub_endpoint,
+            allow_loopback=self.allow_loopback,
+            timeout=self.request_timeout_sec,
+            ssl_context=self.ssl_context,
+        )
         with self._pool_lock:
             self._pooled_conns.append(conn)
         self._http_tls.entry = (key, conn)
+        self._http_tls.last_used_at = now
         return conn
 
     def _reset_keepalive_conn(self) -> None:
@@ -1306,12 +1316,18 @@ class CoreSDK:
             "Authorization": f"Bearer {self.auth_token}",
             "Connection": "keep-alive",
         }
-        for attempt in range(2):
+        safe_query = operation in ("queue.query", "context.pull")
+        for attempt in range(2 if safe_query else 1):
             conn = self._get_keepalive_conn(host, port, is_https)
+            request_started = False
             try:
+                if conn.sock is None:
+                    conn.connect()
+                request_started = True
                 conn.request("POST", path, body=body, headers=headers)
                 resp = conn.getresponse()
                 raw = resp.read()
+                self._http_tls.last_used_at = time.monotonic()
                 status = resp.status
                 if raw:
                     parsed = parse_strict_json(raw)
@@ -1321,16 +1337,17 @@ class CoreSDK:
                 raise G2AError("unavailable", status, f"HTTP {status}")
             except G2AError:
                 raise
-            except (TimeoutError, socket.timeout) as tex:
+            except (OSError, http.client.HTTPException, EOFError) as rex:
                 self._reset_keepalive_conn()
-                raise G2AError("outcome_unknown", 504, f"Request timed out: {tex}") from tex
-            except (http.client.RemoteDisconnected, http.client.CannotSendRequest, ConnectionResetError, BrokenPipeError) as rex:
-                self._reset_keepalive_conn()
-                if attempt == 0:
+                if safe_query and attempt == 0:
                     continue
+                if request_started and not safe_query:
+                    raise G2AError("outcome_unknown", 504, f"Hub response lost; request was not replayed: {rex}") from rex
                 raise G2AError("unavailable", 503, f"Hub connection closed: {rex}") from rex
             except Exception as ex:
                 self._reset_keepalive_conn()
+                if request_started and not safe_query:
+                    raise G2AError("outcome_unknown", 504, f"Hub response unavailable; request was not replayed: {ex}") from ex
                 raise G2AError("unavailable", 503, f"Hub connection failed: {ex}") from ex
         raise G2AError("unavailable", 503, "Unreachable")
 
@@ -1377,24 +1394,24 @@ class CoreSDK:
                 }
                 if cursor_id:
                     sse_headers["Last-Event-ID"] = cursor_id
-                req = urllib.request.Request(
-                    stream_url,
-                    method="GET",
-                    headers=sse_headers,
-                )
                 try:
                     if not first_connect:
                         self.on_stream_reconnected()
                         if self.closed:
                             return
                     first_connect = False
-                    handlers: List[Any] = []
-                    if "127.0.0.1" in stream_url or "localhost" in stream_url:
-                        handlers.append(urllib.request.ProxyHandler({}))
-                    if self.ssl_context is not None:
-                        handlers.append(urllib.request.HTTPSHandler(context=self.ssl_context))
-                    opener = urllib.request.build_opener(*handlers)
-                    with opener.open(req, timeout=60.0) as resp:
+                    with open_http_response(
+                        stream_url,
+                        headers=sse_headers,
+                        allow_loopback=self.allow_loopback,
+                        timeout=60.0,
+                        ssl_context=self.ssl_context,
+                    ) as resp:
+                        if resp.status in (401, 403):
+                            self.shutdown_session_cleanly(notify_hub=False)
+                            return
+                        if resp.status != 200 or resp.headers.get_content_type() != "text/event-stream":
+                            raise ConnectionError("Invalid SSE response status or Content-Type")
                         backoff_attempt = 0
                         self._stream_ready.set()
                         data_lines: List[str] = []
@@ -1411,13 +1428,6 @@ class CoreSDK:
                                     self.handle_event_envelope(env)
                             elif line.startswith("data:"):
                                 data_lines.append(line[5:].lstrip(" "))
-                except urllib.error.HTTPError as herr:
-                    if herr.code in (401, 403):
-                        self.shutdown_session_cleanly(notify_hub=False)
-                        return
-                    delay = min(0.15 * (2 ** min(backoff_attempt, 5)), 4.0) * (0.85 + 0.3 * random.random())
-                    backoff_attempt += 1
-                    self._stop_event.wait(delay)
                 except Exception:
                     if self._stop_event.is_set() or self.closed:
                         return
@@ -1477,16 +1487,18 @@ class CoreSDK:
                             return
                     first_connect = False
 
-                    raw_sock = socket.create_connection((host, port), timeout=10.0)
-                    if is_tls:
-                        ctx = self.ssl_context or ssl.create_default_context()
-                        raw_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-                    raw_sock.settimeout(60.0)
+                    raw_sock = connect_outbound_socket(
+                        self.hub_endpoint,
+                        allow_loopback=self.allow_loopback,
+                        timeout=10.0,
+                        ssl_context=self.ssl_context,
+                    )
+                    raw_sock.settimeout(self.request_timeout_sec)
 
                     ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
                     handshake = (
                         f"GET {ws_path} HTTP/1.1\r\n"
-                        f"Host: {host}:{port}\r\n"
+                        f"Host: {'[' + host + ']' if ':' in host else host}:{port}\r\n"
                         "Upgrade: websocket\r\n"
                         "Connection: Upgrade\r\n"
                         f"Sec-WebSocket-Key: {ws_key}\r\n"
@@ -1526,22 +1538,21 @@ class CoreSDK:
 
                     backoff_attempt = 0
                     self._stream_ready.set()
+                    raw_sock.settimeout(60.0)
+                    messages = WebSocketMessages()
                     while not self._stop_event.is_set() and not self.closed:
                         b0, b1 = _recv_exact(raw_sock, 2)
-                        opcode = b0 & 0x0F
-                        masked = (b1 & 0x80) != 0
                         length = b1 & 0x7F
                         if length == 126:
                             length = struct.unpack("!H", _recv_exact(raw_sock, 2))[0]
                         elif length == 127:
                             length = struct.unpack("!Q", _recv_exact(raw_sock, 8))[0]
-                        if length > (4 << 20):
-                            _send_masked_frame(raw_sock, 0x8)
-                            raise ConnectionError("WebSocket frame exceeds 4 MiB limit")
-                        mask_key = _recv_exact(raw_sock, 4) if masked else b""
+                        validate_server_frame_header(b0, b1, length)
                         data = _recv_exact(raw_sock, length) if length > 0 else b""
-                        if masked:
-                            data = bytes(b ^ mask_key[i % 4] for i, b in enumerate(data))
+                        message = messages.accept(b0, data)
+                        if message is None:
+                            continue
+                        opcode, data = message
                         if opcode == 0x8:
                             _send_masked_frame(raw_sock, 0x8)
                             break

@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.join(ROOT_DIR, "interaction-origin", "python", "src")
 from g2a_core import CoreSDK, InMemoryCompanionStore, MemoryRecord
 from g2a_core.cli import HeuristicReferencePlanner
 from g2a_core.conformance import verify_all_14_error_codes_live
+from g2a_core.workbench import _read_dashboard_csrf
 from g2a_origin.demo_host import (
     build_deduction_demo_sdk,
     build_strategy_card_demo_sdk,
@@ -141,6 +142,7 @@ class TestConformanceAndRemainingGenres(unittest.TestCase):
 
             # Toggle allow_visual ON via Trusted Consent port -> visual_ref becomes visible!
             no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            consent_csrf = _read_dashboard_csrf(no_proxy, self.consent_url)
             toggle_req = urllib.request.Request(
                 f"{self.consent_url}/trusted/toggle-modality",
                 data=json.dumps({
@@ -149,7 +151,7 @@ class TestConformanceAndRemainingGenres(unittest.TestCase):
                     "allow_audio": False,
                 }).encode("utf-8"),
                 method="POST",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-G2A-CSRF": consent_csrf},
             )
             with no_proxy.open(toggle_req, timeout=3.0):
                 pass

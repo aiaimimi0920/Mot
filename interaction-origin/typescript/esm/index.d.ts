@@ -1,1 +1,81 @@
-export * from "../src/index.js";
+import { canonicalizeJcs, jcsSha256, parseStrictJson } from "./jcs.js";
+import { type CapabilityEntry, type DomainEffectHandler, type ActiveMethodGrant, type OriginExecuteReply, type OriginExecuteRequest, type StepExecutionToken, type SlotPublishOptions, type QuickOriginConfig } from "./models.js";
+export { G2AOriginError } from "./protocol.js";
+export * from "./models.js";
+export * from "./schema.js";
+export { discoverLocalHubOriginUrl } from "./origin_transport.js";
+/**
+ * Tier 1 Interaction Origin SDK for Browser / HTML5 / Three.js / Tauri / Node 20+ games (G2A V0.0.1).
+ * Uses zero-inbound-port streaming ("pull://origin.execute") over EventSource or universal fetch ReadableStream.
+ */
+export declare class OriginSDK {
+    readonly slotId: string;
+    readonly hubOriginBaseUrl: string;
+    readonly roleKind: "companion" | "independent_npc";
+    readonly billingMode: "player_metered" | "developer_sponsored";
+    private readonly onChatDelivered?;
+    readonly originToken: string;
+    readonly roomId: string;
+    readonly factionId: string;
+    private capabilities;
+    private actors;
+    private modules;
+    private inFlight;
+    private ledger;
+    private get pendingSettled();
+    private executionFingerprints;
+    private cancelFailures;
+    private extensionsData;
+    private streamAbort;
+    lastTransportError: unknown;
+    private readonly sync;
+    get currentEpoch(): number;
+    set currentEpoch(value: number);
+    get currentRev(): number;
+    set currentRev(value: number);
+    get syncEnabled(): boolean;
+    set syncEnabled(value: boolean);
+    constructor(slotId: string, hubOriginBaseUrl?: string, roleKind?: "companion" | "independent_npc", billingMode?: "player_metered" | "developer_sponsored", onChatDelivered?: ((audience: string, text: string) => void) | undefined, originToken?: string, roomId?: string, factionId?: string);
+    private visualRef;
+    private audioRef;
+    private allowedTimelineTags;
+    private lastCapPayload;
+    get framesSynced(): number;
+    get zeroChangeSkips(): number;
+    static connectQuick(config: QuickOriginConfig): Promise<OriginSDK>;
+    close(notifyOffline?: boolean): Promise<void>;
+    [Symbol.asyncDispose](): Promise<void>;
+    registerCapability(def: CapabilityEntry, handler: DomainEffectHandler): void;
+    bindActorSubject(actor: string, instance: unknown): void;
+    bindStateModule(name: string, snapshotFn: () => Record<string, unknown>, grantsFn: () => ActiveMethodGrant[]): void;
+    attachExtensionData(extName: string, data: Record<string, unknown>): void;
+    attachVisualFrame(visualRef: Record<string, unknown>): void;
+    attachAudioSegment(audioRef: Record<string, unknown>): void;
+    setAllowedTimelineTags(tags: string[]): void;
+    publishCapabilitiesAndStartOutboundStream(options?: SlotPublishOptions): Promise<void>;
+    startOutboundExecuteStream(): Promise<void>;
+    stopOutboundExecuteStream(): void;
+    flushDirtySync(significantEvent?: boolean): Promise<boolean>;
+    flushFullSync(): Promise<void>;
+    handleOriginExecute(req: OriginExecuteRequest): Promise<OriginExecuteReply>;
+    private storeLedgerReply;
+    isStepInFlight(executionId: string): boolean;
+    createStepToken(executionId: string): StepExecutionToken;
+    completeStep(executionId: string, succeeded: boolean, summary?: Record<string, unknown>, reason?: string): Promise<void>;
+    completeStepsBatch(settlements: Array<{
+        executionId: string;
+        succeeded: boolean;
+        summary?: Record<string, unknown>;
+        reason?: string;
+    }>): Promise<number>;
+    cancelInFlightStep(executionId: string): Promise<OriginExecuteReply>;
+    reportPlayerCommand(text: string): Promise<void>;
+    reportPresenceChanged(online: boolean, remainingOnlineHumans?: number): Promise<void>;
+    reportEmergencyStop(): Promise<void>;
+    advanceEpoch(): Promise<void>;
+    reportQueueApproval(sessionId: string, queueId: string, queueDigest: string, fingerprint: string, approved: boolean): Promise<void>;
+    reportNpcHostHandoff(newPlayerId: string): Promise<void>;
+    private collectView;
+    private postToHub;
+}
+export { canonicalizeJcs, jcsSha256, parseStrictJson };

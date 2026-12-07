@@ -38,6 +38,7 @@ mono_crash.*.json
 .history/
 __pycache__/
 .venv/
+.venv-release/
 *.lib
 *.exp
 .env

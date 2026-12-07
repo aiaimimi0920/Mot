@@ -7,6 +7,7 @@
 #include <mutex>
 #include <queue>
 #include <functional>
+#include <future>
 
 #include "g2a/http_transport.hpp"
 #include "g2a/origin_sdk.hpp"
@@ -62,6 +63,14 @@ public:
 
 private:
     bool TickGameThread(float DeltaTime);
+    struct PendingExecute
+    {
+        g2a::OriginExecuteRequest Request;
+        std::promise<g2a::OriginExecuteReply> Reply;
+    };
+    std::mutex PendingMutex;
+    std::queue<std::shared_ptr<PendingExecute>> PendingRequests;
+    bool Stopping = false;
 
     std::unique_ptr<g2a::http::HttpHubTransportClient> Transport;
     std::unique_ptr<g2a::OriginSdk> Sdk;

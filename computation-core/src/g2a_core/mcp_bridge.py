@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import copy
 import http.server
+import ipaddress
 import json
+import math
 import re
 import socketserver
 import sys
 import threading
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 from .agent_runtime import resolve_prerequisite_steps
 from .core_sdk import CoreSDK
@@ -257,8 +260,12 @@ class G2AMCPServer:
 
     def handle_jsonrpc(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         req_id = req.get("id")
-        method = str(req.get("method", ""))
-        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        if req.get("jsonrpc") != "2.0" or not isinstance(req.get("method"), str):
+            return self._err(req_id, -32600, "Invalid JSON-RPC request")
+        if "params" in req and not isinstance(req["params"], dict):
+            return self._err(req_id, -32602, "params must be an object")
+        method = req["method"]
+        params = req.get("params", {})
 
         # JSON-RPC 2.0 notifications have no "id" and expect no response
         if "id" not in req:
@@ -312,7 +319,9 @@ class G2AMCPServer:
                 return self._ok(req_id, {"tools": self._list_mcp_tools()})
             if method == "tools/call":
                 t_name = str(params.get("name", ""))
-                t_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                t_args = params.get("arguments", {})
+                if not isinstance(t_args, dict):
+                    return self._err(req_id, -32602, "arguments must be an object")
                 return self._ok(req_id, self._call_mcp_tool(t_name, t_args))
 
             return self._err(req_id, -32601, f"Method not found: {method}")
@@ -358,7 +367,7 @@ class G2AMCPServer:
                     SpoilerGuard(
                         current_epoch=ctx.epoch,
                         game_origin_id=scope.game_instance_id,
-                        allowed_timeline_tags=set(ctx.allowed_timeline_tags) if ctx.allowed_timeline_tags else None,
+                        allowed_timeline_tags=set(ctx.allowed_timeline_tags) if ctx.allowed_timeline_tags is not None else None,
                     ),
                 )
                 if scope is not None
@@ -432,11 +441,15 @@ class G2AMCPServer:
             return {"isError": False, "content": [{"type": "text", "text": self._read_resource("g2a://context/live")["contents"][0]["text"]}]}
 
         if name == "g2a_send_chat":
-            res = self.sdk.send_chat(str(args.get("text", "")), audience=str(args.get("audience", "player_only")))
+            if not isinstance(args.get("text"), str) or args.get("audience", "player_only") not in ("player_only", "party", "public"):
+                raise G2AError("invalid_arguments", 400, "Invalid chat text or audience")
+            res = self.sdk.send_chat(args["text"], audience=args.get("audience", "player_only"))
             return {"isError": False, "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]}
 
         if name == "g2a_remember":
             from .agent_runtime import AgentGoalTracker
+            if not isinstance(args.get("note"), str) or not args["note"].strip():
+                raise G2AError("invalid_arguments", 400, "note must be a non-empty string")
 
             ctx = self._current_context()
             scope = self.sdk.scope
@@ -450,10 +463,16 @@ class G2AMCPServer:
             return {"isError": False, "content": [{"type": "text", "text": json.dumps(rec.to_dict() if rec else {}, ensure_ascii=False)}]}
 
         if name == "g2a_execute_goal":
+            turns = args.get("max_turns", 5)
+            timeout = args.get("timeout_sec", 8.0)
+            if (
+                not isinstance(args.get("objective"), str) or not args["objective"].strip()
+                or type(turns) is not int or not 1 <= turns <= 12
+                or type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0.5 <= timeout <= 60
+            ):
+                raise G2AError("invalid_arguments", 400, "Invalid objective, max_turns or timeout_sec")
             rep = self.sdk.execute_goal(
-                str(args.get("objective", "")),
-                max_turns=int(args.get("max_turns", 5)),
-                timeout_sec=float(args.get("timeout_sec", 8.0)),
+                args["objective"], max_turns=turns, timeout_sec=float(timeout),
             )
             return {
                 "isError": not rep.succeeded,
@@ -554,6 +573,13 @@ class G2AMCPServer:
                     sys.stdout.flush()
 
     def start_http(self, host: str = "127.0.0.1", port: int = 0) -> str:
+        if host == "localhost":
+            host = "127.0.0.1"
+        try:
+            if not ipaddress.ip_address(host).is_loopback:
+                raise ValueError("MCP HTTP is restricted to loopback addresses")
+        except ValueError as exc:
+            raise ValueError("MCP HTTP is restricted to literal loopback addresses") from exc
         mcp_ref = self
 
         class _MCPHandler(http.server.BaseHTTPRequestHandler):
@@ -563,12 +589,33 @@ class G2AMCPServer:
                 return
 
             def do_POST(self) -> None:
-                if self.path.split("?", 1)[0] not in ("/mcp", "/"):
-                    self.send_response(404)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
+                self.connection.settimeout(10.0)
+                try:
+                    authority = urlsplit("//" + self.headers.get("Host", ""))
+                    host_allowed = authority.hostname in (host, "localhost") and authority.port == self.server.server_port
+                except ValueError:
+                    host_allowed = False
+                # Native MCP clients do not send Origin. Reject browser-origin
+                # traffic and rebinding rather than exposing a local action API.
+                if not host_allowed or self.headers.get("Origin") is not None:
+                    self._reject_http(403)
                     return
-                cl = int(self.headers.get("Content-Length", "0"))
+                if self.path.split("?", 1)[0] not in ("/mcp", "/"):
+                    self._reject_http(404)
+                    return
+                if self.headers.get_content_type() != "application/json":
+                    self._reject_http(415)
+                    return
+                try:
+                    if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+                        raise ValueError("Ambiguous body framing")
+                    cl = int(self.headers.get("Content-Length", "0"))
+                    if cl < 0 or cl > 4 << 20:
+                        self._reject_http(413)
+                        return
+                except ValueError:
+                    self._reject_http(400)
+                    return
                 raw = self.rfile.read(cl) if cl > 0 else b"{}"
                 try:
                     req = parse_strict_json(raw)
@@ -591,6 +638,13 @@ class G2AMCPServer:
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
                 self.wfile.write(out)
+
+            def _reject_http(self, status: int) -> None:
+                self.close_connection = True
+                self.send_response(status)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
 
         self._httpd = _QuietMCPHTTPServer((host, port), _MCPHandler)
         h, p = self._httpd.server_address

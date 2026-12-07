@@ -13,23 +13,39 @@ Mot 面向游戏与 AI 伙伴之间的交互，目标是形成开放、可独立
 | 目录 / 子仓库 | 在 Mot 中的角色 | 当前状态 |
 | --- | --- | --- |
 | [G2A/docs/standard](G2A/docs/standard/README.md) | **G2A `V0.0.1` 正式协议规范与双语伪代码实现规范** | `V0.0.1` 基线锁定（含中英主规范与中英伪代码 API 蓝图） |
-| [interaction-origin](interaction-origin/README.md) | **第一层：交互源点多引擎 SDK 套件**（Python / C# + Unity UPM / Godot 4 GDScript / C++17 / TypeScript + HTML5 可玩源点游戏） | `V0.0.1` 独立源码目录（支持信号快照、空间脏差分、无入站端口出站流、多人阵营隔离与五大品类示例） |
+| [interaction-origin](interaction-origin/README.md) | **第一层：交互源点多引擎 SDK 套件**（Python / C# / Godot 4 GDScript / C++17 / Rust / TypeScript；含 Unity、Unreal 适配原型） | `V0.0.1` 独立源码目录（支持信号快照、空间脏差分、无入站端口出站流、多人阵营隔离与五大品类示例；引擎兼容边界见审计记录） |
 | [intelligent-hub](intelligent-hub/README.md) | **第二层：智能枢纽独立守护进程**（Go 零依赖单文件 + 玩家安全审批 Web 中心 + NAT 出站隧道） | `V0.0.1` 独立源码目录（含持久化去重账本、整队单次确认门禁、SSE/WebSocket 双模推送、浏览器 CORS 兼容、多人阵营保密隔离与临时 ECDSA TLS 1.3） |
-| [computation-core](computation-core/README.md) | **第三层：演算中枢 SDK 与独立运行体**（Python + TypeScript `@g2a/computation-core` + Ollama/OpenAI 防注入规划器 + SQLite/HTTP 记忆服 + 云端中继服） | `V0.0.1` 独立源码目录（含 14 项标准错误码在线符合性套件、TLS 1.3 `wss://` 流、`g2a-core demo` 与 `g2a-core playground` 三端可视化联调工作台） |
+| [computation-core](computation-core/README.md) | **第三层：演算中枢 SDK 与独立运行体**（Python / TypeScript / Go / C#；含 Ollama/OpenAI 规划器、SQLite/HTTP 记忆服与云端中继服） | `V0.0.1` 独立源码目录（含 14 项标准错误码在线符合性套件、TLS 1.3 `wss://` 流、`g2a-core demo` 与 `g2a-core playground` 三端可视化联调工作台） |
 | [G2A](G2A/README.md) | 协议演进仓库、机器契约与早期实验验证归档 | 承载 `docs/standard/` `V0.0.1` 标准文档及早期研究历史 |
 | [MotGUI](MotGUI/README.md) | 可选伙伴应用的桌面呈现与用户入口 | 保留旧 Godot 客户端；拆仓后的运行路径仍待适配 |
 | [MotCore](MotCore/README.md) | 可选伙伴应用的智能运行时设计归档 | 设计文档归档；不作为协议必需依赖 |
 | [MotPlugin](MotPlugin/README.md) | 可选伙伴应用的功能插件及服务适配 | 保留旧插件源码，尚未恢复完整装配 |
 
-一键编译并验证全部四语言（Go / C++17 / C# / Python）`V0.0.1` 实现与跨进程全链路测试，或构建跨平台发行压缩包与独立子仓库导出：
+编译并验证 Go / C++17 / C# / Python / Rust / TypeScript SDK 与跨进程联调，以及 Godot GDScript headless 回归。先在两个 TypeScript 包目录执行 `npm ci`；验证不会替代 Unity Editor / Unreal UBT 和人工游戏验收。审计覆盖及限制见 [实现审计记录](docs/G2A_IMPLEMENTATION_REVIEW.md)。
 
 ```sh
-python scripts/verify_v0_0_1_all.py
+python scripts/verify_v0_0_1_all.py --godot <本机Godot可执行文件>
+# 仅SDK矩阵（明确不包含Godot）：
+python scripts/verify_v0_0_1_all.py --skip-godot
+# 单独构建发行压缩包与独立子仓库导出，不属于上述验证：
 python scripts/build_releases.py
 python scripts/split_standalone_repos.py --output-dir ../g2a-standalone-repos
 ```
 
 游戏及第三方伙伴可以独立实现协议，无需安装 MotGUI、MotCore 或 MotPlugin，也不依赖 Mot 账号、服务器、模型或记忆存储。桌面形象、窗口、资源传输和跨设备恢复属于可选能力，不能成为所有游戏的隐含接入门槛。
+
+## 第一版 Windows 三件套
+
+独立 Hub、Godot 插件/可玩示例、无需安装 Python 的独立 Agent，使用同一 `0.0.1`
+协议。启动顺序、权限边界、规则/LLM 模式和关闭流程见 [首版交付说明](docs/FIRST_DELIVERY.md)。
+打包入口是 `scripts/build_desktop_release.py`，发行包真实进程验收入口是
+`scripts/verify_desktop_delivery.py`；只有对应 `verification-receipt.json` 为 `passed`
+的包可称已通过自动化交付验收。该验收不代替真人试玩或真实外部模型账号验证。
+
+2026-11-27 本机已通过的交付目录为
+`release-artifacts/desktop-v0.0.1-20261127-r4`；其中提供两个独立 EXE、
+Godot 插件 zip、可玩项目、对应源码及摘要。先启动 Hub，再运行 Godot 示例，
+最后连接 Agent 并在 Hub 审批。其他候选目录的失败收据不代表本次交付通过。
 
 ## 从哪里开始
 

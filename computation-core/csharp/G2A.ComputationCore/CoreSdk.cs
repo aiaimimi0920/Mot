@@ -77,7 +77,7 @@ public sealed class CoreSdk : IAsyncDisposable
         _memoryStore = memoryStore;
         _allowLoopback = allowLoopback;
         _streamMode = streamMode;
-        _http = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(12) };
+        _http = new HttpClient(SsrfGuard.CreateHttpHandler(allowLoopback)) { Timeout = TimeSpan.FromSeconds(12) };
     }
 
     public CoreSdk(
@@ -276,10 +276,46 @@ public sealed class CoreSdk : IAsyncDisposable
 
     public async Task<bool> ResumeSessionAsync(CancellationToken ct = default)
     {
-        var el = await PostEnvelopeAsync("session.resume", new Dictionary<string, object?>(), SessionId, null, ct);
+        string? sid;
+        CancellationTokenSource? owner;
+        lock (_gate) { sid = SessionId; owner = _bgCts; }
+        var el = await PostEnvelopeAsync("session.resume", new Dictionary<string, object?>(), sid, null, ct);
         bool paused = el.TryGetProperty("actions_paused", out var ap) && ap.ValueKind == JsonValueKind.True;
-        lock (_gate) { ActionsPaused = paused; }
+        var fresh = el.TryGetProperty("latest_context", out var lc) && lc.ValueKind == JsonValueKind.Object
+            ? ParseProjectedContext(lc) : null;
+        lock (_gate)
+        {
+            if (Closed || sid != SessionId || owner != _bgCts) return true;
+            ActionsPaused = paused;
+            if (fresh != null) _latestContext = fresh;
+        }
         return paused;
+    }
+
+    private async Task<bool> ResumeBeforeReconnectAsync(CancellationToken ct)
+    {
+        string? sid;
+        CancellationTokenSource? owner;
+        lock (_gate)
+        {
+            if (Closed || ct.IsCancellationRequested) return false;
+            sid = SessionId;
+            owner = _bgCts;
+            ActionsPaused = true;
+        }
+        try
+        {
+            await ResumeSessionAsync(ct);
+            lock (_gate) return !Closed && !ct.IsCancellationRequested && sid == SessionId && owner == _bgCts;
+        }
+        catch (G2ACoreException gex) when (gex.Code is "revoked" or "permission_denied")
+        {
+            bool current;
+            lock (_gate) current = !Closed && !ct.IsCancellationRequested && sid == SessionId && owner == _bgCts;
+            if (current) await ShutdownAsync(false);
+        }
+        catch when (!ct.IsCancellationRequested) { }
+        return false;
     }
 
     public async Task<ProjectedContext> PullContextAsync(CancellationToken ct = default)
@@ -334,6 +370,7 @@ public sealed class CoreSdk : IAsyncDisposable
         lock (_gate)
         {
             if (Closed || string.IsNullOrEmpty(SessionId)) return null;
+            if (ActionsPaused) throw new G2ACoreException("conflict", 409, "Session actions are paused");
             sid = SessionId;
             foreach (var k in _refusalCooldowns.Where(kv => now >= kv.Value).Select(kv => kv.Key).ToList())
                 _refusalCooldowns.Remove(k);
@@ -343,9 +380,14 @@ public sealed class CoreSdk : IAsyncDisposable
 
         try
         {
-            lock (_gate) { _queuesSubmitted++; }
+            lock (_gate)
+            {
+                if (Closed || sid != SessionId) return null;
+                if (ActionsPaused) throw new G2ACoreException("conflict", 409, "Session actions are paused");
+                _queuesSubmitted++;
+            }
             var res = await PostEnvelopeAsync("queue.submit", queue, sid, null, ct);
-            return res.Deserialize<QueueReceipt>();
+            return ValidateQueueReceipt(queue.QueueId, res.Deserialize<QueueReceipt>());
         }
         catch (G2ACoreException gex)
         {
@@ -376,9 +418,8 @@ public sealed class CoreSdk : IAsyncDisposable
             if (gex.Code == "stale_context" && gex.FreshContext != null)
             {
                 lock (_gate) { _latestContext = gex.FreshContext; }
-                if (depth < 2)
-                    return await OnContextReceivedAsync(gex.FreshContext, depth + 1, ct);
-                return null;
+                // A replanned queue has its own identity and cannot complete this call.
+                throw;
             }
             if (gex.Code == "outcome_unknown")
                 return await QueryQueueAsync(queue.QueueId, ct);
@@ -389,13 +430,20 @@ public sealed class CoreSdk : IAsyncDisposable
     public async Task<QueueReceipt?> QueryQueueAsync(string queueId, CancellationToken ct = default)
     {
         var el = await PostEnvelopeAsync("queue.query", new Dictionary<string, object?> { ["queue_id"] = queueId }, SessionId, null, ct);
-        return el.Deserialize<QueueReceipt>();
+        return ValidateQueueReceipt(queueId, el.Deserialize<QueueReceipt>());
     }
 
     public async Task<QueueReceipt?> CancelQueueAsync(string queueId, CancellationToken ct = default)
     {
         var el = await PostEnvelopeAsync("queue.cancel", new Dictionary<string, object?> { ["queue_id"] = queueId }, SessionId, null, ct);
-        return el.Deserialize<QueueReceipt>();
+        return ValidateQueueReceipt(queueId, el.Deserialize<QueueReceipt>());
+    }
+
+    private static QueueReceipt ValidateQueueReceipt(string queueId, QueueReceipt? receipt)
+    {
+        if (receipt == null || receipt.QueueId != queueId)
+            throw new G2ACoreException("invalid_response", 502, $"Receipt queue_id does not match '{queueId}'");
+        return receipt;
     }
 
     public async Task SendChatAsync(string text, string audience = "player_only", CancellationToken ct = default)
@@ -421,6 +469,7 @@ public sealed class CoreSdk : IAsyncDisposable
         var rec = await SubmitQueueWithRecoveryAsync(pending, ct);
         if (rec != null)
         {
+            ValidateQueueReceipt(queueId, rec);
             lock (_gate) { _confirmedReceipts[queueId] = rec; }
         }
         return rec;
@@ -450,6 +499,7 @@ public sealed class CoreSdk : IAsyncDisposable
     {
         static bool IsNonTerminal(string? st) => st is "running" or "executing" or "awaiting_confirmation";
         var rec = initialReceipt;
+        if (rec != null) ValidateQueueReceipt(queueId, rec);
         if (rec != null && !IsNonTerminal(rec.QueueState)) return rec;
 
         while (!ct.IsCancellationRequested && !Closed)
@@ -466,6 +516,7 @@ public sealed class CoreSdk : IAsyncDisposable
                 return new QueueReceipt(queueId, "cancelled", new List<StepReceipt>());
             if (confRec != null)
             {
+                ValidateQueueReceipt(queueId, confRec);
                 if (!IsNonTerminal(confRec.QueueState)) return confRec;
                 rec = confRec;
             }
@@ -479,7 +530,7 @@ public sealed class CoreSdk : IAsyncDisposable
             {
                 rec = await QueryQueueAsync(queueId, ct);
             }
-            catch (G2ACoreException)
+            catch (G2ACoreException gex) when (gex.Code != "invalid_response")
             {
                 break;
             }
@@ -760,16 +811,12 @@ public sealed class CoreSdk : IAsyncDisposable
             lock (_gate) { baseEp = _hubEndpoint; tok = _authToken; sid = SessionId ?? ""; lastId = _lastEventId; }
             if (isReconnect)
             {
-                try
+                if (!await ResumeBeforeReconnectAsync(ct))
                 {
-                    await ResumeSessionAsync(ct);
+                    if (Closed || ct.IsCancellationRequested) return;
+                    await Task.Delay(Math.Min(150 * (1 << Math.Min(attempt++, 5)), 4000), ct);
+                    continue;
                 }
-                catch (G2ACoreException gex) when (gex.Code is "revoked" or "permission_denied")
-                {
-                    await ShutdownAsync(false);
-                    return;
-                }
-                catch { }
             }
             using var ws = new ClientWebSocket();
             ws.Options.SetRequestHeader("Authorization", $"Bearer {tok}");
@@ -780,7 +827,7 @@ public sealed class CoreSdk : IAsyncDisposable
                            (isReconnect ? "&replay=1" + (!string.IsNullOrEmpty(lastId) ? $"&last_event_id={Uri.EscapeDataString(lastId)}" : "") : "");
             try
             {
-                await ws.ConnectAsync(new Uri(wsUrl), ct);
+                await ws.ConnectAsync(new Uri(wsUrl), _http, ct);
                 attempt = 0;
                 _streamReady.TrySetResult(true);
                 using var ms = new MemoryStream();
@@ -803,6 +850,7 @@ public sealed class CoreSdk : IAsyncDisposable
                 if (ct.IsCancellationRequested || Closed) return;
             }
         Reconnect:
+            lock (_gate) { ActionsPaused = true; }
             isReconnect = true;
             int backoffMs = Math.Min(150 * (1 << Math.Min(attempt++, 5)), 4000);
             try { await Task.Delay(backoffMs, ct); } catch { return; }
@@ -819,16 +867,12 @@ public sealed class CoreSdk : IAsyncDisposable
             lock (_gate) { baseEp = _hubEndpoint; tok = _authToken; sid = SessionId ?? ""; lastId = _lastEventId; }
             if (isReconnect)
             {
-                try
+                if (!await ResumeBeforeReconnectAsync(ct))
                 {
-                    await ResumeSessionAsync(ct);
+                    if (Closed || ct.IsCancellationRequested) return;
+                    await Task.Delay(Math.Min(150 * (1 << Math.Min(attempt++, 5)), 4000), ct);
+                    continue;
                 }
-                catch (G2ACoreException gex) when (gex.Code is "revoked" or "permission_denied")
-                {
-                    await ShutdownAsync(false);
-                    return;
-                }
-                catch { }
             }
             string url = $"{baseEp}/g2a/v1/core/events?session_id={Uri.EscapeDataString(sid)}" +
                          (isReconnect ? "&replay=1" + (!string.IsNullOrEmpty(lastId) ? $"&last_event_id={Uri.EscapeDataString(lastId)}" : "") : "");
@@ -868,6 +912,7 @@ public sealed class CoreSdk : IAsyncDisposable
             {
                 if (ct.IsCancellationRequested || Closed) return;
             }
+            lock (_gate) { ActionsPaused = true; }
             isReconnect = true;
             int backoffMs = Math.Min(150 * (1 << Math.Min(attempt++, 5)), 4000);
             try { await Task.Delay(backoffMs, ct); } catch { return; }

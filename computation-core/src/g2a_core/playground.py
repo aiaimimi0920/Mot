@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import functools
 import http.server
+import inspect
 import json
+import math
 import os
 import socketserver
 import subprocess
@@ -12,6 +14,7 @@ import time
 import uuid
 import webbrowser
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from .cli import HeuristicReferencePlanner
 from .core_sdk import CoreSDK, discover_local_hub_manifest
@@ -49,11 +52,15 @@ class _TracingPlanner:
         recent_outcomes: Any = None,
     ) -> PlanDecision:
         try:
-            decision = self._inner.plan(
-                capabilities, context, recalled_memories, active_goal=active_goal, recent_outcomes=recent_outcomes
-            )
-        except TypeError:
-            decision = self._inner.plan(capabilities, context, recalled_memories)
+            params = inspect.signature(self._inner.plan).parameters
+        except (TypeError, ValueError):
+            params = {}
+        kwargs = {}
+        if "active_goal" in params:
+            kwargs["active_goal"] = active_goal
+        if "recent_outcomes" in params:
+            kwargs["recent_outcomes"] = recent_outcomes
+        decision = self._inner.plan(capabilities, context, recalled_memories, **kwargs)
         entry = {
             "timestamp_ms": int(time.time() * 1000),
             "epoch": context.epoch,
@@ -226,12 +233,13 @@ class LivePlaygroundStack:
                 return
 
             def _check_loopback_host(self) -> bool:
-                raw_host = self.headers.get("Host", "").strip().lower()
-                if raw_host.startswith("["):
-                    host = raw_host.split("]", 1)[0].lstrip("[")
-                else:
-                    host = raw_host.split(":", 1)[0]
-                if host and host not in ("127.0.0.1", "localhost", "::1"):
+                self.connection.settimeout(10.0)
+                try:
+                    parsed = urlsplit("//" + self.headers.get("Host", ""))
+                    valid = parsed.hostname in ("127.0.0.1", "localhost") and parsed.port == self.server.server_port
+                except ValueError:
+                    valid = False
+                if not valid:
                     self._send_json(403, {"error": "forbidden_host_dns_rebinding_guard"}, force_close=True)
                     return False
                 return True
@@ -244,6 +252,7 @@ class LivePlaygroundStack:
             def _send_json(self, status: int, body: Any, force_close: bool = False) -> None:
                 raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
                 want_close = force_close or self.headers.get("Connection", "").strip().lower() == "close"
+                self.close_connection = want_close
                 self.send_response(status)
                 self._send_security_headers()
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -306,14 +315,24 @@ class LivePlaygroundStack:
             def do_POST(self) -> None:
                 if not self._check_loopback_host():
                     return
+                origin = self.headers.get("Origin")
+                if origin is not None and origin != f"http://{self.headers.get('Host')}":
+                    self._send_json(403, {"error": "forbidden_origin"}, force_close=True)
+                    return
+                if self.headers.get_content_type() != "application/json":
+                    self._send_json(415, {"error": "unsupported_media_type"}, force_close=True)
+                    return
                 try:
+                    if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+                        raise ValueError("Ambiguous body framing")
                     cl = int(self.headers.get("Content-Length", "0"))
                 except ValueError:
-                    self._send_json(400, {"error": "invalid_content_length"})
+                    self._send_json(400, {"error": "invalid_content_length"}, force_close=True)
                     return
                 if cl < 0 or cl > MAX_CONSOLE_BODY_BYTES:
                     self._send_json(413, {"error": "payload_too_large"}, force_close=True)
                     return
+                self.connection.settimeout(10.0)
                 raw = self.rfile.read(cl) if cl > 0 else b"{}"
                 try:
                     data = parse_strict_json(raw) if raw.strip() else {}
@@ -327,6 +346,9 @@ class LivePlaygroundStack:
                     self._send_json(200, {"attached": ok, "session_id": stack_ref._sdk.session_id if stack_ref._sdk else None})
                     return
                 if self.path == "/api/memories":
+                    if not isinstance(data.get("content"), str) or not 1 <= len(data["content"].strip()) <= 16384 or not isinstance(data.get("pinned", True), bool):
+                        self._send_json(400, {"error": "invalid_arguments"})
+                        return
                     assert stack_ref._store is not None
                     mid = f"mem-{uuid.uuid4().hex[:8]}"
                     rec = MemoryRecord(
@@ -341,11 +363,22 @@ class LivePlaygroundStack:
                     self._send_json(200, {"saved": rec.to_dict()})
                     return
                 if self.path == "/api/memories/delete":
+                    if not isinstance(data.get("memory_id"), str) or not data["memory_id"]:
+                        self._send_json(400, {"error": "invalid_arguments"})
+                        return
                     assert stack_ref._store is not None
                     ok = stack_ref._store.delete_player_record("player-local", str(data.get("memory_id", "")))
                     self._send_json(200, {"deleted": ok})
                     return
                 if self.path == "/api/goal":
+                    turns, timeout = data.get("max_turns", 5), data.get("timeout_sec", 8.0)
+                    if (
+                        not isinstance(data.get("objective"), str) or not data["objective"].strip()
+                        or type(turns) is not int or not 1 <= turns <= 12
+                        or type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0.5 <= timeout <= 60
+                    ):
+                        self._send_json(400, {"error": "invalid_arguments"})
+                        return
                     if not stack_ref._sdk or not stack_ref.try_attach_core():
                         self._send_json(503, {"error": "unavailable", "message": "CoreSDK not yet attached to slot"})
                         return

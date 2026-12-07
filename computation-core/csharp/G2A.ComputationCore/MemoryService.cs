@@ -85,9 +85,9 @@ public sealed class InMemoryCompanionStore
                 {
                     if (r.MaxDisclosureScope == "private_player_only") return false;
                     if (r.MaxDisclosureScope == "same_game_companion" &&
-                        !string.IsNullOrEmpty(r.GameOriginId) &&
-                        !string.IsNullOrEmpty(guard.GameOriginId) &&
-                        r.GameOriginId != guard.GameOriginId) return false;
+                        (string.IsNullOrEmpty(r.GameOriginId) ||
+                         string.IsNullOrEmpty(guard.GameOriginId) ||
+                         r.GameOriginId != guard.GameOriginId)) return false;
                     if (r.ObservedEpoch.HasValue && guard.CurrentEpoch > 0 && r.ObservedEpoch.Value > guard.CurrentEpoch)
                         return false;
                     if (allowedTags != null && !string.IsNullOrEmpty(r.TimelineTag) && !allowedTags.Contains(r.TimelineTag))
@@ -204,7 +204,7 @@ public sealed class MemoryService
 
             foreach (var rec in bundle.Records)
             {
-                if (sel is { Count: > 0 } && !sel.Contains(rec.MemoryId)) continue;
+                if (sel != null && !sel.Contains(rec.MemoryId)) continue;
                 if (string.IsNullOrWhiteSpace(rec.Content) || !ValidSources.Contains(rec.EpistemicSource) || !ScopeRank.TryGetValue(rec.MaxDisclosureScope, out int rRank))
                 {
                     statuses[rec.MemoryId] = "rejected";

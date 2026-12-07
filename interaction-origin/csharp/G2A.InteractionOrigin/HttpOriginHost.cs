@@ -21,7 +21,7 @@ public sealed class HttpHubTransportClient : IHubTransportClientPort, IDisposabl
     {
         _endpointUrl = hubOriginBaseUrl.TrimEnd('/') + "/g2a/v1/origin";
         _sharedToken = sharedToken;
-        var handler = new SocketsHttpHandler { UseProxy = false };
+        var handler = new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false };
         _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
     }
 
@@ -71,9 +71,17 @@ public sealed class HttpHubTransportClient : IHubTransportClientPort, IDisposabl
 
         using var resp = _http.Send(req);
         string respBody = new StreamReader(resp.Content.ReadAsStream(), Encoding.UTF8).ReadToEnd();
-        if (!resp.IsSuccessStatusCode)
+        using var doc = JcsDigest.ParseStrictDocument(respBody);
+        var root = doc.RootElement;
+        if (!resp.IsSuccessStatusCode || !root.TryGetProperty("acceptance", out var accepted) ||
+            accepted.GetString() != "accepted")
         {
-            throw new G2AOriginException("unavailable", (int)resp.StatusCode, $"Hub returned {(int)resp.StatusCode}: {respBody}");
+            if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
+                throw new G2AOriginException(
+                    error.GetProperty("code").GetString() ?? "unavailable",
+                    error.GetProperty("http_status").GetInt32(),
+                    error.TryGetProperty("message", out var message) ? message.GetString() ?? "" : "");
+            throw new G2AOriginException("unavailable", (int)resp.StatusCode, $"Hub returned {(int)resp.StatusCode}");
         }
     }
 
@@ -168,6 +176,7 @@ public sealed class LoopbackExecuteListener : IDisposable
                 }
 
                 string reqId = "";
+                bool dispatched = false;
                 try
                 {
                     using var doc = JcsDigest.ParseStrictDocument(bodyBytes.AsMemory());
@@ -176,21 +185,30 @@ public sealed class LoopbackExecuteListener : IDisposable
                     string op = root.TryGetProperty("operation", out var opEl) ? opEl.GetString() ?? "" : "";
                     if (op != "origin.execute")
                         throw new G2AOriginException("invalid_request", 400, "Expected origin.execute");
+                    if (root.GetProperty("g2a_version").GetString() != OriginSdk.WireVersion || reqId.Length == 0)
+                        throw new G2AOriginException("invalid_request", 400, "Invalid execute envelope version or request_id");
+                    if (root.GetProperty("timestamp_ms").ValueKind != JsonValueKind.Number ||
+                        !root.GetProperty("timestamp_ms").TryGetInt64(out _))
+                        throw new G2AOriginException("invalid_request", 400, "timestamp_ms must be integer");
+                    if (root.TryGetProperty("extensions", out var extensions) && extensions.ValueKind != JsonValueKind.Object)
+                        throw new G2AOriginException("invalid_request", 400, "extensions must be an object");
 
                     var payloadEl = root.GetProperty("payload");
                     var execReq = ParseExecuteRequest(payloadEl);
+                    dispatched = true;
                     var reply = _sdk.HandleOriginExecute(execReq);
                     await WriteJsonReplyAsync(stream, 200, reqId, "accepted", reply, null, closeConn: wantClose);
                 }
                 catch (G2AOriginException gex)
                 {
-                    await WriteJsonReplyAsync(stream, gex.HttpStatus, reqId, "not_accepted", null,
+                    await WriteJsonReplyAsync(stream, gex.HttpStatus, reqId, gex.Code == "outcome_unknown" ? "unknown" : "not_accepted", null,
                         new Dictionary<string, object?> { ["code"] = gex.Code, ["http_status"] = gex.HttpStatus, ["message"] = gex.Message }, closeConn: wantClose);
                 }
                 catch (Exception ex)
                 {
-                    await WriteJsonReplyAsync(stream, 400, reqId, "not_accepted", null,
-                        new Dictionary<string, object?> { ["code"] = "invalid_request", ["http_status"] = 400, ["message"] = ex.Message }, closeConn: wantClose);
+                    int status = dispatched ? 504 : 400;
+                    await WriteJsonReplyAsync(stream, status, reqId, dispatched ? "unknown" : "not_accepted", null,
+                        new Dictionary<string, object?> { ["code"] = dispatched ? "outcome_unknown" : "invalid_request", ["http_status"] = status, ["message"] = ex.Message }, closeConn: wantClose);
                 }
 
                 if (wantClose) return;
@@ -205,21 +223,35 @@ public sealed class LoopbackExecuteListener : IDisposable
         return ba.Length == bb.Length && CryptographicOperations.FixedTimeEquals(ba, bb);
     }
 
-    private static OriginExecuteRequest ParseExecuteRequest(JsonElement p)
+    internal static OriginExecuteRequest ParseExecuteRequest(JsonElement p)
     {
+        if (p.ValueKind != JsonValueKind.Object)
+            throw new G2AOriginException("invalid_request", 400, "payload must be an object");
+        string kind = p.GetProperty("kind").GetString() ?? "";
         var args = new Dictionary<string, object?>();
+        if (p.TryGetProperty("args", out var suppliedArgs) && suppliedArgs.ValueKind != JsonValueKind.Object)
+            throw new G2AOriginException("invalid_arguments", 400, "args must be an object");
         if (p.TryGetProperty("args", out var argsEl) && argsEl.ValueKind == JsonValueKind.Object)
         {
             foreach (var prop in argsEl.EnumerateObject())
                 args[prop.Name] = ConvertJsonElement(prop.Value);
         }
+        else if (kind is "invoke" or "deliver_chat")
+            throw new G2AOriginException("invalid_arguments", 400, "args is required");
+        static string? OptionalString(JsonElement payload, string name)
+        {
+            if (!payload.TryGetProperty(name, out var value) || value.ValueKind == JsonValueKind.Null) return null;
+            if (value.ValueKind != JsonValueKind.String)
+                throw new G2AOriginException("invalid_arguments", 400, $"{name} must be string");
+            return value.GetString();
+        }
         return new OriginExecuteRequest(
             SlotId: p.GetProperty("slot_id").GetString() ?? "",
             Epoch: p.GetProperty("epoch").GetInt64(),
-            Kind: p.GetProperty("kind").GetString() ?? "invoke",
+            Kind: kind,
             ExecutionId: p.GetProperty("execution_id").GetString() ?? "",
-            MethodId: p.TryGetProperty("method_id", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null,
-            Actor: p.TryGetProperty("actor", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() : null,
+            MethodId: OptionalString(p, "method_id"),
+            Actor: OptionalString(p, "actor"),
             Args: args
         );
     }
@@ -231,7 +263,9 @@ public sealed class LoopbackExecuteListener : IDisposable
         JsonValueKind.True => true,
         JsonValueKind.False => false,
         JsonValueKind.Null => null,
-        _ => el.GetRawText()
+        JsonValueKind.Array => el.EnumerateArray().Select(ConvertJsonElement).ToList(),
+        JsonValueKind.Object => el.EnumerateObject().ToDictionary(p => p.Name, p => ConvertJsonElement(p.Value)),
+        _ => throw new G2AOriginException("invalid_arguments", 400, "Unsupported JSON value")
     };
 
     private static int FindHeaderEnd(List<byte> buf)
@@ -263,6 +297,8 @@ public sealed class LoopbackExecuteListener : IDisposable
             for (int i = 0; i < nRead; i++) leftover.Add(readBuf[i]);
         }
 
+        if (headerEndIdx > MaxHeaderBytes)
+            throw new G2AOriginException("invalid_request", 431, "HTTP headers exceed 64 KiB limit");
         byte[] headerRaw = new byte[headerEndIdx];
         leftover.CopyTo(0, headerRaw, 0, headerEndIdx);
         leftover.RemoveRange(0, headerEndIdx + 4);
@@ -271,17 +307,22 @@ public sealed class LoopbackExecuteListener : IDisposable
         string headerText = Encoding.ASCII.GetString(headerRaw);
         string[] lines = headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
         if (lines.Length == 0) return null;
+        if (lines[0] != "POST /g2a/v1/origin/execute HTTP/1.1")
+            throw new G2AOriginException("invalid_request", 400, "Expected POST /g2a/v1/origin/execute HTTP/1.1");
         for (int i = 1; i < lines.Length; i++)
         {
             int idx = lines[i].IndexOf(':');
-            if (idx > 0)
-                headers[lines[i][..idx].Trim()] = lines[i][(idx + 1)..].Trim();
+            if (idx <= 0) throw new G2AOriginException("invalid_request", 400, "Malformed HTTP header");
+            if (!headers.TryAdd(lines[i][..idx].Trim(), lines[i][(idx + 1)..].Trim()))
+                throw new G2AOriginException("invalid_request", 400, "Duplicate HTTP header");
         }
+        if (headers.ContainsKey("transfer-encoding"))
+            throw new G2AOriginException("invalid_request", 400, "Transfer-Encoding not supported");
 
         int contentLength = 0;
         if (headers.TryGetValue("content-length", out var cl))
         {
-            if (!int.TryParse(cl, NumberStyles.Integer, CultureInfo.InvariantCulture, out contentLength) || contentLength < 0)
+            if (!int.TryParse(cl, NumberStyles.None, CultureInfo.InvariantCulture, out contentLength))
                 throw new G2AOriginException("invalid_request", 400, "Invalid Content-Length");
             if (contentLength > MaxBodyBytes)
                 throw new G2AOriginException("invalid_request", 413, "Execute payload exceeds 4 MiB limit");
@@ -355,7 +396,7 @@ public sealed class OutboundExecuteStreamClient : IDisposable
         _baseUrl = hubOriginBaseUrl.TrimEnd('/');
         _slotId = slotId;
         _sharedToken = sharedToken;
-        _http = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = Timeout.InfiniteTimeSpan };
+        _http = new HttpClient(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
         _ = Task.Run(() => StreamLoopAsync(_cts.Token));
         _connected.Wait(TimeSpan.FromSeconds(2));
     }
@@ -409,28 +450,20 @@ public sealed class OutboundExecuteStreamClient : IDisposable
     private async Task ProcessStreamedEnvelopeAsync(string rawJson, CancellationToken ct)
     {
         string reqId = "";
+        bool dispatched = false;
         Dictionary<string, object?> replyEnv;
         try
         {
             using var doc = JcsDigest.ParseStrictDocument(rawJson);
             var root = doc.RootElement;
             reqId = root.TryGetProperty("request_id", out var ridEl) ? ridEl.GetString() ?? "" : "";
+            if (root.GetProperty("g2a_version").GetString() != OriginSdk.WireVersion ||
+                root.GetProperty("operation").GetString() != "origin.execute" || reqId.Length == 0)
+                throw new G2AOriginException("invalid_request", 400, "Invalid execute envelope");
             var p = root.GetProperty("payload");
-            var args = new Dictionary<string, object?>();
-            if (p.TryGetProperty("args", out var argsEl) && argsEl.ValueKind == JsonValueKind.Object)
-            {
-                foreach (var prop in argsEl.EnumerateObject())
-                    args[prop.Name] = LoopbackExecuteListener.ConvertJsonElement(prop.Value);
-            }
-            var execReq = new OriginExecuteRequest(
-                SlotId: p.GetProperty("slot_id").GetString() ?? "",
-                Epoch: p.GetProperty("epoch").GetInt64(),
-                Kind: p.GetProperty("kind").GetString() ?? "invoke",
-                ExecutionId: p.GetProperty("execution_id").GetString() ?? "",
-                MethodId: p.TryGetProperty("method_id", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null,
-                Actor: p.TryGetProperty("actor", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() : null,
-                Args: args);
+            var execReq = LoopbackExecuteListener.ParseExecuteRequest(p);
 
+            dispatched = true;
             var execRep = _sdk.HandleOriginExecute(execReq);
             replyEnv = new Dictionary<string, object?>
             {
@@ -449,7 +482,7 @@ public sealed class OutboundExecuteStreamClient : IDisposable
                 ["g2a_version"] = OriginSdk.WireVersion,
                 ["request_id"] = reqId,
                 ["timestamp_ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                ["acceptance"] = "not_accepted",
+                ["acceptance"] = gex.Code == "outcome_unknown" ? "unknown" : "not_accepted",
                 ["result"] = null,
                 ["error"] = new Dictionary<string, object?> { ["code"] = gex.Code, ["http_status"] = gex.HttpStatus, ["message"] = gex.Message }
             };
@@ -461,9 +494,9 @@ public sealed class OutboundExecuteStreamClient : IDisposable
                 ["g2a_version"] = OriginSdk.WireVersion,
                 ["request_id"] = reqId,
                 ["timestamp_ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                ["acceptance"] = "not_accepted",
+                ["acceptance"] = dispatched ? "unknown" : "not_accepted",
                 ["result"] = null,
-                ["error"] = new Dictionary<string, object?> { ["code"] = "invalid_request", ["http_status"] = 400, ["message"] = ex.Message }
+                ["error"] = new Dictionary<string, object?> { ["code"] = dispatched ? "outcome_unknown" : "invalid_request", ["http_status"] = dispatched ? 504 : 400, ["message"] = ex.Message }
             };
         }
         using var postReq = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/g2a/v1/origin/execute-reply")
@@ -472,7 +505,8 @@ public sealed class OutboundExecuteStreamClient : IDisposable
         };
         if (!string.IsNullOrEmpty(_sharedToken))
             postReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _sharedToken);
-        using var _ = await _http.SendAsync(postReq, ct);
+        using var response = await _http.SendAsync(postReq, ct);
+        response.EnsureSuccessStatusCode();
     }
 
     public void Dispose()

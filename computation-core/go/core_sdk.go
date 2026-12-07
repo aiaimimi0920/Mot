@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -72,24 +73,24 @@ type CoreSDK struct {
 	latestContext        *ProjectedContext
 	metrics              CoreMetrics
 	actionsPaused        bool
-	closed              bool
-	nextAllowedPullMs   int64
-	lastEventID         string
-	seenOrder           []string
-	seenSet             map[string]struct{}
-	slotDigests         map[string]string
-	capabilityCache     map[string][]CapabilityEntry
-	pendingConfirm      map[string]MethodCallQueue
-	confirmHolds        map[string]struct{}
-	earlyConfirmed      map[string]struct{}
-	earlyDeclined       map[string]int64
-	declinedQueues      map[string]struct{}
-	confirmedRecs       map[string]*QueueReceipt
-	refusalCooldowns    map[string]int64
-	streamReady         chan struct{}
-	cancelBg            context.CancelFunc
-	httpClient          *http.Client
-	CustomPostTransport func(ctx context.Context, op string, payload any, sessionID string) (json.RawMessage, error)
+	closed               bool
+	nextAllowedPullMs    int64
+	lastEventID          string
+	seenOrder            []string
+	seenSet              map[string]struct{}
+	slotDigests          map[string]string
+	capabilityCache      map[string][]CapabilityEntry
+	pendingConfirm       map[string]MethodCallQueue
+	confirmHolds         map[string]struct{}
+	earlyConfirmed       map[string]struct{}
+	earlyDeclined        map[string]int64
+	declinedQueues       map[string]struct{}
+	confirmedRecs        map[string]*QueueReceipt
+	refusalCooldowns     map[string]int64
+	streamReady          chan struct{}
+	cancelBg             context.CancelFunc
+	httpClient           *http.Client
+	CustomPostTransport  func(ctx context.Context, op string, payload any, sessionID string) (json.RawMessage, error)
 }
 
 func NewCoreSDK(planner CognitivePlanner, allowLoopback bool) *CoreSDK {
@@ -112,9 +113,13 @@ func NewCoreSDK(planner CognitivePlanner, allowLoopback bool) *CoreSDK {
 		refusalCooldowns: make(map[string]int64),
 		streamReady:      make(chan struct{}),
 		httpClient: &http.Client{
-			Timeout: 12 * time.Second,
+			Timeout:       12 * time.Second,
+			CheckRedirect: rejectOutboundRedirect,
 			Transport: &http.Transport{
-				Proxy:               nil,
+				Proxy: nil,
+				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+					return dialOutbound(ctx, network, address, allowLoopback)
+				},
 				MaxIdleConnsPerHost: 8,
 				TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS13},
 			},
@@ -198,7 +203,9 @@ func (c *CoreSDK) SendHeartbeat(ctx context.Context) (int64, error) {
 	var res struct {
 		LeaseDeadlineMs int64 `json:"lease_deadline_ms"`
 	}
-	_ = json.Unmarshal(raw, &res)
+	if err := UnmarshalStrict(raw, &res); err != nil {
+		return 0, err
+	}
 	return res.LeaseDeadlineMs, nil
 }
 
@@ -208,11 +215,17 @@ func (c *CoreSDK) ResumeSession(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	var res struct {
-		ActionsPaused bool `json:"actions_paused"`
+		ActionsPaused bool              `json:"actions_paused"`
+		LatestContext *ProjectedContext `json:"latest_context"`
 	}
-	_ = json.Unmarshal(raw, &res)
+	if err := UnmarshalStrict(raw, &res); err != nil {
+		return false, err
+	}
 	c.mu.Lock()
 	c.actionsPaused = res.ActionsPaused
+	if res.LatestContext != nil {
+		c.latestContext = res.LatestContext
+	}
 	c.mu.Unlock()
 	return res.ActionsPaused, nil
 }
@@ -686,6 +699,10 @@ func (c *CoreSDK) submitQueueDepth(ctx context.Context, queue MethodCallQueue, d
 		c.mu.Unlock()
 		return nil, nil
 	}
+	if c.actionsPaused {
+		c.mu.Unlock()
+		return nil, &G2AError{Code: "conflict", HTTPStatus: 409, Message: "Session actions are paused"}
+	}
 	sid := c.sessionID
 	for k, until := range c.refusalCooldowns {
 		if now >= until {
@@ -709,6 +726,9 @@ func (c *CoreSDK) submitQueueDepth(ctx context.Context, queue MethodCallQueue, d
 		var rec QueueReceipt
 		if uErr := UnmarshalStrict(raw, &rec); uErr != nil {
 			return nil, uErr
+		}
+		if rec.QueueID != queue.QueueID {
+			return nil, errors.New("queue receipt identity does not match submitted queue")
 		}
 		return &rec, nil
 	}
@@ -745,11 +765,8 @@ func (c *CoreSDK) submitQueueDepth(ctx context.Context, queue MethodCallQueue, d
 			fc := *gerr.FreshContext
 			c.latestContext = &fc
 			c.mu.Unlock()
-			if depth < 2 {
-				return c.onContextReceived(ctx, *gerr.FreshContext, depth+1)
-			}
 		}
-		return nil, nil
+		return nil, err
 	case "outcome_unknown":
 		return c.QueryQueue(ctx, queue.QueueID)
 	default:
@@ -766,6 +783,9 @@ func (c *CoreSDK) QueryQueue(ctx context.Context, queueID string) (*QueueReceipt
 	if err := UnmarshalStrict(raw, &rec); err != nil {
 		return nil, err
 	}
+	if rec.QueueID != queueID {
+		return nil, errors.New("queue receipt identity does not match queried queue")
+	}
 	return &rec, nil
 }
 
@@ -777,6 +797,9 @@ func (c *CoreSDK) CancelQueue(ctx context.Context, queueID string) (*QueueReceip
 	var rec QueueReceipt
 	if err := UnmarshalStrict(raw, &rec); err != nil {
 		return nil, err
+	}
+	if rec.QueueID != queueID {
+		return nil, errors.New("queue receipt identity does not match cancelled queue")
 	}
 	return &rec, nil
 }
@@ -837,6 +860,9 @@ func isNonTerminalQueueState(state string) bool {
 // WaitForQueueTerminal awaits terminal settlement of sustained ("running") steps or confirmation holds.
 func (c *CoreSDK) WaitForQueueTerminal(ctx context.Context, queueID string, initialRec *QueueReceipt) (*QueueReceipt, error) {
 	rec := initialRec
+	if rec != nil && rec.QueueID != queueID {
+		return nil, errors.New("queue receipt identity does not match requested queue")
+	}
 	if rec != nil && !isNonTerminalQueueState(rec.QueueState) {
 		return rec, nil
 	}
@@ -848,7 +874,7 @@ func (c *CoreSDK) WaitForQueueTerminal(ctx context.Context, queueID string, init
 		confRec := c.confirmedRecs[queueID]
 		c.mu.Unlock()
 		if closed {
-			return rec, nil
+			return rec, &G2AError{Code: "revoked", HTTPStatus: 403, Message: "Session is closed"}
 		}
 		if declined {
 			return &QueueReceipt{QueueID: queueID, QueueState: "cancelled"}, nil
@@ -863,20 +889,35 @@ func (c *CoreSDK) WaitForQueueTerminal(ctx context.Context, queueID string, init
 			return nil, nil
 		}
 		if everHeld && confRec == nil {
-			time.Sleep(35 * time.Millisecond)
+			if err := waitQueuePoll(ctx); err != nil {
+				return rec, err
+			}
 			continue
 		}
 		queried, err := c.QueryQueue(ctx, queueID)
 		if err != nil {
-			break
+			return rec, err
 		}
 		rec = queried
 		if rec != nil && !isNonTerminalQueueState(rec.QueueState) {
 			return rec, nil
 		}
-		time.Sleep(35 * time.Millisecond)
+		if err := waitQueuePoll(ctx); err != nil {
+			return rec, err
+		}
 	}
-	return rec, nil
+	return rec, ctx.Err()
+}
+
+func waitQueuePoll(ctx context.Context) error {
+	timer := time.NewTimer(35 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (c *CoreSDK) Shutdown(ctx context.Context, notifyHub bool) {
@@ -1034,9 +1075,10 @@ func (c *CoreSDK) onContextReceived(ctx context.Context, pc ProjectedContext, de
 	cpCtx := pc
 	c.latestContext = &cpCtx
 	caps := c.capabilityCache[pc.CapabilityTableDigest]
-	var playerID string
+	var playerID, gameOriginID string
 	if c.frozenScope != nil {
 		playerID = c.frozenScope.PlayerID
+		gameOriginID = c.frozenScope.GameInstanceID
 	}
 	c.mu.Unlock()
 
@@ -1048,6 +1090,7 @@ func (c *CoreSDK) onContextReceived(ctx context.Context, pc ProjectedContext, de
 		}
 		recalled = c.Memory.RecallSafe(playerID, SpoilerGuard{
 			CurrentEpoch:        pc.Epoch,
+			GameOriginID:        gameOriginID,
 			AllowedTimelineTags: pc.AllowedTimelineTags,
 			QueryHint:           hint,
 			MaxResults:          48,
@@ -1076,7 +1119,12 @@ func (c *CoreSDK) onContextReceived(ctx context.Context, pc ProjectedContext, de
 			IntentSummary: decision.IntentSummary,
 			Steps:         decision.PlannedSteps,
 		}
-		return c.submitQueueDepth(ctx, q, depth)
+		rec, err := c.submitQueueDepth(ctx, q, depth)
+		var gerr *G2AError
+		if errors.As(err, &gerr) && gerr.Code == "stale_context" && gerr.FreshContext != nil && depth < 2 {
+			return c.onContextReceived(ctx, *gerr.FreshContext, depth+1)
+		}
+		return rec, err
 	}
 	return nil, nil
 }
@@ -1236,6 +1284,8 @@ func (c *CoreSDK) sseStreamLoop(ctx context.Context) {
 					c.Shutdown(context.Background(), false)
 					return
 				}
+				sleepReconnectBackoff(ctx, &attempt)
+				continue
 			}
 		}
 		u := fmt.Sprintf("%s/g2a/v1/core/events?session_id=%s", base, url.QueryEscape(sid))
@@ -1254,9 +1304,20 @@ func (c *CoreSDK) sseStreamLoop(ctx context.Context) {
 		if lastID != "" {
 			req.Header.Set("Last-Event-ID", lastID)
 		}
-		sseClient := &http.Client{Transport: c.httpClient.Transport}
+		sseClient := &http.Client{Transport: c.httpClient.Transport, CheckRedirect: rejectOutboundRedirect}
 		resp, err := sseClient.Do(req)
 		if err != nil {
+			isReconnect = true
+			sleepReconnectBackoff(ctx, &attempt)
+			continue
+		}
+		mediaType, _, mediaErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if resp.StatusCode != http.StatusOK || mediaErr != nil || mediaType != "text/event-stream" {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				c.Shutdown(context.Background(), false)
+				return
+			}
 			isReconnect = true
 			sleepReconnectBackoff(ctx, &attempt)
 			continue
@@ -1299,24 +1360,31 @@ func (c *CoreSDK) wsStreamLoop(ctx context.Context) {
 					c.Shutdown(context.Background(), false)
 					return
 				}
+				sleepReconnectBackoff(ctx, &attempt)
+				continue
 			}
 		}
-		conn, reader, err := dialRFC6455(ctx, base, sid, tok, isReconnect, lastID)
+		conn, reader, err := dialRFC6455(ctx, base, sid, tok, isReconnect, lastID, c.AllowLoopback)
 		if err != nil {
 			isReconnect = true
 			sleepReconnectBackoff(ctx, &attempt)
 			continue
 		}
 		attempt = 0
-		go func(cl net.Conn) {
-			<-ctx.Done()
-			_ = cl.Close()
-		}(conn)
+		stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 		readyOnce.Do(func() { close(c.streamReady) })
+		messages := wsMessages{}
 		for ctx.Err() == nil {
-			opcode, payload, err := readWSServerFrame(reader)
+			first, payload, err := readWSServerFrame(reader)
 			if err != nil {
 				break
+			}
+			opcode, payload, complete, err := messages.accept(first, payload)
+			if err != nil {
+				break
+			}
+			if !complete {
+				continue
 			}
 			switch opcode {
 			case 0x1: // Text
@@ -1330,6 +1398,7 @@ func (c *CoreSDK) wsStreamLoop(ctx context.Context) {
 			}
 		}
 	reconnect:
+		stopClose()
 		_ = conn.Close()
 		isReconnect = true
 		sleepReconnectBackoff(ctx, &attempt)
@@ -1354,7 +1423,9 @@ func sleepReconnectBackoff(ctx context.Context, attempt *int) {
 	}
 }
 
-func dialRFC6455(ctx context.Context, base, sid, tok string, isReconnect bool, lastID string) (net.Conn, *bufio.Reader, error) {
+func dialRFC6455(ctx context.Context, base, sid, tok string, isReconnect bool, lastID string, allowLoopback bool) (net.Conn, *bufio.Reader, error) {
+	handshakeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	u, err := url.Parse(base)
 	if err != nil {
 		return nil, nil, err
@@ -1367,15 +1438,18 @@ func dialRFC6455(ctx context.Context, base, sid, tok string, isReconnect bool, l
 			hostPort = net.JoinHostPort(u.Hostname(), "80")
 		}
 	}
-	var d net.Dialer
-	rawConn, err := d.DialContext(ctx, "tcp", hostPort)
+	rawConn, err := dialOutbound(handshakeCtx, "tcp", hostPort, allowLoopback)
 	if err != nil {
 		return nil, nil, err
 	}
 	conn := rawConn
+	deadline, _ := handshakeCtx.Deadline()
+	_ = rawConn.SetDeadline(deadline)
+	stopClose := context.AfterFunc(handshakeCtx, func() { _ = rawConn.Close() })
+	defer stopClose()
 	if u.Scheme == "https" {
 		tlsConn := tls.Client(rawConn, &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS13})
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
+		if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
 			_ = rawConn.Close()
 			return nil, nil, err
 		}
@@ -1414,11 +1488,17 @@ func dialRFC6455(ctx context.Context, base, sid, tok string, isReconnect bool, l
 		return nil, nil, errors.New("WebSocket upgrade failed")
 	}
 	gotAccept := ""
+	headerBytes := len(statusLine)
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			_ = conn.Close()
 			return nil, nil, err
+		}
+		headerBytes += len(line)
+		if headerBytes > 16384 {
+			_ = conn.Close()
+			return nil, nil, errors.New("oversized WebSocket handshake headers")
 		}
 		trimmed := strings.TrimRight(line, "\r\n")
 		if trimmed == "" {
@@ -1432,6 +1512,11 @@ func dialRFC6455(ctx context.Context, base, sid, tok string, isReconnect bool, l
 		_ = conn.Close()
 		return nil, nil, errors.New("RFC 6455 Sec-WebSocket-Accept verification failed")
 	}
+	if !stopClose() {
+		_ = conn.Close()
+		return nil, nil, handshakeCtx.Err()
+	}
+	_ = conn.SetDeadline(time.Time{})
 	return conn, reader, nil
 }
 
@@ -1442,6 +1527,9 @@ func readWSServerFrame(r *bufio.Reader) (byte, []byte, error) {
 	}
 	opcode := hdr[0] & 0x0F
 	masked := (hdr[1] & 0x80) != 0
+	if hdr[0]&0x70 != 0 || masked || (opcode != 0 && opcode != 1 && opcode != 2 && opcode != 8 && opcode != 9 && opcode != 10) {
+		return 0, nil, errors.New("invalid WebSocket server frame header")
+	}
 	length := uint64(hdr[1] & 0x7F)
 	if length == 126 {
 		var ext [2]byte
@@ -1459,22 +1547,17 @@ func readWSServerFrame(r *bufio.Reader) (byte, []byte, error) {
 	if length > (2 << 20) {
 		return 0, nil, errors.New("WS frame exceeds 2 MiB")
 	}
-	var maskKey [4]byte
-	if masked {
-		if _, err := io.ReadFull(r, maskKey[:]); err != nil {
-			return 0, nil, err
-		}
+	if (hdr[1]&0x7F == 126 && length < 126) || (hdr[1]&0x7F == 127 && length < 65536) {
+		return 0, nil, errors.New("non-minimal WebSocket payload length")
+	}
+	if opcode >= 8 && (hdr[0]&0x80 == 0 || length > 125) {
+		return 0, nil, errors.New("invalid WebSocket control frame")
 	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(r, payload); err != nil {
 		return 0, nil, err
 	}
-	if masked {
-		for i := range payload {
-			payload[i] ^= maskKey[i%4]
-		}
-	}
-	return opcode, payload, nil
+	return hdr[0], payload, nil
 }
 
 func writeWSMaskedControlFrame(conn net.Conn, opcode byte, payload []byte) error {

@@ -223,6 +223,8 @@ def build_npm_tarballs() -> list[tuple[Path, str, str]]:
     ]
     out: list[tuple[Path, str, str]] = []
     for pkg_dir, expected_name, tier in targets:
+        # ESM and declarations are generated from src; never package stale hand-edited output.
+        subprocess.run([npm_cmd, "run", "build"], cwd=str(pkg_dir), check=True)
         subprocess.run(
             [npm_cmd, "pack", "--quiet", "--pack-destination", str(OUT_DIR)],
             cwd=str(pkg_dir),
@@ -349,14 +351,8 @@ def build_engine_and_source_archives() -> list[tuple[Path, str, str]]:
             for fn in sorted(filenames):
                 full = Path(dirpath) / fn
                 rel = full.relative_to(ue_src).as_posix()
-                if fn == "G2AInteractionOrigin.Build.cs":
-                    txt = full.read_text(encoding="utf-8").replace(
-                        'Path.Combine(ModuleDirectory, "..", "..", "..", "include")',
-                        'Path.Combine(ModuleDirectory, "ThirdParty", "include")',
-                    )
-                    zf.writestr(f"G2AInteractionOrigin/{rel}", txt)
-                else:
-                    zf.write(full, f"G2AInteractionOrigin/{rel}")
+                # Build.cs selects embedded headers when present; no brittle source rewrite.
+                zf.write(full, f"G2AInteractionOrigin/{rel}")
         for hpp in sorted(cpp_inc.glob("*.hpp")):
             zf.write(hpp, f"G2AInteractionOrigin/Source/G2AInteractionOrigin/ThirdParty/include/g2a/{hpp.name}")
     created.append((ue_zip, "interaction-origin", "unreal-engine-5-plugin"))
@@ -410,7 +406,7 @@ def write_install_guides_and_manifest(items: list[tuple[Path, str, str]]) -> Pat
 
 ## 2. 交互源点 SDK（Interaction Origin — 6 语言/引擎原生包）
 - **Python (Wheel / sdist):** `pip install g2a_interaction_origin-0.0.1-py3-none-any.whl`
-- **Unity (UPM Tarball):** Unity 编辑器打开 `Window -> Package Manager -> + -> Add package from tarball...`，选择 `com.g2a.interaction-origin-0.0.1.tgz`
+- **Unity (适配原型，暂不可直接安装):** 当前打包的核心源码面向 .NET 8，与 Unity 2021.3 不兼容；须完成兼容目标适配和真实 Editor 验证后才能用于游戏。dispatcher 自测不代表 UPM 安装通过。
 - **C# / .NET 8 (NuGet):** `dotnet add package G2A.InteractionOrigin --version 0.0.1 --source .`
 - **Unreal Engine 5 (Plugin):** 解压 `g2a-origin-unreal-plugin-v0.0.1.zip` 至工程 `Plugins/G2AInteractionOrigin/`
 - **C++17 (CMake / pkg-config):** 解压 `g2a-origin-cpp17-cmake-v0.0.1.zip`，执行 `cmake -B build && cmake --install build`，使用 `find_package(G2AOrigin 0.0.1 REQUIRED)`
@@ -431,7 +427,7 @@ Extract `g2a-intelligent-hub-v0.0.1-<os>-<arch>.zip` and run `intelligent-hub` (
 
 ## 2. Interaction Origin SDKs (6 Engines / Languages)
 - **Python (PEP 427 Wheel):** `pip install g2a_interaction_origin-0.0.1-py3-none-any.whl`
-- **Unity (UPM Tarball):** `Window -> Package Manager -> + -> Add package from tarball...` -> `com.g2a.interaction-origin-0.0.1.tgz`
+- **Unity (adapter prototype, not install-ready):** The embedded core targets .NET 8 and is not Unity 2021.3 compatible. A compatible target and real Editor validation are required; dispatcher tests do not verify UPM installation.
 - **C# / .NET 8 (NuGet):** `dotnet add package G2A.InteractionOrigin --version 0.0.1 --source .`
 - **Unreal Engine 5 (Plugin):** Extract `g2a-origin-unreal-plugin-v0.0.1.zip` into `Plugins/G2AInteractionOrigin/`
 - **C++17 (CMake / pkg-config):** Extract `g2a-origin-cpp17-cmake-v0.0.1.zip`, run `cmake -B build && cmake --install build`, then `find_package(G2AOrigin 0.0.1 REQUIRED)`

@@ -5,9 +5,9 @@
     "moduleResolution": "bundler",
     "strict": true,
     "declaration": true,
-    "outDir": "./dist",
+    "outDir": "./esm",
     "rootDir": "./src",
-    "lib": ["ES2022", "DOM"]
+    "lib": ["ES2022", "DOM", "ESNext.Disposable"]
   },
   "include": ["src/**/*"]
 }

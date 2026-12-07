@@ -6,8 +6,11 @@ include(CMakePackageConfigHelpers)
 
 add_library(g2a_origin INTERFACE)
 add_library(G2A::Origin ALIAS g2a_origin)
+set_target_properties(g2a_origin PROPERTIES EXPORT_NAME Origin)
 
 target_compile_features(g2a_origin INTERFACE cxx_std_17)
+find_package(Threads REQUIRED)
+target_link_libraries(g2a_origin INTERFACE Threads::Threads)
 target_include_directories(g2a_origin INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>

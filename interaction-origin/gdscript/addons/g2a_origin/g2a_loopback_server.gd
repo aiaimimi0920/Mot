@@ -89,6 +89,9 @@ func _pump_peer(entry: Dictionary, now_ms: int) -> bool:
 
 		var header_block := cur_buf.slice(0, hdr_end).get_string_from_ascii()
 		var header_byte_len := hdr_end + 4
+		if header_byte_len > MAX_HEADER_BYTES:
+			_write_reply(peer, 431, "", "not_accepted", null, {"code": "invalid_request", "http_status": 431, "message": "Oversized HTTP headers"}, true)
+			return true
 		var expected_len := _parse_content_length(header_block)
 		if expected_len < 0 or expected_len > MAX_REQUEST_BYTES:
 			_write_reply(peer, 413, "", "not_accepted", null, {"code": "invalid_request", "http_status": 413, "message": "Invalid or oversized Content-Length"}, true)
@@ -97,29 +100,91 @@ func _pump_peer(entry: Dictionary, now_ms: int) -> bool:
 			return false
 
 		var body_bytes := cur_buf.slice(header_byte_len, header_byte_len + expected_len)
+		var body_text := body_bytes.get_string_from_utf8()
+		if body_text.to_utf8_buffer() != body_bytes:
+			_write_reply(peer, 400, "", "not_accepted", null, {"code": "invalid_request", "http_status": 400, "message": "Invalid UTF-8"}, true)
+			return true
 		entry["buf"] = cur_buf.slice(header_byte_len + expected_len)
 		entry["last_active_ms"] = now_ms
-		var want_close := header_block.to_lower().find("connection: close") >= 0
-		_dispatch_http_request(peer, header_block, body_bytes.get_string_from_utf8(), want_close)
+		var want_close := false
+		for value in _header_values(header_block, "connection"):
+			for token in value.to_lower().split(","):
+				want_close = want_close or token.strip_edges() == "close"
+		_dispatch_http_request(peer, header_block, body_text, want_close)
 		if want_close:
 			return true
 
 	return false
 
 func _parse_content_length(header_block: String) -> int:
-	for line in header_block.split("\r\n"):
-		if line.to_lower().begins_with("content-length:"):
-			return int(line.substr(15).strip_edges())
-	return 0
+	if not _valid_header_fields(header_block):
+		return -1
+	var values := _header_values(header_block, "content-length")
+	if values.size() != 1 or not _header_values(header_block, "transfer-encoding").is_empty():
+		return -1
+	var value: String = values[0]
+	if value.is_empty() or value.length() > 8:
+		return -1
+	for c in value:
+		if c not in "0123456789":
+			return -1
+	return value.to_int()
+
+func _valid_header_fields(header_block: String) -> bool:
+	var lines := header_block.split("\r\n")
+	for index in range(1, lines.size()):
+		var line: String = lines[index]
+		var colon := line.find(":")
+		if colon <= 0:
+			return false
+		for c in line.substr(0, colon):
+			if c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~":
+				return false
+		for i in range(colon + 1, line.length()):
+			var code := line.unicode_at(i)
+			if (code < 0x20 and code != 0x09) or code == 0x7F:
+				return false
+	return true
+
+func _header_values(header_block: String, name: String) -> Array[String]:
+	var values: Array[String] = []
+	var lines := header_block.split("\r\n")
+	for index in range(1, lines.size()):
+		var line: String = lines[index]
+		var colon := line.find(":")
+		if colon > 0 and line.substr(0, colon).to_lower() == name:
+			values.append(line.substr(colon + 1).strip_edges())
+	return values
+
+func _authorized(header_block: String) -> bool:
+	var values := _header_values(header_block, "authorization")
+	if shared_token == "":
+		return values.size() <= 1
+	return values.size() == 1 and values[0] == "Bearer " + shared_token
 
 func _dispatch_http_request(peer: StreamPeerTCP, header_block: String, body_text: String, close_conn: bool) -> void:
-	if shared_token != "" and header_block.find("Bearer " + shared_token) < 0:
+	if header_block.get_slice("\r\n", 0) != "POST /g2a/v1/origin/execute HTTP/1.1":
+		_write_reply(peer, 400, "", "not_accepted", null, {"code": "invalid_request", "http_status": 400, "message": "Invalid HTTP method or path"}, close_conn)
+		return
+	if not _authorized(header_block):
 		_write_reply(peer, 401, "", "not_accepted", null, {"code": "unauthenticated", "http_status": 401, "message": "Invalid Origin token"}, close_conn)
 		return
 
-	var parsed = JSON.parse_string(body_text)
-	if typeof(parsed) != TYPE_DICTIONARY or parsed.get("operation", "") != "origin.execute":
-		_write_reply(peer, 400, "", "not_accepted", null, {"code": "invalid_request", "http_status": 400, "message": "Expected origin.execute"}, close_conn)
+	var strict := G2AStrictJson.parse(body_text)
+	var parsed: Variant = strict["data"]
+	var validation_error := G2ARequestValidation.envelope_error(parsed) if strict["ok"] else str(strict["error"])
+	var error_code := "invalid_request"
+	var error_status := 400
+	if validation_error == "":
+		validation_error = origin_sdk.validate_origin_execute(parsed["payload"])
+		error_code = validation_error if validation_error in ["permission_denied", "stale_context"] else "invalid_arguments"
+		if error_code == "permission_denied":
+			error_status = 403
+		elif error_code == "stale_context":
+			error_status = 409
+	if validation_error != "":
+		var rejected_id: String = parsed.get("request_id", "") if typeof(parsed) == TYPE_DICTIONARY and typeof(parsed.get("request_id")) == TYPE_STRING else ""
+		_write_reply(peer, error_status, rejected_id, "not_accepted", null, {"code": error_code, "http_status": error_status, "message": validation_error}, close_conn)
 		return
 
 	var req_id: String = str(parsed.get("request_id", ""))
@@ -135,7 +200,7 @@ func _write_reply(peer: StreamPeerTCP, status: int, req_id: String, acceptance: 
 		"result": result,
 		"error": err_obj,
 	}
-	var body_bytes := JSON.stringify(env).to_utf8_buffer()
+	var body_bytes := JSON.stringify(env, "", true, true).to_utf8_buffer()
 	var reason := "OK" if status == 200 else "Error"
 	var conn_hdr := "close" if close_conn else "keep-alive"
 	var head := "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: %s\r\n\r\n" % [status, reason, body_bytes.size(), conn_hdr]

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/hub"
 	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/model"
+	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/transportpolicy"
 )
 
 type DownlinkRequestFrame struct {
@@ -55,6 +57,7 @@ type OutboundCloudTunnel struct {
 func NewOutboundCloudTunnel(relayBaseURL, hubID, relayToken string, coreHandler http.Handler, engine *hub.Engine) *OutboundCloudTunnel {
 	pooledTransport := &http.Transport{
 		Proxy:               nil,
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS13},
 		MaxIdleConns:        64,
 		MaxIdleConnsPerHost: 32,
 		IdleConnTimeout:     90 * time.Second,
@@ -65,16 +68,20 @@ func NewOutboundCloudTunnel(relayBaseURL, hubID, relayToken string, coreHandler 
 		relayToken:         relayToken,
 		coreHandler:        coreHandler,
 		engine:             engine,
-		httpClient:         &http.Client{Timeout: 10 * time.Second, Transport: pooledTransport},
-		streamClient:       &http.Client{Timeout: 0, Transport: &http.Transport{Proxy: nil}},
+		httpClient:         &http.Client{Timeout: 10 * time.Second, Transport: pooledTransport, CheckRedirect: transportpolicy.RejectRedirect},
+		streamClient:       &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13}}, CheckRedirect: transportpolicy.RejectRedirect},
 		sem:                make(chan struct{}, 64),
 		subscribedSessions: make(map[string]context.CancelFunc),
 		lastForwardedEvID:  make(map[string]string),
 	}
 }
 
-func (t *OutboundCloudTunnel) Start(ctx context.Context) {
+func (t *OutboundCloudTunnel) Start(ctx context.Context) error {
+	if err := transportpolicy.ValidateEndpoint(t.relayBaseURL, t.relayToken); err != nil {
+		return err
+	}
 	go t.downlinkLoop(ctx)
+	return nil
 }
 
 func (t *OutboundCloudTunnel) cancelAllSessionForwarders() {
@@ -137,7 +144,12 @@ func (t *OutboundCloudTunnel) downlinkLoop(ctx context.Context) {
 					joined := strings.Join(dataLines, "\n")
 					dataLines = dataLines[:0]
 					// Dispatch concurrently so sustained queue.submit never blocks session.heartbeat or queue.cancel!
-					t.sem <- struct{}{}
+					select {
+					case t.sem <- struct{}{}:
+					case <-ctx.Done():
+						_ = resp.Body.Close()
+						return
+					}
 					go func(payload string) {
 						defer func() { <-t.sem }()
 						t.handleDownlinkFrame(ctx, payload)
@@ -169,7 +181,12 @@ func (t *OutboundCloudTunnel) handleDownlinkFrame(ctx context.Context, rawJSON s
 
 	respBytes := rec.Body.Bytes()
 	var replyEnv model.ReplyEnvelope
-	if err := json.Unmarshal(respBytes, &replyEnv); err == nil && replyEnv.SessionID != nil {
+	// The Core handler validates bearer ownership before any session operation.
+	// Rejected envelopes also echo caller-supplied session_id and MUST NOT grant
+	// a relay subscription.
+	if err := json.Unmarshal(respBytes, &replyEnv); err == nil &&
+		rec.Code >= 200 && rec.Code < 300 && replyEnv.Acceptance == model.AcceptanceAccepted &&
+		replyEnv.Error == nil && replyEnv.SessionID != nil {
 		sid := *replyEnv.SessionID
 		if sid != "" {
 			t.subMu.Lock()
@@ -206,12 +223,21 @@ func (t *OutboundCloudTunnel) forwardSessionEventsUplink(ctx context.Context, se
 		select {
 		case <-ctx.Done():
 			return
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
 			evCopy := ev
-			if err := t.postUplink(ctx, UplinkFrame{
-				Kind:  "event",
-				Event: &evCopy,
-			}); err == nil && ev.EventID != "" {
+			// Never advance past an unacknowledged event. Retain and retry the
+			// same event_id; the relay can deduplicate ambiguous HTTP delivery.
+			for t.postUplink(ctx, UplinkFrame{Kind: "event", Event: &evCopy}) != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(250 * time.Millisecond):
+				}
+			}
+			if ev.EventID != "" {
 				t.subMu.Lock()
 				t.lastForwardedEvID[sessionID] = ev.EventID
 				if ev.Event == "session.closed" {
@@ -243,7 +269,11 @@ func (t *OutboundCloudTunnel) postUplink(ctx context.Context, up UplinkFrame) er
 	if err != nil {
 		return err
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
-	return nil
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("relay uplink returned HTTP %d", resp.StatusCode)
+	}
+	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return err
 }

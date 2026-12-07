@@ -87,7 +87,14 @@ class TestWebOriginCorsAndPlayground(unittest.TestCase):
                     method="GET",
                     headers={"Origin": "http://evil.example"},
                 )
-                with no_proxy.open(req_dash, timeout=3) as resp:
+                with self.assertRaises(urllib.error.HTTPError) as blocked:
+                    no_proxy.open(req_dash, timeout=3)
+                self.assertEqual(blocked.exception.code, 403)
+                blocked.exception.close()
+                same_origin_dash = urllib.request.Request(
+                    f"{consent_base}/", headers={"Origin": consent_base},
+                )
+                with no_proxy.open(same_origin_dash, timeout=3) as resp:
                     self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
                     self.assertIsNone(resp.headers.get("Access-Control-Allow-Origin"))
 
@@ -208,6 +215,25 @@ class TestWebOriginCorsAndPlayground(unittest.TestCase):
                     self.assertEqual(r_big.status, 413)
                 finally:
                     sec_conn.close()
+
+                for path, body, headers, expected in (
+                    ("/api/memories", {"content": "note"}, {"Origin": "https://evil.example"}, 403),
+                    ("/api/memories", {"content": "note"}, {"Content-Type": "text/plain"}, 415),
+                    ("/api/memories", {"content": "note", "pinned": "false"}, {}, 400),
+                    ("/api/goal", {"objective": "test", "max_turns": True}, {}, 400),
+                    ("/api/goal", {"objective": "test", "timeout_sec": 100000}, {}, 400),
+                ):
+                    with self.subTest(path=path, headers=headers, body=body):
+                        conn = http.client.HTTPConnection(c_host, c_port, timeout=3.0)
+                        try:
+                            conn.request("POST", path, body=json.dumps(body), headers={
+                                "Content-Type": "application/json", "Connection": "close", **headers,
+                            })
+                            response = conn.getresponse()
+                            response.read()
+                            self.assertEqual(response.status, expected)
+                        finally:
+                            conn.close()
             finally:
                 sdk.stop_loopback_execute_listener()
 

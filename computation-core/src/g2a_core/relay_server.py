@@ -74,9 +74,9 @@ class CloudRelayServer:
         self.idle_keepalive_sec = idle_keepalive_sec
         self._lock = threading.Lock()
         self._hub_downlinks: Dict[str, "queue.Queue[Optional[Dict[str, Any]]]"] = {}
-        self._pending_replies: Dict[str, tuple[threading.Event, Dict[str, Any]]] = {}
-        self._sse_subscribers: Dict[str, set["queue.Queue[Optional[Dict[str, Any]]]"]] = {}
-        self._event_history: OrderedDict[str, List[Dict[str, Any]]] = OrderedDict()
+        self._pending_replies: Dict[str, tuple[str, threading.Event, Dict[str, Any]]] = {}
+        self._sse_subscribers: Dict[tuple[str, str], set["queue.Queue[Optional[Dict[str, Any]]]"]] = {}
+        self._event_history: OrderedDict[tuple[str, str], List[Dict[str, Any]]] = OrderedDict()
         self._session_token_digests: OrderedDict[tuple[str, str], bytes] = OrderedDict()
         self._httpd: Optional[ThreadingHTTPServer] = None
 
@@ -230,7 +230,7 @@ class CloudRelayServer:
                                 "payload": {},
                                 "extensions": {},
                             },
-                            orig_req_id="",
+                            orig_req_id="", hub_id=hub_id,
                         )
                         if hb_status != 200:
                             self._send_json(hb_status, hb_reply, retry_after=hb_retry)
@@ -280,8 +280,9 @@ class CloudRelayServer:
                         last_event_id = (qs.get("last_event_id") or [""])[0].strip()
 
                     ev_q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(maxsize=256)
+                    session_key = (hub_id, session_id)
                     with relay_ref._lock:
-                        hist = list(relay_ref._event_history.get(session_id, []))
+                        hist = list(relay_ref._event_history.get(session_key, []))
                         if last_event_id:
                             found_idx = -1
                             for idx, h_ev in enumerate(hist):
@@ -298,7 +299,7 @@ class CloudRelayServer:
                                 ev_q.put_nowait(h_ev)
                             except queue.Full:
                                 break
-                        relay_ref._sse_subscribers.setdefault(session_id, set()).add(ev_q)
+                        relay_ref._sse_subscribers.setdefault(session_key, set()).add(ev_q)
                     try:
                         self.send_response(200)
                         self.send_header("Content-Type", "text/event-stream")
@@ -326,11 +327,11 @@ class CloudRelayServer:
                         pass
                     finally:
                         with relay_ref._lock:
-                            subs_set = relay_ref._sse_subscribers.get(session_id)
+                            subs_set = relay_ref._sse_subscribers.get(session_key)
                             if subs_set is not None:
                                 subs_set.discard(ev_q)
                                 if not subs_set:
-                                    relay_ref._sse_subscribers.pop(session_id, None)
+                                    relay_ref._sse_subscribers.pop(session_key, None)
                     return
 
                 # 3. Computation Core Health Probe (/hubs/<hub_id>/g2a/v1/health)
@@ -401,7 +402,7 @@ class CloudRelayServer:
                                 "payload": {},
                                 "extensions": {},
                             },
-                            orig_req_id="",
+                            orig_req_id="", hub_id=hub_id,
                         )
                         if hb_status != 200:
                             self._send_json(hb_status, hb_reply, retry_after=hb_retry)
@@ -443,8 +444,9 @@ class CloudRelayServer:
                         last_event_id = (qs.get("last_event_id") or [""])[0].strip()
 
                     ev_q = queue.Queue(maxsize=256)
+                    session_key = (hub_id, session_id)
                     with relay_ref._lock:
-                        hist = list(relay_ref._event_history.get(session_id, []))
+                        hist = list(relay_ref._event_history.get(session_key, []))
                         if last_event_id:
                             found_idx = -1
                             for idx, h_ev in enumerate(hist):
@@ -461,7 +463,7 @@ class CloudRelayServer:
                                 ev_q.put_nowait(h_ev)
                             except queue.Full:
                                 break
-                        relay_ref._sse_subscribers.setdefault(session_id, set()).add(ev_q)
+                        relay_ref._sse_subscribers.setdefault(session_key, set()).add(ev_q)
 
                     accept_val = base64.b64encode(
                         hashlib.sha1((ws_key + _WS_MAGIC_GUID).encode("ascii")).digest()
@@ -543,12 +545,16 @@ class CloudRelayServer:
                         pass
                     finally:
                         ws_closed.set()
+                        try:
+                            raw_sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
                         with relay_ref._lock:
-                            subs_set = relay_ref._sse_subscribers.get(session_id)
+                            subs_set = relay_ref._sse_subscribers.get(session_key)
                             if subs_set is not None:
                                 subs_set.discard(ev_q)
                                 if not subs_set:
-                                    relay_ref._sse_subscribers.pop(session_id, None)
+                                    relay_ref._sse_subscribers.pop(session_key, None)
                     return
 
                 self._send_json(404, {"error": "not_found"})
@@ -570,6 +576,10 @@ class CloudRelayServer:
                     if not self._check_relay_token():
                         self._send_json(401, {"error": "unauthorized_relay_token"})
                         return
+                    up_hub_id = (parse_qs(parsed.query).get("hub_id") or [""])[0]
+                    if not up_hub_id:
+                        self._send_json(400, {"error": "missing_hub_id"})
+                        return
                     try:
                         up = parse_strict_json(raw_body)
                         if not isinstance(up, dict):
@@ -582,8 +592,8 @@ class CloudRelayServer:
                         t_id = str(up.get("tunnel_req_id", ""))
                         with relay_ref._lock:
                             entry = relay_ref._pending_replies.get(t_id)
-                        if entry is not None:
-                            ev_obj, holder = entry
+                        if entry is not None and entry[0] == up_hub_id:
+                            _, ev_obj, holder = entry
                             holder["status"] = int(up.get("http_status", 200))
                             holder["retry_after"] = str(up.get("retry_after") or "")
                             holder["reply"] = up.get("reply")
@@ -593,19 +603,19 @@ class CloudRelayServer:
                         if isinstance(ev_env, dict):
                             sid = str(ev_env.get("session_id", ""))
                             is_closed_ev = ev_env.get("event") == "session.closed"
-                            up_hub_id = (parse_qs(parsed.query).get("hub_id") or [""])[0]
+                            session_key = (up_hub_id, sid)
                             if is_closed_ev and sid:
                                 relay_ref._evict_verified_session(up_hub_id, sid)
                             with relay_ref._lock:
                                 if sid:
-                                    hist_list = relay_ref._event_history.setdefault(sid, [])
-                                    relay_ref._event_history.move_to_end(sid)
+                                    hist_list = relay_ref._event_history.setdefault(session_key, [])
+                                    relay_ref._event_history.move_to_end(session_key)
                                     hist_list.append(ev_env)
                                     if len(hist_list) > MAX_RELAY_EVENTS_PER_SESSION:
                                         del hist_list[:-MAX_RELAY_EVENTS_PER_SESSION]
                                     while len(relay_ref._event_history) > MAX_RELAY_SESSION_HISTORY:
                                         relay_ref._event_history.popitem(last=False)
-                                subs = list(relay_ref._sse_subscribers.get(sid, set()))
+                                subs = list(relay_ref._sse_subscribers.get(session_key, set()))
                             for sub_q in subs:
                                 try:
                                     sub_q.put_nowait(ev_env)
@@ -645,7 +655,7 @@ class CloudRelayServer:
                     auth_hdr = self.headers.get("Authorization", "")
                     core_bearer = auth_hdr[7:].strip() if auth_hdr.startswith("Bearer ") else ""
                     status, reply_obj, retry_after = self._dispatch_downlink_rpc(
-                        down_q, core_bearer, body_obj, orig_req_id=orig_req_id
+                        down_q, core_bearer, body_obj, orig_req_id=orig_req_id, hub_id=hub_id
                     )
                     if status == 200 and isinstance(reply_obj, dict):
                         res_obj = reply_obj.get("result")
@@ -669,12 +679,13 @@ class CloudRelayServer:
                 core_bearer: str,
                 body_obj: Dict[str, Any],
                 orig_req_id: str,
+                hub_id: str,
             ) -> tuple[int, Any, str]:
                 t_id = f"treq-{uuid.uuid4().hex[:12]}"
                 done_ev = threading.Event()
                 holder: Dict[str, Any] = {}
                 with relay_ref._lock:
-                    relay_ref._pending_replies[t_id] = (done_ev, holder)
+                    relay_ref._pending_replies[t_id] = (hub_id, done_ev, holder)
                 try:
                     down_q.put_nowait({
                         "tunnel_req_id": t_id,
@@ -742,11 +753,18 @@ class CloudRelayServer:
 
     def stop(self) -> None:
         with self._lock:
-            for q in self._hub_downlinks.values():
-                q.put(None)
-            for subs in self._sse_subscribers.values():
-                for sq in subs:
-                    sq.put(None)
+            queues = list(self._hub_downlinks.values())
+            queues.extend(sq for subs in self._sse_subscribers.values() for sq in subs)
+        for q in queues:
+            while True:
+                try:
+                    q.put_nowait(None)
+                    break
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
         if self._httpd is not None:
             self._httpd.shutdown()
             self._httpd.server_close()

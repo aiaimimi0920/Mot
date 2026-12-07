@@ -33,6 +33,7 @@ namespace G2A.InteractionOrigin.Unity
         private OriginSdk? _sdk;
 
         private string? _activeMoveExecId;
+        private StepExecutionToken? _activeMoveToken;
         private Transform? _activeMoveTarget;
         private string _activeMoveTargetId = "";
         private float _syncTimer;
@@ -87,20 +88,33 @@ namespace G2A.InteractionOrigin.Unity
         {
             _dispatcher?.PumpMainThreadQueue();
 
-            if (_activeMoveExecId != null && companionTransform != null && _activeMoveTarget != null && _sdk != null)
+            if (_activeMoveExecId != null && _sdk != null)
             {
-                companionTransform.position = Vector3.MoveTowards(
-                    companionTransform.position,
-                    _activeMoveTarget.position,
-                    companionMoveSpeed * Time.deltaTime
-                );
-                if (Vector3.Distance(companionTransform.position, _activeMoveTarget.position) <= 1.25f)
+                if (_activeMoveToken == null || !_activeMoveToken.IsInFlight)
                 {
-                    string finishedId = _activeMoveExecId;
-                    string tid = _activeMoveTargetId;
-                    _activeMoveExecId = null;
-                    _activeMoveTarget = null;
-                    _sdk.CompleteStep(finishedId, true, new Dictionary<string, object?> { ["arrived_at"] = tid });
+                    ClearMove();
+                }
+                else if (companionTransform == null || _activeMoveTarget == null ||
+                    FindVisibleProp(_activeMoveTargetId)?.transform != _activeMoveTarget)
+                {
+                    var token = _activeMoveToken;
+                    ClearMove();
+                    token.CompleteFailed("move_target_unavailable");
+                }
+                else
+                {
+                    companionTransform.position = Vector3.MoveTowards(
+                        companionTransform.position,
+                        _activeMoveTarget.position,
+                        companionMoveSpeed * Time.deltaTime
+                    );
+                    if (Vector3.Distance(companionTransform.position, _activeMoveTarget.position) <= 1.25f)
+                    {
+                        var token = _activeMoveToken;
+                        string tid = _activeMoveTargetId;
+                        ClearMove();
+                        token.CompleteSucceeded(new Dictionary<string, object?> { ["arrived_at"] = tid });
+                    }
                 }
             }
 
@@ -115,6 +129,14 @@ namespace G2A.InteractionOrigin.Unity
         public void SendPlayerCommand(string naturalLanguageCommand) => _sdk?.ReportPlayerCommand(naturalLanguageCommand);
 
         public void TriggerEmergencyStop() => _sdk?.ReportEmergencyStop();
+
+        private void ClearMove()
+        {
+            _activeMoveExecId = null;
+            _activeMoveToken = null;
+            _activeMoveTarget = null;
+            _activeMoveTargetId = "";
+        }
 
         private void OnDestroy()
         {
@@ -151,15 +173,17 @@ namespace G2A.InteractionOrigin.Unity
                 {
                     string tid = args.TryGetValue("target_id", out var v) ? v?.ToString() ?? "" : "";
                     var prop = FindVisibleProp(tid);
-                    if (prop == null)
+                    if (prop == null || companionTransform == null)
                         return new EffectInvocationResult.ImmediateFailed($"Target '{tid}' not visible");
+                    if (_activeMoveExecId != null)
+                        return new EffectInvocationResult.ImmediateFailed("move_already_executing");
                     _activeMoveExecId = execId;
+                    _activeMoveToken = _sdk.CreateStepToken(execId);
                     _activeMoveTarget = prop.transform;
                     _activeMoveTargetId = tid;
                     return new EffectInvocationResult.StartedExecuting(() =>
                     {
-                        _activeMoveExecId = null;
-                        _activeMoveTarget = null;
+                        if (_activeMoveExecId == execId) ClearMove();
                     });
                 }
             );
@@ -193,7 +217,10 @@ namespace G2A.InteractionOrigin.Unity
         {
             foreach (var p in G2ASpatialInteractable.ActiveInstances)
             {
-                if (p != null && !p.isHiddenSecret && p.targetId == targetId) return p;
+                if (p != null && p.isActiveAndEnabled && !p.isHiddenSecret && !p.isOpened &&
+                    p.targetId == targetId && companionTransform != null &&
+                    Vector3.Distance(companionTransform.position, p.transform.position) <= perceptionRadius)
+                    return p;
             }
             return null;
         }

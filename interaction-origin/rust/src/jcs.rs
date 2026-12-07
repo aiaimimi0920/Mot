@@ -44,7 +44,14 @@ impl JsonValue {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             JsonValue::Int(i) => Some(*i),
-            JsonValue::Float(f) if f.is_finite() && f.fract() == 0.0 => Some(*f as i64),
+            JsonValue::Float(f)
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && *f >= i64::MIN as f64
+                    && *f < 9223372036854775808.0 =>
+            {
+                Some(*f as i64)
+            }
             _ => None,
         }
     }
@@ -110,6 +117,7 @@ impl From<JsonArray> for JsonValue {
 const MAX_JSON_DEPTH: usize = 64;
 
 struct Parser<'a> {
+    source: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -117,6 +125,7 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
         Self {
+            source: src,
             bytes: src.as_bytes(),
             pos: 0,
         }
@@ -236,13 +245,17 @@ impl<'a> Parser<'a> {
                             if !(0xDC00..=0xDFFF).contains(&u2) {
                                 return Err("Invalid low UTF-16 surrogate in pair".to_owned());
                             }
-                            let cp = 0x10000u32 + (((u1 - 0xD800) as u32) << 10) + ((u2 - 0xDC00) as u32);
-                            let ch = char::from_u32(cp).ok_or_else(|| "Invalid scalar value".to_owned())?;
+                            let cp = 0x10000u32
+                                + (((u1 - 0xD800) as u32) << 10)
+                                + ((u2 - 0xDC00) as u32);
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| "Invalid scalar value".to_owned())?;
                             out.push(ch);
                         } else if (0xDC00..=0xDFFF).contains(&u1) {
                             return Err("Lone low UTF-16 surrogate in JSON string".to_owned());
                         } else {
-                            let ch = char::from_u32(u1 as u32).ok_or_else(|| "Invalid BMP code point".to_owned())?;
+                            let ch = char::from_u32(u1 as u32)
+                                .ok_or_else(|| "Invalid BMP code point".to_owned())?;
                             out.push(ch);
                         }
                     }
@@ -250,9 +263,11 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 // Valid UTF-8 slice because input was &str
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "Invalid UTF-8 in JSON string".to_owned())?;
-                let ch = rest.chars().next().ok_or_else(|| "Unexpected end of UTF-8".to_owned())?;
+                let rest = &self.source[self.pos..];
+                let ch = rest
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "Unexpected end of UTF-8".to_owned())?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
@@ -292,10 +307,14 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
         }
-        if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E') {
+        if self.pos < self.bytes.len()
+            && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E')
+        {
             is_float = true;
             self.pos += 1;
-            if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-') {
+            if self.pos < self.bytes.len()
+                && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-')
+            {
                 self.pos += 1;
             }
             if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() {
@@ -313,7 +332,9 @@ impl<'a> Parser<'a> {
                 return Ok(JsonValue::Int(i));
             }
         }
-        let f = token.parse::<f64>().map_err(|_| "Invalid float literal".to_owned())?;
+        let f = token
+            .parse::<f64>()
+            .map_err(|_| "Invalid float literal".to_owned())?;
         if !f.is_finite() {
             return Err("Non-finite float forbidden in strict JSON".to_owned());
         }
@@ -413,46 +434,19 @@ fn write_jcs_string(out: &mut String, s: &str) {
 }
 
 fn write_jcs_float(out: &mut String, f: f64) -> Result<(), String> {
-    if !f.is_finite() {
-        return Err("Non-finite float forbidden in RFC 8785 JCS".to_owned());
-    }
-    if f == 0.0 {
-        out.push('0');
-        return Ok(());
-    }
-    let abs_f = f.abs();
-    if (1e-6..1e21).contains(&abs_f) {
-        if f.fract() == 0.0 && abs_f <= 9007199254740992.0 {
-            let _ = write!(out, "{}", f as i64);
-        } else {
-            let s = f.to_string();
-            out.push_str(&s);
-        }
-    } else {
-        // ECMA-262 scientific notation with explicit '+' for positive exponents
-        let sci = format!("{:e}", f);
-        if let Some((mant, exp_str)) = sci.split_once('e') {
-            let exp: i32 = exp_str.parse().unwrap_or(0);
-            if exp >= 0 {
-                let _ = write!(out, "{mant}e+{exp}");
-            } else {
-                let _ = write!(out, "{mant}e{exp}");
-            }
-        } else {
-            out.push_str(&sci);
-        }
-    }
-    Ok(())
+    crate::jcs_number::write_float(out, f)
 }
 
-fn write_jcs_value(out: &mut String, val: &JsonValue) -> Result<(), String> {
+fn write_jcs_value(out: &mut String, val: &JsonValue, depth: usize) -> Result<(), String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("JSON nesting depth exceeds 64".to_owned());
+    }
     match val {
         JsonValue::Null => out.push_str("null"),
         JsonValue::Bool(true) => out.push_str("true"),
         JsonValue::Bool(false) => out.push_str("false"),
-        JsonValue::Int(i) => {
-            let _ = write!(out, "{i}");
-        }
+        // JCS numbers use IEEE-754 binary64 even when the host stores an i64.
+        JsonValue::Int(i) => write_jcs_float(out, *i as f64)?,
         JsonValue::Float(f) => write_jcs_float(out, *f)?,
         JsonValue::Str(s) => write_jcs_string(out, s),
         JsonValue::Array(items) => {
@@ -461,7 +455,7 @@ fn write_jcs_value(out: &mut String, val: &JsonValue) -> Result<(), String> {
                 if idx > 0 {
                     out.push(',');
                 }
-                write_jcs_value(out, item)?;
+                write_jcs_value(out, item, depth + 1)?;
             }
             out.push(']');
         }
@@ -476,7 +470,7 @@ fn write_jcs_value(out: &mut String, val: &JsonValue) -> Result<(), String> {
                 }
                 write_jcs_string(out, k);
                 out.push(':');
-                write_jcs_value(out, v)?;
+                write_jcs_value(out, v, depth + 1)?;
             }
             out.push('}');
         }
@@ -486,7 +480,7 @@ fn write_jcs_value(out: &mut String, val: &JsonValue) -> Result<(), String> {
 
 pub fn canonicalize_utf8(val: &JsonValue) -> Result<String, String> {
     let mut out = String::new();
-    write_jcs_value(&mut out, val)?;
+    write_jcs_value(&mut out, val, 0)?;
     Ok(out)
 }
 

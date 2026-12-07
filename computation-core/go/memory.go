@@ -120,10 +120,10 @@ func (s *InMemoryCompanionStore) RecallSafe(playerID string, guard SpoilerGuard)
 		if r.MaxDisclosureScope == "same_game_companion" && r.GameOriginID != nil && guard.GameOriginID != "" && *r.GameOriginID != guard.GameOriginID {
 			continue
 		}
-		if r.ObservedEpoch != nil && guard.CurrentEpoch > 0 && *r.ObservedEpoch > guard.CurrentEpoch {
+		if r.EpistemicSource == "game_observed" && r.ObservedEpoch != nil && *r.ObservedEpoch > guard.CurrentEpoch {
 			continue
 		}
-		if len(tagSet) > 0 && r.TimelineTag != nil && *r.TimelineTag != "" && !tagSet[*r.TimelineTag] {
+		if guard.AllowedTimelineTags != nil && r.TimelineTag != nil && *r.TimelineTag != "" && !tagSet[*r.TimelineTag] {
 			continue
 		}
 		low := strings.ToLower(r.Content)
@@ -242,7 +242,7 @@ func (m *MemoryService) ImportBundle(playerID string, bundle MemoryBundleV1, sel
 	ceilRank := disclosureOrder[m.PlatformCeiling]
 	now := time.Now().UnixMilli()
 	for _, rec := range bundle.Records {
-		if len(sel) > 0 && !sel[rec.MemoryID] {
+		if selectedIDs != nil && !sel[rec.MemoryID] {
 			continue
 		}
 		if strings.TrimSpace(rec.Content) == "" || !validEpistemicSources[rec.EpistemicSource] {

@@ -22,6 +22,38 @@ VALID_ERROR_CODES = frozenset({
     "outcome_unknown",
 })
 
+_MISSING = object()
+
+
+def _object(value: Any) -> Dict[str, Any]:
+    if type(value) is not dict or any(type(key) is not str for key in value):
+        raise G2AError("invalid_request", 400, "Expected JSON object with string keys")
+    return value
+
+
+def _field(data: Dict[str, Any], name: str, kind: type, default: Any = _MISSING, *, nullable: bool = False) -> Any:
+    value = data.get(name, default)
+    if nullable and value is None:
+        return None
+    if type(value) is not kind:
+        raise G2AError("invalid_request", 400, f"Invalid {name}: expected {kind.__name__}")
+    if kind is dict:
+        return _object(value)
+    return value
+
+
+def _uint(data: Dict[str, Any], name: str, default: Any = _MISSING, *, nullable: bool = False) -> Optional[int]:
+    value = _field(data, name, int, default, nullable=nullable)
+    if value is not None and value < 0:
+        raise G2AError("invalid_request", 400, f"Invalid {name}: expected nonnegative integer")
+    return value
+
+
+def _strings(value: Any, name: str) -> List[str]:
+    if type(value) is not list or any(type(item) is not str for item in value):
+        raise G2AError("invalid_request", 400, f"Invalid {name}: expected string array")
+    return list(value)
+
 
 class G2AError(Exception):
     def __init__(
@@ -43,14 +75,15 @@ class G2AError(Exception):
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "G2AError":
-        fresh_raw = data.get("fresh_context")
+        data = _object(data)
+        fresh_raw = _field(data, "fresh_context", dict, None, nullable=True)
         return cls(
-            code=data["code"],
-            http_status=int(data.get("http_status", 400)),
-            message=str(data.get("message", "")),
-            retry_after_ms=data.get("retry_after_ms"),
-            cooldown_ms=data.get("cooldown_ms"),
-            fresh_context=ProjectedContext.from_dict(fresh_raw) if isinstance(fresh_raw, dict) else None,
+            code=_field(data, "code", str),
+            http_status=_uint(data, "http_status", 400),
+            message=_field(data, "message", str, ""),
+            retry_after_ms=_uint(data, "retry_after_ms", None, nullable=True),
+            cooldown_ms=_uint(data, "cooldown_ms", None, nullable=True),
+            fresh_context=ProjectedContext.from_dict(fresh_raw) if fresh_raw is not None else None,
         )
 
 
@@ -67,15 +100,16 @@ class CapabilityEntry:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "CapabilityEntry":
+        d = _object(d)
         return cls(
-            method_id=d["method_id"],
-            name=d["name"],
-            description=d.get("description", ""),
-            permitted_actors=list(d.get("permitted_actors", [])),
-            params_schema=dict(d.get("params_schema", {})),
-            sustained=bool(d.get("sustained", False)),
-            risk_flags=list(d.get("risk_flags", [])),
-            default_policy=d.get("default_policy", "allow"),
+            method_id=_field(d, "method_id", str),
+            name=_field(d, "name", str),
+            description=_field(d, "description", str, ""),
+            permitted_actors=_strings(d.get("permitted_actors", []), "permitted_actors"),
+            params_schema=_field(d, "params_schema", dict, {}),
+            sustained=_field(d, "sustained", bool, False),
+            risk_flags=_strings(d.get("risk_flags", []), "risk_flags"),
+            default_policy=_field(d, "default_policy", str, "allow"),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -103,14 +137,15 @@ class TargetCandidate:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "TargetCandidate":
+        d = _object(d)
         return cls(
-            target_id=d["target_id"],
-            label=d.get("label", ""),
-            readiness=d["readiness"],
-            prerequisite_hint=d.get("prerequisite_hint"),
-            actor_anchor=d.get("actor_anchor"),
-            player_anchor=d.get("player_anchor"),
-            alert_tag=d.get("alert_tag"),
+            target_id=_field(d, "target_id", str),
+            label=_field(d, "label", str, ""),
+            readiness=_field(d, "readiness", str),
+            prerequisite_hint=_field(d, "prerequisite_hint", str, None, nullable=True),
+            actor_anchor=_field(d, "actor_anchor", str, None, nullable=True),
+            player_anchor=_field(d, "player_anchor", str, None, nullable=True),
+            alert_tag=_field(d, "alert_tag", str, None, nullable=True),
         )
 
 
@@ -123,11 +158,12 @@ class ActiveMethodGrant:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "ActiveMethodGrant":
+        d = _object(d)
         return cls(
-            method_id=d["method_id"],
-            actor=d["actor"],
-            readiness=d["readiness"],
-            targets=[TargetCandidate.from_dict(t) for t in d.get("targets", [])],
+            method_id=_field(d, "method_id", str),
+            actor=_field(d, "actor", str),
+            readiness=_field(d, "readiness", str),
+            targets=[TargetCandidate.from_dict(t) for t in _field(d, "targets", list, [])],
         )
 
 
@@ -147,24 +183,25 @@ class ProjectedContext:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "ProjectedContext":
-        raw_tags = d.get("allowed_timeline_tags")
-        raw_ext = d.get("extensions_data")
+        d = _object(d)
+        raw_tags = _field(d, "allowed_timeline_tags", list, None, nullable=True)
+        raw_ext = _field(d, "extensions_data", dict, None, nullable=True)
         ext_map = (
-            {str(k): dict(v) for k, v in raw_ext.items() if isinstance(v, dict)}
-            if isinstance(raw_ext, dict)
+            {k: _object(v) for k, v in raw_ext.items()}
+            if raw_ext is not None
             else None
         )
         return cls(
-            slot_id=d["slot_id"],
-            epoch=int(d["epoch"]),
-            rev=int(d["rev"]),
-            capability_table_digest=d["capability_table_digest"],
-            state_brief=dict(d.get("state_brief", {})),
-            active_methods=[ActiveMethodGrant.from_dict(m) for m in d.get("active_methods", [])],
-            player_command=d.get("player_command"),
-            visual_ref=d.get("visual_ref"),
-            audio_ref=d.get("audio_ref"),
-            allowed_timeline_tags=list(raw_tags) if isinstance(raw_tags, list) else None,
+            slot_id=_field(d, "slot_id", str),
+            epoch=_uint(d, "epoch"),
+            rev=_uint(d, "rev"),
+            capability_table_digest=_field(d, "capability_table_digest", str),
+            state_brief=_field(d, "state_brief", dict, {}),
+            active_methods=[ActiveMethodGrant.from_dict(m) for m in _field(d, "active_methods", list, [])],
+            player_command=_field(d, "player_command", str, None, nullable=True),
+            visual_ref=_field(d, "visual_ref", dict, None, nullable=True),
+            audio_ref=_field(d, "audio_ref", dict, None, nullable=True),
+            allowed_timeline_tags=_strings(raw_tags, "allowed_timeline_tags") if raw_tags is not None else None,
             extensions_data=ext_map,
         )
 
@@ -218,13 +255,14 @@ class StepReceipt:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "StepReceipt":
+        d = _object(d)
         return cls(
-            step_index=int(d["step_index"]),
-            method_id=d["method_id"],
-            actor=d["actor"],
-            state=d["state"],
-            effect_summary=d.get("effect_summary"),
-            failure_reason=d.get("failure_reason"),
+            step_index=_uint(d, "step_index"),
+            method_id=_field(d, "method_id", str),
+            actor=_field(d, "actor", str),
+            state=_field(d, "state", str),
+            effect_summary=_field(d, "effect_summary", dict, None, nullable=True),
+            failure_reason=_field(d, "failure_reason", str, None, nullable=True),
         )
 
 
@@ -237,12 +275,13 @@ class QueueReceipt:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "QueueReceipt":
-        latest_raw = d.get("latest_context")
+        d = _object(d)
+        latest_raw = _field(d, "latest_context", dict, None, nullable=True)
         return cls(
-            queue_id=d["queue_id"],
-            queue_state=d["queue_state"],
-            step_receipts=[StepReceipt.from_dict(s) for s in d.get("step_receipts", [])],
-            latest_context=ProjectedContext.from_dict(latest_raw) if isinstance(latest_raw, dict) else None,
+            queue_id=_field(d, "queue_id", str),
+            queue_state=_field(d, "queue_state", str),
+            step_receipts=[StepReceipt.from_dict(s) for s in _field(d, "step_receipts", list, [])],
+            latest_context=ProjectedContext.from_dict(latest_raw) if latest_raw is not None else None,
         )
 
 
@@ -262,18 +301,19 @@ class FrozenScope:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "FrozenScope":
+        d = _object(d)
         return cls(
-            player_id=d["player_id"],
-            core_id=d["core_id"],
-            game_instance_id=d["game_instance_id"],
-            slot_id=d["slot_id"],
-            role_kind=d["role_kind"],
-            billing_mode=d["billing_mode"],
-            permitted_methods={k: list(v) for k, v in d.get("permitted_methods", {}).items()},
-            capability_table_digest=d["capability_table_digest"],
-            allow_visual=bool(d.get("allow_visual", False)),
-            allow_audio=bool(d.get("allow_audio", False)),
-            allow_chat=bool(d.get("allow_chat", False)),
+            player_id=_field(d, "player_id", str),
+            core_id=_field(d, "core_id", str),
+            game_instance_id=_field(d, "game_instance_id", str),
+            slot_id=_field(d, "slot_id", str),
+            role_kind=_field(d, "role_kind", str),
+            billing_mode=_field(d, "billing_mode", str),
+            permitted_methods={k: _strings(v, "permitted_methods") for k, v in _field(d, "permitted_methods", dict, {}).items()},
+            capability_table_digest=_field(d, "capability_table_digest", str),
+            allow_visual=_field(d, "allow_visual", bool, False),
+            allow_audio=_field(d, "allow_audio", bool, False),
+            allow_chat=_field(d, "allow_chat", bool, False),
         )
 
 
@@ -285,3 +325,4 @@ class PlanDecision:
     audience: str = "player_only"
     goal_status: str = "completed"  # "completed" | "continue" | "blocked"
     memory_note: Optional[str] = None
+    plan_summary: str = ""  # Local planner progress; never part of a wire action queue.

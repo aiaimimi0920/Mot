@@ -237,7 +237,10 @@ func TestWalkthrough2ProactiveConfirmDigestAndOfflineStop(t *testing.T) {
 	}
 
 	// Approve via Trusted Consent and resubmit identical Q-205 -> must complete!
-	eng.OnTrustedConfirmationResult(authRep.SessionID, "Q-205", "", "", true)
+	prompt := eng.Consent().SnapshotPending()["queue_prompts"].([]hub.PendingQueuePrompt)[0]
+	if gErr := eng.OnTrustedConfirmationResult(authRep.SessionID, "Q-205", prompt.QueueDigest, prompt.Fingerprint, true); gErr != nil {
+		t.Fatal(gErr)
+	}
 	rec, gErr := eng.HandleQueueSubmit("core-sim", authRep.SessionID, q)
 	if gErr != nil || rec.QueueState != "completed" {
 		t.Fatalf("expected completed after approval, got rec=%+v err=%v", rec, gErr)

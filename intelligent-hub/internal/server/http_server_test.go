@@ -29,6 +29,7 @@ func newTestHubEngine(t *testing.T) *hub.Engine {
 	if err != nil {
 		t.Fatalf("NewPersistencePort: %v", err)
 	}
+	t.Cleanup(func() { _ = p.Close() })
 	cfg := hub.DefaultConfig()
 	cfg.AutoApproveScope = true
 	return hub.NewEngine(cfg, p, nil, nil, nil)
@@ -86,7 +87,7 @@ func TestTrustedLoopbackHostGuardAndZeroCORS(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:19230/trusted/status", nil)
 		req.Host = allowedHost
 		req.Header.Set("Authorization", "Bearer trusted-secret")
-		req.Header.Set("Origin", "https://evil.example")
+		req.Header.Set("Origin", "http://"+allowedHost)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -153,6 +154,7 @@ func TestConcurrentTrustedStatusAndPolicyOverrideMutations(t *testing.T) {
 					"policy":    policies[(workerID+i)%len(policies)],
 				})
 				req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19230/trusted/policy-override", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
 				req.Host = "127.0.0.1:19230"
 				req.Header.Set("Authorization", "Bearer secret-consent")
 				rec := httptest.NewRecorder()
@@ -520,6 +522,7 @@ func TestSSELastEventIDCursorReplayAndTrustedNpcHandoff(t *testing.T) {
 
 	badBody, _ := json.Marshal(map[string]any{"slot_id": "slot-cursor", "new_player_id": "p-new"})
 	badReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19230/trusted/handoff-npc", bytes.NewReader(badBody))
+	badReq.Header.Set("Content-Type", "application/json")
 	badReq.Host = "127.0.0.1:19230"
 	badReq.Header.Set("Authorization", "Bearer c-tok")
 	badRec := httptest.NewRecorder()
@@ -530,6 +533,7 @@ func TestSSELastEventIDCursorReplayAndTrustedNpcHandoff(t *testing.T) {
 
 	okBody, _ := json.Marshal(map[string]any{"slot_id": "slot-npc-http", "new_player_id": "p-new"})
 	okReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19230/trusted/handoff-npc", bytes.NewReader(okBody))
+	okReq.Header.Set("Content-Type", "application/json")
 	okReq.Host = "127.0.0.1:19230"
 	okReq.Header.Set("Authorization", "Bearer c-tok")
 	okRec := httptest.NewRecorder()

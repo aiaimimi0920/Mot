@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Authentication;
 
 namespace G2A.ComputationCore;
 
@@ -8,6 +9,43 @@ namespace G2A.ComputationCore;
 /// </summary>
 public static class SsrfGuard
 {
+    internal static SocketsHttpHandler CreateHttpHandler(bool allowLoopback) => new()
+    {
+        UseProxy = false,
+        AllowAutoRedirect = false,
+        SslOptions = new() { EnabledSslProtocols = SslProtocols.Tls13 },
+        ConnectCallback = async (context, ct) =>
+        {
+            var uri = context.InitialRequestMessage.RequestUri
+                ?? throw new G2ACoreException("invalid_arguments", 400, "Missing outbound URI");
+            if (uri.Scheme is "ws" or "wss")
+                uri = new UriBuilder(uri) { Scheme = uri.Scheme == "wss" ? "https" : "http" }.Uri;
+            ValidateOutboundUrlAgainstSsrf(uri.AbsoluteUri, allowLoopback);
+            string host = context.DnsEndPoint.Host;
+            bool literal = IPAddress.TryParse(host, out var address);
+            bool localTarget = allowLoopback && (literal ? IsLoopbackAddress(address!) :
+                host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+                host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase));
+            var addresses = literal ? new[] { address! } : await Dns.GetHostAddressesAsync(host, ct);
+            if (addresses.Length == 0) throw new SocketException((int)SocketError.HostNotFound);
+            // Validate the whole resolution result, then dial only these exact IPs.
+            // A second hostname lookup in Socket.ConnectAsync would reopen DNS rebinding.
+            foreach (var ip in addresses) CheckIpAddress(ip, localTarget);
+            foreach (var ip in addresses)
+            {
+                var socket = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    await socket.ConnectAsync(new IPEndPoint(ip, context.DnsEndPoint.Port), ct);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch (SocketException) when (ip != addresses[^1]) { socket.Dispose(); }
+                catch { socket.Dispose(); throw; }
+            }
+            throw new SocketException((int)SocketError.HostUnreachable);
+        }
+    };
+
     public static void ValidateOutboundUrlAgainstSsrf(string rawUrl, bool allowLoopback = false)
     {
         if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri))
@@ -66,6 +104,8 @@ public static class SsrfGuard
                     throw new G2ACoreException("permission_denied", 403, "Loopback IPv6 blocked by SSRF guard");
                 return;
             }
+            if ((b[0] & 0xe0) != 0x20)
+                throw new G2ACoreException("permission_denied", 403, $"Non-global IPv6 {ip} blocked by SSRF guard");
             return;
         }
 
@@ -81,6 +121,9 @@ public static class SsrfGuard
             v4[0] == 10 ||
             (v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31) ||
             (v4[0] == 192 && v4[1] == 168) ||
+            (v4[0] == 192 && v4[1] == 0 && (v4[2] == 0 || v4[2] == 2)) ||
+            (v4[0] == 198 && v4[1] == 51 && v4[2] == 100) ||
+            (v4[0] == 203 && v4[1] == 0 && v4[2] == 113) ||
             (v4[0] == 169 && v4[1] == 254) ||
             (v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) || // CGNAT 100.64.0.0/10
             (v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)) || // Benchmarking 198.18.0.0/15

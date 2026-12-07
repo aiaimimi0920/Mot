@@ -1,11 +1,62 @@
 package g2acore
 
 import (
+	"context"
 	"fmt"
+	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
 )
+
+func rejectOutboundRedirect(_ *http.Request, _ []*http.Request) error {
+	return &G2AError{Code: "permission_denied", HTTPStatus: 403, Message: "Outbound redirects are not permitted"}
+}
+
+// dialOutbound validates every resolved address and connects to a numeric address,
+// so the checked DNS answer cannot be replaced by a second lookup at connect time.
+func dialOutbound(ctx context.Context, network, address string, allowLoopback bool) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	var addresses []netip.Addr
+	if literal, parseErr := netip.ParseAddr(host); parseErr == nil {
+		addresses = []netip.Addr{literal}
+	} else {
+		addresses, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := checkResolvedOutboundIPs(host, addresses, allowLoopback); err != nil {
+		return nil, err
+	}
+	var dialer net.Dialer
+	for _, addr := range addresses {
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		err = dialErr
+	}
+	return nil, err
+}
+
+func checkResolvedOutboundIPs(host string, addresses []netip.Addr, allowLoopback bool) error {
+	if len(addresses) == 0 {
+		return fmt.Errorf("No IP addresses resolved for %s", host)
+	}
+	_, literalErr := netip.ParseAddr(host)
+	localName := strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost")
+	for _, addr := range addresses {
+		if err := checkIPAddrSSRF(addr, allowLoopback && (literalErr == nil || localName)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 var (
 	prefixZero4     = netip.MustParsePrefix("0.0.0.0/8")

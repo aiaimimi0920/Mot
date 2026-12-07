@@ -280,6 +280,11 @@ class AgentGoalState:
     recent_outcomes: List[ActionOutcomeRecord] = field(default_factory=list)
     failed_action_fingerprints: Set[str] = field(default_factory=set)
     last_failure_reason: Optional[str] = None
+    # Bounded, user-readable task notes, not private model reasoning or observed facts.
+    plan_summary: str = ""
+    feedback: str = ""
+    max_plan_steps: int = 32
+    remaining_actions: int = 96
 
 
 @dataclass

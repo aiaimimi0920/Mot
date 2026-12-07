@@ -96,6 +96,12 @@ func checkStrictValue(dec *json.Decoder, depth int) error {
 	if err != nil {
 		return err
 	}
+	if number, ok := tok.(json.Number); ok {
+		f, err := number.Float64()
+		if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+			return errors.New("non-finite number forbidden in JSON")
+		}
+	}
 	d, ok := tok.(json.Delim)
 	if !ok {
 		return nil
@@ -143,8 +149,14 @@ func UnmarshalStrict(raw []byte, dst any) error {
 }
 
 func CanonicalizeUTF8(val any) ([]byte, error) {
+	if err := validateUnicodeStrings(val); err != nil {
+		return nil, err
+	}
 	raw, err := json.Marshal(val)
 	if err != nil {
+		return nil, err
+	}
+	if err := ValidateStrictJSONBytes(raw); err != nil {
 		return nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))

@@ -137,10 +137,8 @@ public static class JcsDigest
                 WriteCanonicalString(sb, el.GetString()!);
                 break;
             case JsonValueKind.Number:
-                if (el.TryGetInt64(out long i64))
-                    sb.Append(i64.ToString(CultureInfo.InvariantCulture));
-                else
-                    sb.Append(FormatRfc8785Double(el.GetDouble()));
+                // JCS numbers use IEEE-754 binary64 even when the source token is integral.
+                sb.Append(FormatRfc8785Double(el.GetDouble()));
                 break;
             case JsonValueKind.Array:
                 sb.Append('[');
@@ -201,22 +199,24 @@ public static class JcsDigest
         if (double.IsNaN(f) || double.IsInfinity(f))
             throw new InvalidOperationException("Non-finite float is forbidden");
         if (f == 0.0) return "0";
-        double abs = Math.Abs(f);
-        if (abs >= 1e-6 && abs < 1e21)
-        {
-            if (Math.Truncate(f) == f && abs <= 9007199254740991d)
-                return ((long)f).ToString(CultureInfo.InvariantCulture);
-            string s = f.ToString("G17", CultureInfo.InvariantCulture);
-            if (!s.Contains('E') && !s.Contains('e'))
-                return s.Contains('.') ? s.TrimEnd('0').TrimEnd('.') : s;
-            return f.ToString("0.################", CultureInfo.InvariantCulture);
-        }
-        string exp = f.ToString("e16", CultureInfo.InvariantCulture);
-        int eIdx = exp.IndexOf('e');
-        string mant = exp[..eIdx].TrimEnd('0').TrimEnd('.');
-        int expVal = int.Parse(exp[(eIdx + 1)..], CultureInfo.InvariantCulture);
-        return expVal >= 0
-            ? string.Create(CultureInfo.InvariantCulture, $"{mant}e+{expVal}")
-            : string.Create(CultureInfo.InvariantCulture, $"{mant}e{expVal}");
+        string sign = f < 0 ? "-" : "";
+        string shortest = Math.Abs(f).ToString("R", CultureInfo.InvariantCulture);
+        int eIdx = shortest.IndexOf('E');
+        int exponent = eIdx >= 0 ? int.Parse(shortest[(eIdx + 1)..], CultureInfo.InvariantCulture) : 0;
+        string mantissa = eIdx >= 0 ? shortest[..eIdx] : shortest;
+        int dot = mantissa.IndexOf('.');
+        int point = (dot >= 0 ? dot : mantissa.Length) + exponent;
+        string digits = mantissa.Replace(".", "", StringComparison.Ordinal);
+        int leading = 0;
+        while (leading < digits.Length - 1 && digits[leading] == '0') leading++;
+        digits = digits[leading..].TrimEnd('0');
+        point -= leading;
+        if (point > 0 && point <= 21)
+            return sign + (point >= digits.Length ? digits + new string('0', point - digits.Length) : digits.Insert(point, "."));
+        if (point <= 0 && point > -6)
+            return sign + "0." + new string('0', -point) + digits;
+        string scientific = digits.Length == 1 ? digits : digits.Insert(1, ".");
+        int power = point - 1;
+        return sign + scientific + "e" + (power >= 0 ? "+" : "") + power.ToString(CultureInfo.InvariantCulture);
     }
 }

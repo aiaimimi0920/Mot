@@ -4,6 +4,7 @@ import hashlib
 import json
 from json.encoder import encode_basestring as _c_encode_jcs_str
 import math
+from decimal import Decimal
 from typing import Any, List, Tuple
 
 
@@ -25,12 +26,26 @@ def _no_duplicate_pairs(pairs: List[Tuple[str, Any]]) -> dict:
 
 
 def parse_strict_json(raw: str | bytes) -> Any:
-    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
-    return json.loads(text, object_pairs_hook=_no_duplicate_pairs, parse_constant=_reject_constant)
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+        value = json.loads(text, object_pairs_hook=_no_duplicate_pairs, parse_constant=_reject_constant)
+        _validate_value(value)
+        return value
+    except (ValueError, UnicodeError, RecursionError, OverflowError) as exc:
+        raise StrictJSONError(str(exc)) from exc
 
 
-def _validate_value(val: Any) -> None:
-    if val is None or isinstance(val, (bool, str, int)):
+def _validate_value(val: Any, depth: int = 0) -> None:
+    if depth > 64:
+        raise StrictJSONError("JSON nesting depth exceeds 64")
+    if isinstance(val, str):
+        val.encode("utf-8")
+        return
+    if isinstance(val, int) and not isinstance(val, bool):
+        if not math.isfinite(float(val)):
+            raise StrictJSONError("JSON number exceeds binary64 range")
+        return
+    if val is None or isinstance(val, bool):
         return
     if isinstance(val, float):
         if math.isnan(val) or math.isinf(val):
@@ -40,11 +55,12 @@ def _validate_value(val: Any) -> None:
         for k, child in val.items():
             if not isinstance(k, str):
                 raise StrictJSONError("JSON object keys must be strings")
-            _validate_value(child)
+            k.encode("utf-8")
+            _validate_value(child, depth + 1)
         return
     if isinstance(val, (list, tuple)):
         for item in val:
-            _validate_value(item)
+            _validate_value(item, depth + 1)
         return
     raise StrictJSONError(f"Unsupported JSON value type: {type(val).__name__}")
 
@@ -61,7 +77,7 @@ def _format_jcs_float(f: float) -> str:
         s = repr(f)
         if "e" not in s and "E" not in s:
             return s.rstrip("0").rstrip(".") if "." in s else s
-        return f"{f:.16f}".rstrip("0").rstrip(".")
+        return format(Decimal(s), "f")
     s = repr(f).lower()
     if "e" in s:
         mant, exp_str = s.split("e", 1)
@@ -81,7 +97,7 @@ def _serialize_jcs(val: Any) -> str:
     if val is False:
         return "false"
     if isinstance(val, int):
-        return str(val)
+        return _format_jcs_float(float(val))
     if isinstance(val, float):
         return _format_jcs_float(val)
     if isinstance(val, str):
@@ -100,9 +116,10 @@ def _serialize_jcs(val: Any) -> str:
 
 def canonicalize_utf8(val: Any) -> bytes:
     try:
+        _validate_value(val)
         return _serialize_jcs(val).encode("utf-8")
-    except UnicodeEncodeError as uerr:
-        raise StrictJSONError(f"Lone UTF-16 surrogate forbidden in I-JSON: {uerr}") from uerr
+    except (UnicodeError, OverflowError, RecursionError) as exc:
+        raise StrictJSONError(f"Value is not I-JSON: {exc}") from exc
 
 
 def jcs_sha256(domain_tag: str, val: Any) -> str:

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text;
 
 namespace G2A.InteractionOrigin;
 
@@ -12,7 +13,7 @@ public delegate EffectInvocationResult DomainEffectHandler(
 /// <summary>
 /// Tier 1 Interaction Origin SDK for C# / Unity / .NET Game Hosts (G2A V0.0.1).
 /// </summary>
-public sealed class OriginSdk
+public sealed partial class OriginSdk
 {
     public const string WireVersion = "0.0.1";
     public const int MaxCandidateTargetsPerMethod = 24;
@@ -32,6 +33,8 @@ public sealed class OriginSdk
     private readonly Dictionary<string, (Func<Dictionary<string, object?>> SnapshotFn, Func<List<ActiveMethodGrant>> GrantsFn)> _modules = new();
     private readonly Dictionary<string, Action> _inFlightSteps = new();
     private readonly Dictionary<string, OriginExecuteReply> _executionLedger = new();
+    private readonly Dictionary<string, string> _executionFingerprints = new();
+    private readonly HashSet<string> _unknownOutcomes = new();
     private readonly Queue<string> _ledgerOrder = new();
     private readonly List<OriginExecuteReply> _pendingSettled = new();
 
@@ -168,182 +171,53 @@ public sealed class OriginSdk
         FlushFullSync();
     }
 
-    public bool FlushDirtySync(bool significantEvent = false)
-    {
-        if (!_syncEnabled && _pendingSettled.Count == 0) return false;
-
-        var (brief, grants, settled, extSnapshot, visSnapshot, audSnapshot, tagsSnapshot) = _dispatcher.RunOnGameThread(() =>
-        {
-            var (b, g) = CollectCurrentView();
-            var s = _pendingSettled.ToList();
-            _pendingSettled.Clear();
-            var ext = _extensionsData.ToDictionary(
-                kv => kv.Key,
-                kv => new Dictionary<string, object?>(kv.Value));
-            var vis = _visualRef != null ? new Dictionary<string, object?>(_visualRef) : null;
-            var aud = _audioRef != null ? new Dictionary<string, object?>(_audioRef) : null;
-            var tags = _allowedTimelineTags?.ToList();
-            return (b, g, s, ext, vis, aud, tags);
-        });
-
-        object digestTarget = (extSnapshot.Count > 0 || visSnapshot != null || audSnapshot != null || tagsSnapshot != null)
-            ? new Dictionary<string, object?>
-            {
-                ["brief"] = brief,
-                ["ext"] = extSnapshot.Count > 0 ? extSnapshot : null,
-                ["visual"] = visSnapshot,
-                ["audio"] = audSnapshot,
-                ["timelines"] = tagsSnapshot
-            }
-            : brief;
-        string briefDigest = JcsDigest.ComputeSha256("g2a.brief.v1", digestTarget);
-        var currentSerialized = grants.ToDictionary(kv => kv.Key, kv => JsonSerializer.Serialize(kv.Value));
-
-        var upserted = new List<ActiveMethodGrant>();
-        var removed = new List<MethodActorKey>();
-
-        foreach (var (key, json) in currentSerialized)
-        {
-            if (!_lastSentMethodJson.TryGetValue(key, out string? prevJson) || prevJson != json)
-                upserted.Add(grants[key]);
-        }
-        foreach (var key in _lastSentMethodJson.Keys)
-        {
-            if (!currentSerialized.ContainsKey(key))
-                removed.Add(new MethodActorKey(key.MethodId, key.Actor));
-        }
-
-        if (briefDigest == _lastSentBriefDigest && upserted.Count == 0 && removed.Count == 0 && settled.Count == 0)
-        {
-            ZeroChangeSkips++;
-            return false;
-        }
-
-        long prevRev = CurrentRev;
-        string prevDigest = _lastSentBriefDigest;
-        var prevMethods = new Dictionary<(string MethodId, string Actor), string>(_lastSentMethodJson);
-        CurrentRev++;
-        FramesSynced++;
-        _lastSentBriefDigest = briefDigest;
-        _lastSentMethodJson = currentSerialized;
-
-        var frame = new Dictionary<string, object?>
-        {
-            ["slot_id"] = _slotId,
-            ["epoch"] = CurrentEpoch,
-            ["rev"] = CurrentRev,
-            ["base_rev"] = prevRev,
-            ["mode"] = "delta",
-            ["significant_event"] = significantEvent,
-            ["state_brief"] = brief,
-            ["upserted_methods"] = upserted,
-            ["removed_methods"] = removed,
-            ["settled_executions"] = settled
-        };
-        if (visSnapshot != null) frame["visual_ref"] = visSnapshot;
-        if (audSnapshot != null) frame["audio_ref"] = audSnapshot;
-        if (tagsSnapshot != null) frame["allowed_timeline_tags"] = tagsSnapshot;
-        if (extSnapshot.Count > 0) frame["extensions_data"] = extSnapshot;
-        try
-        {
-            _transport.PostToHub("origin.sync", frame);
-        }
-        catch (Exception ex)
-        {
-            if (settled.Count > 0)
-            {
-                _dispatcher.RunOnGameThread(() =>
-                {
-                    _pendingSettled.InsertRange(0, settled);
-                    return true;
-                });
-            }
-            CurrentRev = prevRev;
-            _lastSentBriefDigest = prevDigest;
-            _lastSentMethodJson = prevMethods;
-            if (ex is G2AOriginException gex && gex.Code is "stale_context" or "not_found")
-            {
-                if (_lastCapPayload != null)
-                    _transport.PostToHub("origin.capabilities", _lastCapPayload);
-                FlushFullSync();
-                return true;
-            }
-            throw;
-        }
-        return true;
-    }
-
-    public void FlushFullSync()
-    {
-        var (brief, grants, settled, extSnapshot, visSnapshot, audSnapshot, tagsSnapshot) = _dispatcher.RunOnGameThread(() =>
-        {
-            var (b, g) = CollectCurrentView();
-            var s = _pendingSettled.ToList();
-            _pendingSettled.Clear();
-            var ext = _extensionsData.ToDictionary(
-                kv => kv.Key,
-                kv => new Dictionary<string, object?>(kv.Value));
-            var vis = _visualRef != null ? new Dictionary<string, object?>(_visualRef) : null;
-            var aud = _audioRef != null ? new Dictionary<string, object?>(_audioRef) : null;
-            var tags = _allowedTimelineTags?.ToList();
-            return (b, g, s, ext, vis, aud, tags);
-        });
-
-        CurrentRev++;
-        FramesSynced++;
-        object digestTarget = (extSnapshot.Count > 0 || visSnapshot != null || audSnapshot != null || tagsSnapshot != null)
-            ? new Dictionary<string, object?>
-            {
-                ["brief"] = brief,
-                ["ext"] = extSnapshot.Count > 0 ? extSnapshot : null,
-                ["visual"] = visSnapshot,
-                ["audio"] = audSnapshot,
-                ["timelines"] = tagsSnapshot
-            }
-            : brief;
-        _lastSentBriefDigest = JcsDigest.ComputeSha256("g2a.brief.v1", digestTarget);
-        _lastSentMethodJson = grants.ToDictionary(kv => kv.Key, kv => JsonSerializer.Serialize(kv.Value));
-
-        var frame = new Dictionary<string, object?>
-        {
-            ["slot_id"] = _slotId,
-            ["epoch"] = CurrentEpoch,
-            ["rev"] = CurrentRev,
-            ["mode"] = "full",
-            ["significant_event"] = true,
-            ["state_brief"] = brief,
-            ["upserted_methods"] = grants.Values.ToList(),
-            ["removed_methods"] = new List<MethodActorKey>(),
-            ["settled_executions"] = settled
-        };
-        if (visSnapshot != null) frame["visual_ref"] = visSnapshot;
-        if (audSnapshot != null) frame["audio_ref"] = audSnapshot;
-        if (tagsSnapshot != null) frame["allowed_timeline_tags"] = tagsSnapshot;
-        if (extSnapshot.Count > 0) frame["extensions_data"] = extSnapshot;
-        _transport.PostToHub("origin.sync", frame);
-    }
-
     public OriginExecuteReply HandleOriginExecute(OriginExecuteRequest req)
     {
+        if (req.SlotId != _slotId)
+            throw new G2AOriginException("permission_denied", 403, "Slot mismatch");
+        if (req.Epoch != CurrentEpoch)
+            throw new G2AOriginException("stale_context", 409, "Epoch mismatch");
+        if (string.IsNullOrEmpty(req.ExecutionId) || req.Args is null ||
+            req.Kind is not ("invoke" or "cancel" or "deliver_chat"))
+            throw new G2AOriginException("invalid_request", 400, "Invalid execute request");
         if (req.Kind == "cancel")
+        {
             return CancelInFlightStep(req.ExecutionId);
+        }
 
+        string fingerprint;
+        try { fingerprint = JcsDigest.ComputeSha256("g2a.execute.local.v1", req); }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or NotSupportedException)
+        {
+            throw new G2AOriginException("invalid_arguments", 400, "Execute arguments must be strict JSON");
+        }
         if (req.Kind == "deliver_chat")
         {
             return _dispatcher.RunOnGameThread(() =>
             {
-                string aud = req.Args.TryGetValue("audience", out var a) ? a?.ToString() ?? "player_only" : "player_only";
-                string txt = req.Args.TryGetValue("text", out var t) ? t?.ToString() ?? "" : "";
-                _chatUiHandler?.Invoke(aud, txt, true);
-                return new OriginExecuteReply(req.ExecutionId, "succeeded");
+                if (req.Epoch != CurrentEpoch) throw new G2AOriginException("stale_context", 409, "Epoch mismatch");
+                if (ExistingReply(req.ExecutionId, fingerprint) is { } existing) return existing;
+                if (_chatUiHandler is null) throw new G2AOriginException("unavailable", 503, "No chat handler registered");
+                if (!req.Args.TryGetValue("audience", out var a) || a is not string aud ||
+                    !req.Args.TryGetValue("text", out var t) || t is not string txt ||
+                    !req.Args.TryGetValue("ai_provenance", out var provenance) || provenance is not true)
+                    throw new G2AOriginException("invalid_arguments", 400, "Chat requires audience, text and ai_provenance=true");
+                AdmitExecution(req.ExecutionId, fingerprint);
+                try
+                {
+                    _chatUiHandler.Invoke(aud, txt, true);
+                }
+                catch (Exception ex) { throw MarkOutcomeUnknown(req.ExecutionId, ex); }
+                var chatReply = new OriginExecuteReply(req.ExecutionId, "succeeded");
+                StoreLedgerReply(chatReply);
+                return chatReply;
             });
         }
 
         bool shouldSync = false;
         var reply = _dispatcher.RunOnGameThread(() =>
         {
-            if (_executionLedger.TryGetValue(req.ExecutionId, out var existing))
-                return existing;
+            if (ExistingReply(req.ExecutionId, fingerprint) is { } existing) return existing;
             if (req.Epoch != CurrentEpoch)
                 throw new G2AOriginException("stale_context", 409, "Epoch mismatch");
             if (req.MethodId is null || !_capabilities.TryGetValue(req.MethodId, out var reg))
@@ -356,7 +230,17 @@ public sealed class OriginSdk
             if (reg.Def.ParamsSchema is not null)
                 ValidateArgsAgainstSchema(req.Args, reg.Def.ParamsSchema, "", 0);
 
-            var outcome = reg.Handler(req.Actor, subject, req.Args, req.ExecutionId);
+            EffectInvocationResult outcome;
+            AdmitExecution(req.ExecutionId, fingerprint);
+            try
+            {
+                outcome = reg.Handler(req.Actor, subject, req.Args, req.ExecutionId);
+                if (outcome is not (EffectInvocationResult.ImmediateSucceeded or EffectInvocationResult.ImmediateFailed or EffectInvocationResult.StartedExecuting))
+                    throw new InvalidOperationException("Invalid effect result");
+                if (outcome is EffectInvocationResult.ImmediateSucceeded result) JcsDigest.CanonicalizeUtf8(result.EffectSummary);
+                if (outcome is EffectInvocationResult.ImmediateFailed failure) JcsDigest.CanonicalizeUtf8(failure.Reason);
+            }
+            catch (Exception ex) { throw MarkOutcomeUnknown(req.ExecutionId, ex); }
             switch (outcome)
             {
                 case EffectInvocationResult.ImmediateSucceeded ok:
@@ -375,11 +259,15 @@ public sealed class OriginSdk
                     StoreLedgerReply(execRep);
                     return execRep;
                 default:
-                    throw new G2AOriginException("invalid_request", 400, "Unknown EffectInvocationResult");
+                    throw new InvalidOperationException("Unreachable validated effect result");
             }
         });
 
-        if (shouldSync) FlushDirtySync(false);
+        if (shouldSync)
+        {
+            try { FlushDirtySync(false); }
+            catch (Exception ex) { throw new G2AOriginException("outcome_unknown", 504, $"Effect completed but state sync failed: {ex.Message}"); }
+        }
         return reply;
     }
 
@@ -392,11 +280,38 @@ public sealed class OriginSdk
         while (_executionLedger.Count > MaxExecutionLedgerEntries && guard-- > 0)
         {
             string oldest = _ledgerOrder.Dequeue();
-            if (_inFlightSteps.ContainsKey(oldest))
+            if (_inFlightSteps.ContainsKey(oldest) || _unknownOutcomes.Contains(oldest))
                 _ledgerOrder.Enqueue(oldest);
             else
+            {
                 _executionLedger.Remove(oldest);
+                _executionFingerprints.Remove(oldest);
+            }
         }
+    }
+
+    private OriginExecuteReply? ExistingReply(string executionId, string fingerprint)
+    {
+        if (!_executionLedger.TryGetValue(executionId, out var reply)) return null;
+        if (_executionFingerprints[executionId] != fingerprint)
+            throw new G2AOriginException("conflict", 409, "execution_id reused with different content");
+        if (_unknownOutcomes.Contains(executionId))
+            throw new G2AOriginException("outcome_unknown", 504, "Effect outcome must be reconciled");
+        return reply;
+    }
+
+    private void AdmitExecution(string executionId, string fingerprint)
+    {
+        if (_inFlightSteps.Keys.Union(_unknownOutcomes).Count() >= MaxExecutionLedgerEntries)
+            throw new G2AOriginException("resource_limit", 429, "Execution ledger is full");
+        _executionFingerprints[executionId] = fingerprint;
+        StoreLedgerReply(new OriginExecuteReply(executionId, "executing"));
+    }
+
+    private G2AOriginException MarkOutcomeUnknown(string executionId, Exception error)
+    {
+        _unknownOutcomes.Add(executionId);
+        return new G2AOriginException("outcome_unknown", 504, $"Effect outcome must be reconciled: {error.GetType().Name}");
     }
 
     public void CompleteStep(string executionId, bool succeeded, Dictionary<string, object?>? summary = null, string? reason = null)
@@ -417,8 +332,13 @@ public sealed class OriginSdk
             int n = 0;
             foreach (var (executionId, succeeded, summary, reason) in settlements)
             {
-                if (!_inFlightSteps.Remove(executionId)) continue;
-                var rep = new OriginExecuteReply(executionId, succeeded ? "succeeded" : "failed", summary, reason);
+                if (!_inFlightSteps.ContainsKey(executionId) && !_unknownOutcomes.Contains(executionId)) continue;
+                JcsDigest.CanonicalizeUtf8(summary);
+                JcsDigest.CanonicalizeUtf8(reason);
+                _inFlightSteps.Remove(executionId);
+                _unknownOutcomes.Remove(executionId);
+                var rep = new OriginExecuteReply(executionId, succeeded ? "succeeded" : "failed",
+                    succeeded ? summary : null, succeeded ? null : reason);
                 StoreLedgerReply(rep);
                 _pendingSettled.Add(rep);
                 n++;
@@ -430,13 +350,20 @@ public sealed class OriginSdk
     }
 
     public OriginExecuteReply CancelInFlightStep(string executionId)
+        => CancelInFlightStepInternal(executionId, true);
+
+    private OriginExecuteReply CancelInFlightStepInternal(string executionId, bool flush)
     {
         bool queued = false;
         var rep = _dispatcher.RunOnGameThread(() =>
         {
-            if (_inFlightSteps.Remove(executionId, out var cancelFn))
+            if (_unknownOutcomes.Contains(executionId))
+                throw new G2AOriginException("outcome_unknown", 504, "Cancellation outcome must be reconciled");
+            if (_inFlightSteps.TryGetValue(executionId, out var cancelFn))
             {
-                cancelFn();
+                try { cancelFn(); }
+                catch (Exception ex) { throw MarkOutcomeUnknown(executionId, ex); }
+                _inFlightSteps.Remove(executionId);
                 var cancelled = new OriginExecuteReply(executionId, "cancelled", null, "cancelled_by_hub");
                 StoreLedgerReply(cancelled);
                 _pendingSettled.Add(cancelled);
@@ -445,9 +372,13 @@ public sealed class OriginSdk
             }
             return _executionLedger.TryGetValue(executionId, out var prev)
                 ? prev
-                : new OriginExecuteReply(executionId, "cancelled");
+                : throw new G2AOriginException("not_found", 404, "Unknown execution");
         });
-        if (queued) FlushDirtySync(false);
+        if (queued && flush)
+        {
+            try { FlushDirtySync(false); }
+            catch (Exception ex) { throw new G2AOriginException("outcome_unknown", 504, $"Cancellation completed but state sync failed: {ex.GetType().Name}"); }
+        }
         return rep;
     }
 
@@ -477,27 +408,36 @@ public sealed class OriginSdk
     public void ReportEmergencyStop()
     {
         var activeIds = _dispatcher.RunOnGameThread(() => _inFlightSteps.Keys.ToList());
+        List<Exception> errors = new();
         foreach (var execId in activeIds)
-            CancelInFlightStep(execId);
+        {
+            try { CancelInFlightStepInternal(execId, false); }
+            catch (Exception ex) { errors.Add(ex); }
+        }
+        try { FlushDirtySync(); } catch (Exception ex) { errors.Add(ex); }
         _transport.PostToHub("origin.player_event", new Dictionary<string, object?>
         {
             ["slot_id"] = _slotId,
             ["kind"] = "emergency_stop"
         });
+        if (errors.Count > 0)
+            throw new G2AOriginException("outcome_unknown", 504, "Emergency stop attempted all active steps; some results require reconciliation");
     }
 
     public void AdvanceEpoch()
     {
+        using var lease = EnterSync();
         var activeIds = _dispatcher.RunOnGameThread(() =>
         {
             CurrentEpoch++;
             CurrentRev = 0;
             _lastSentMethodJson.Clear();
+            _lastSentBriefDigest = "";
             return _inFlightSteps.Keys.ToList();
         });
         foreach (var execId in activeIds)
-            CancelInFlightStep(execId);
-        FlushFullSync();
+            CancelInFlightStepInternal(execId, false);
+        FlushFullSyncInternal();
     }
 
     public void ReportQueueApproval(string sessionId, string queueId, string queueDigest, string fingerprint, bool approved)
@@ -587,145 +527,7 @@ public sealed class OriginSdk
         }
     }
 
-    public static void ValidateArgsAgainstSchema(
-        Dictionary<string, object?> args,
-        Dictionary<string, object?> schema,
-        string prefix = "",
-        int depth = 0)
-    {
-        if (depth > 16)
-            throw new G2AOriginException("invalid_arguments", 400, "Schema nesting depth exceeded");
-        if (schema.Count == 0) return;
 
-        if (schema.TryGetValue("required", out var reqObj) && reqObj is System.Collections.IEnumerable reqEnum and not string)
-        {
-            foreach (var item in reqEnum)
-            {
-                string? reqKey = item?.ToString();
-                if (!string.IsNullOrEmpty(reqKey) && !args.ContainsKey(reqKey))
-                {
-                    string qual = string.IsNullOrEmpty(prefix) ? reqKey : $"{prefix}.{reqKey}";
-                    throw new G2AOriginException("invalid_arguments", 400, $"Missing required argument '{qual}'");
-                }
-            }
-        }
-
-        if (schema.TryGetValue("properties", out var propsObj) && propsObj is Dictionary<string, object?> props)
-        {
-            if (schema.TryGetValue("additionalProperties", out var apObj) && apObj is false)
-            {
-                foreach (string k in args.Keys)
-                {
-                    if (!props.ContainsKey(k))
-                    {
-                        string qual = string.IsNullOrEmpty(prefix) ? k : $"{prefix}.{k}";
-                        throw new G2AOriginException("invalid_arguments", 400, $"Unexpected argument '{qual}'");
-                    }
-                }
-            }
-            foreach (var (k, v) in args)
-            {
-                if (props.TryGetValue(k, out var specObj) && specObj is Dictionary<string, object?> spec)
-                {
-                    string qual = string.IsNullOrEmpty(prefix) ? k : $"{prefix}.{k}";
-                    ValidateFieldSchema(qual, v, spec, depth + 1);
-                }
-            }
-        }
-    }
-
-    private static void ValidateFieldSchema(string name, object? val, Dictionary<string, object?> spec, int depth)
-    {
-        if (depth > 16)
-            throw new G2AOriginException("invalid_arguments", 400, "Schema nesting depth exceeded");
-        if (!spec.TryGetValue("type", out var tObj) || tObj is not string ptype) return;
-
-        switch (ptype)
-        {
-            case "string":
-                if (val is not string s)
-                    throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' must be string");
-                if (TryGetDouble(spec, "minLength", out double minL) && s.Length < minL)
-                    throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' shorter than minLength");
-                if (TryGetDouble(spec, "maxLength", out double maxL) && s.Length > maxL)
-                    throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' exceeds maxLength");
-                if (spec.TryGetValue("enum", out var enumObj) && enumObj is System.Collections.IEnumerable enumList and not string)
-                {
-                    bool matched = false;
-                    foreach (var e in enumList)
-                    {
-                        if (string.Equals(e?.ToString(), s, StringComparison.Ordinal)) { matched = true; break; }
-                    }
-                    if (!matched)
-                        throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' not in enum");
-                }
-                break;
-            case "boolean":
-                if (val is not bool)
-                    throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' must be boolean");
-                break;
-            case "integer":
-                if (!TryConvertDouble(val, out double iv) || Math.Truncate(iv) != iv)
-                    throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' must be integer");
-                CheckNumericBounds(name, iv, spec);
-                break;
-            case "number":
-                if (!TryConvertDouble(val, out double nv) || !double.IsFinite(nv))
-                    throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' must be finite number");
-                CheckNumericBounds(name, nv, spec);
-                break;
-            case "array":
-                if (val is not System.Collections.IEnumerable arrEnum || val is string || val is System.Collections.IDictionary)
-                    throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' must be array");
-                var items = arrEnum.Cast<object?>().ToList();
-                if (TryGetDouble(spec, "minItems", out double minI) && items.Count < minI)
-                    throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' below minItems");
-                if (TryGetDouble(spec, "maxItems", out double maxI) && items.Count > maxI)
-                    throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' exceeds maxItems");
-                if (spec.TryGetValue("items", out var itemSpecObj) && itemSpecObj is Dictionary<string, object?> itemSpec)
-                {
-                    for (int i = 0; i < items.Count; i++)
-                        ValidateFieldSchema($"{name}[{i}]", items[i], itemSpec, depth + 1);
-                }
-                break;
-            case "object":
-                if (val is not Dictionary<string, object?> subObj)
-                    throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' must be object");
-                ValidateArgsAgainstSchema(subObj, spec, name, depth + 1);
-                break;
-        }
-    }
-
-    private static bool TryConvertDouble(object? v, out double d)
-    {
-        switch (v)
-        {
-            case int i: d = i; return true;
-            case long l: d = l; return true;
-            case double db: d = db; return true;
-            case float fl: d = fl; return true;
-            default: d = 0; return false;
-        }
-    }
-
-    private static bool TryGetDouble(Dictionary<string, object?> spec, string key, out double d)
-    {
-        if (spec.TryGetValue(key, out var raw)) return TryConvertDouble(raw, out d);
-        d = 0;
-        return false;
-    }
-
-    private static void CheckNumericBounds(string name, double val, Dictionary<string, object?> spec)
-    {
-        if (TryGetDouble(spec, "minimum", out double minV) && val < minV)
-            throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' below minimum");
-        if (TryGetDouble(spec, "maximum", out double maxV) && val > maxV)
-            throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' exceeds maximum");
-        if (TryGetDouble(spec, "exclusiveMinimum", out double exMin) && val <= exMin)
-            throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' must exceed exclusiveMinimum");
-        if (TryGetDouble(spec, "exclusiveMaximum", out double exMax) && val >= exMax)
-            throw new G2AOriginException("invalid_arguments", 400, $"Argument '{name}' must be below exclusiveMaximum");
-    }
 }
 
 public sealed class StepExecutionToken
@@ -746,85 +548,4 @@ public sealed class StepExecutionToken
 
     public void CompleteFailed(string reason) =>
         _sdk.CompleteStep(ExecutionId, false, null, reason);
-}
-
-public sealed class SchemaBuilder
-{
-    private readonly Dictionary<string, object?> _properties = new(StringComparer.Ordinal);
-    private readonly List<string> _required = new();
-    private bool _allowAdditional;
-
-    public SchemaBuilder(bool allowAdditional = false) => _allowAdditional = allowAdditional;
-
-    public static SchemaBuilder Object(bool allowAdditional = false) => new(allowAdditional);
-
-    private SchemaBuilder AddProp(string name, Dictionary<string, object?> spec, bool required)
-    {
-        _properties[name] = spec;
-        if (required && !_required.Contains(name)) _required.Add(name);
-        return this;
-    }
-
-    public SchemaBuilder StringField(string name, bool required = true, int? minLength = null, int? maxLength = null)
-    {
-        var spec = new Dictionary<string, object?> { ["type"] = "string" };
-        if (minLength.HasValue) spec["minLength"] = minLength.Value;
-        if (maxLength.HasValue) spec["maxLength"] = maxLength.Value;
-        return AddProp(name, spec, required);
-    }
-
-    public SchemaBuilder StringEnum(string name, IEnumerable<string> values, bool required = true) =>
-        AddProp(name, new Dictionary<string, object?>
-        {
-            ["type"] = "string",
-            ["enum"] = values.Select(v => (object?)v).ToList()
-        }, required);
-
-    public SchemaBuilder IntegerField(string name, bool required = true, long? minimum = null, long? maximum = null)
-    {
-        var spec = new Dictionary<string, object?> { ["type"] = "integer" };
-        if (minimum.HasValue) spec["minimum"] = minimum.Value;
-        if (maximum.HasValue) spec["maximum"] = maximum.Value;
-        return AddProp(name, spec, required);
-    }
-
-    public SchemaBuilder NumberField(string name, bool required = true, double? minimum = null, double? maximum = null)
-    {
-        var spec = new Dictionary<string, object?> { ["type"] = "number" };
-        if (minimum.HasValue) spec["minimum"] = minimum.Value;
-        if (maximum.HasValue) spec["maximum"] = maximum.Value;
-        return AddProp(name, spec, required);
-    }
-
-    public SchemaBuilder BooleanField(string name, bool required = false) =>
-        AddProp(name, new Dictionary<string, object?> { ["type"] = "boolean" }, required);
-
-    public SchemaBuilder StringArray(string name, bool required = false, int? minItems = null, int? maxItems = null)
-    {
-        var spec = new Dictionary<string, object?>
-        {
-            ["type"] = "array",
-            ["items"] = new Dictionary<string, object?> { ["type"] = "string" }
-        };
-        if (minItems.HasValue) spec["minItems"] = minItems.Value;
-        if (maxItems.HasValue) spec["maxItems"] = maxItems.Value;
-        return AddProp(name, spec, required);
-    }
-
-    public SchemaBuilder ObjectField(string name, Dictionary<string, object?> childSchema, bool required = false) =>
-        AddProp(name, new Dictionary<string, object?>(childSchema), required);
-
-    public SchemaBuilder AllowAdditional(bool allow = true)
-    {
-        _allowAdditional = allow;
-        return this;
-    }
-
-    public Dictionary<string, object?> Build() => new()
-    {
-        ["type"] = "object",
-        ["required"] = _required.Select(r => (object?)r).ToList(),
-        ["additionalProperties"] = _allowAdditional,
-        ["properties"] = new Dictionary<string, object?>(_properties)
-    };
 }

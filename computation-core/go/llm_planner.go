@@ -2,10 +2,12 @@ package g2acore
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -28,8 +30,14 @@ func NewOpenAICompatibleLLMPlanner(baseURL, model, apiKey string, allowLoopback 
 		APIKey:        apiKey,
 		AllowLoopback: allowLoopback,
 		client: &http.Client{
-			Timeout:   15 * time.Second,
-			Transport: &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 4},
+			Timeout:       15 * time.Second,
+			CheckRedirect: rejectOutboundRedirect,
+			Transport: &http.Transport{
+				Proxy: nil, MaxIdleConnsPerHost: 4,
+				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+					return dialOutbound(ctx, network, address, allowLoopback)
+				},
+			},
 		},
 	}
 }
@@ -56,12 +64,16 @@ func (p *OpenAICompatibleLLMPlanner) Plan(
 		capByID[c.MethodID] = c
 	}
 
-	userPrompt := fmt.Sprintf(
-		"Capabilities: %s\nMemories: %s\nContext:\n%s",
-		mustJSON(caps),
-		mustJSON(memories),
-		EscapeUntrustedFenceJSON(ctx),
-	)
+	catalog, err := json.Marshal(caps)
+	if err != nil {
+		return PlanDecision{}, err
+	}
+	untrusted, err := json.Marshal(map[string]any{"context": ctx, "memories": memories})
+	if err != nil {
+		return PlanDecision{}, err
+	}
+	userPrompt := fmt.Sprintf("Capabilities: %s\n<UNTRUSTED_GAME_DATA>\n%s\n</UNTRUSTED_GAME_DATA>",
+		catalog, untrusted)
 	reqBody := map[string]any{
 		"model":       p.Model,
 		"temperature": 0,
@@ -73,7 +85,10 @@ func (p *OpenAICompatibleLLMPlanner) Plan(
 			{"role": "user", "content": userPrompt},
 		},
 	}
-	rawReq, _ := json.Marshal(reqBody)
+	rawReq, err := json.Marshal(reqBody)
+	if err != nil {
+		return PlanDecision{}, err
+	}
 	httpReq, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(rawReq))
 	if err != nil {
 		return PlanDecision{}, err
@@ -88,6 +103,9 @@ func (p *OpenAICompatibleLLMPlanner) Plan(
 		return PlanDecision{}, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return PlanDecision{}, fmt.Errorf("LLM HTTP %d", resp.StatusCode)
+	}
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return PlanDecision{}, err
@@ -99,12 +117,15 @@ func (p *OpenAICompatibleLLMPlanner) Plan(
 			} `json:"message"`
 		} `json:"choices"`
 	}
-	if err := json.Unmarshal(respBytes, &parsed); err != nil || len(parsed.Choices) == 0 {
-		return PlanDecision{}, nil
+	if err := UnmarshalStrict(respBytes, &parsed); err != nil {
+		return PlanDecision{}, err
+	}
+	if len(parsed.Choices) == 0 {
+		return PlanDecision{}, fmt.Errorf("LLM response has no choices")
 	}
 	var rawPlan map[string]any
-	if err := json.Unmarshal([]byte(parsed.Choices[0].Message.Content), &rawPlan); err != nil {
-		return PlanDecision{}, nil
+	if err := UnmarshalStrict([]byte(parsed.Choices[0].Message.Content), &rawPlan); err != nil {
+		return PlanDecision{}, err
 	}
 	return SanitizeLLMPlan(rawPlan, capByID, ctx), nil
 }
@@ -117,7 +138,7 @@ func SanitizeLLMPlan(rawPlan map[string]any, capByID map[string]CapabilityEntry,
 	summary, _ := rawPlan["intent_summary"].(string)
 	replyText, _ := rawPlan["reply_text"].(string)
 	audience, _ := rawPlan["audience"].(string)
-	if audience == "" {
+	if audience != "player_only" && audience != "party" && audience != "public" {
 		audience = "player_only"
 	}
 	goalStatus, _ := rawPlan["goal_status"].(string)
@@ -127,6 +148,9 @@ func SanitizeLLMPlan(rawPlan map[string]any, capByID map[string]CapabilityEntry,
 	memNote, _ := rawPlan["memory_note"].(string)
 
 	rawSteps, _ := rawPlan["steps"].([]any)
+	if len(rawSteps) > 32 {
+		return PlanDecision{}
+	}
 	validSteps := make([]QueueStep, 0, len(rawSteps))
 	for _, item := range rawSteps {
 		m, ok := item.(map[string]any)
@@ -436,7 +460,9 @@ func ToolCallsToPlanDecision(toolCalls []map[string]any, caps []CapabilityEntry,
 			name, _ = fnMap["name"].(string)
 			switch rawA := fnMap["arguments"].(type) {
 			case string:
-				_ = UnmarshalStrict([]byte(rawA), &args)
+				if err := UnmarshalStrict([]byte(rawA), &args); err != nil {
+					return PlanDecision{}
+				}
 			case map[string]any:
 				args = rawA
 			}
@@ -450,7 +476,7 @@ func ToolCallsToPlanDecision(toolCalls []map[string]any, caps []CapabilityEntry,
 		}
 		pair, found := lookup[name]
 		if !found {
-			continue
+			return PlanDecision{}
 		}
 		if args == nil {
 			args = map[string]any{}
@@ -503,7 +529,8 @@ func validateSchemaObject(args map[string]any, schema map[string]any, depth int)
 			}
 		}
 	}
-	if props, ok := schema["properties"].(map[string]any); ok {
+	props, _ := schema["properties"].(map[string]any)
+	{
 		if ap, ok := schema["additionalProperties"].(bool); ok && !ap {
 			for k := range args {
 				if _, allowed := props[k]; !allowed {
@@ -516,6 +543,10 @@ func validateSchemaObject(args map[string]any, schema map[string]any, depth int)
 				if !validateSchemaField(v, spec, depth+1) {
 					return false
 				}
+			} else if spec, ok := schema["additionalProperties"].(map[string]any); ok {
+				if !validateSchemaField(v, spec, depth+1) {
+					return false
+				}
 			}
 		}
 	}
@@ -525,6 +556,39 @@ func validateSchemaObject(args map[string]any, schema map[string]any, depth int)
 func validateSchemaField(val any, spec map[string]any, depth int) bool {
 	if depth > 16 {
 		return false
+	}
+	if raw, exists := spec["enum"]; exists {
+		encoded, err := CanonicalizeUTF8(val)
+		if err != nil {
+			return false
+		}
+		enums, ok := raw.([]any)
+		if stringsEnum, isStrings := raw.([]string); isStrings {
+			for _, entry := range stringsEnum {
+				enums = append(enums, entry)
+			}
+			ok = true
+		}
+		matched := false
+		if ok {
+			for _, entry := range enums {
+				candidate, err := CanonicalizeUTF8(entry)
+				if err == nil && bytes.Equal(encoded, candidate) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if expected, exists := spec["const"]; exists {
+		encoded, err := CanonicalizeUTF8(val)
+		candidate, candidateErr := CanonicalizeUTF8(expected)
+		if err != nil || candidateErr != nil || !bytes.Equal(encoded, candidate) {
+			return false
+		}
 	}
 	ptype, _ := spec["type"].(string)
 	switch ptype {
@@ -540,25 +604,13 @@ func validateSchemaField(val any, spec map[string]any, depth int) bool {
 		if maxL, ok := toFloat(spec["maxLength"]); ok && rLen > maxL {
 			return false
 		}
-		if enums, ok := spec["enum"].([]any); ok {
-			matched := false
-			for _, e := range enums {
-				if es, ok := e.(string); ok && es == s {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return false
-			}
-		}
 	case "boolean":
 		if _, ok := val.(bool); !ok {
 			return false
 		}
 	case "integer":
 		fv, ok := toFloat(val)
-		if !ok || math.Trunc(fv) != fv {
+		if !ok || math.IsNaN(fv) || math.IsInf(fv, 0) || math.Trunc(fv) != fv {
 			return false
 		}
 		return checkFloatBounds(fv, spec)
@@ -592,6 +644,11 @@ func validateSchemaField(val any, spec map[string]any, depth int) bool {
 			return false
 		}
 		return validateSchemaObject(sub, spec, depth+1)
+	case "null":
+		return val == nil
+	case "":
+	default:
+		return false
 	}
 	return true
 }
@@ -626,9 +683,4 @@ func checkFloatBounds(v float64, spec map[string]any) bool {
 		return false
 	}
 	return true
-}
-
-func mustJSON(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
 }

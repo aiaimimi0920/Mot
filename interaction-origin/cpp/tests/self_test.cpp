@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cstdio>
 #include <fstream>
@@ -6,6 +9,7 @@
 
 #include "../include/g2a/http_transport.hpp"
 #include "../include/g2a/origin_sdk.hpp"
+#include "audit_regression.hpp"
 
 int main() {
     using namespace g2a;
@@ -199,8 +203,7 @@ int main() {
         {"#07", "cast_aoe", "Cast AOE", {"boss"}, JsonObject{{"required", JsonArray{"sector_id"}}}, false, {}, "allow"},
         [](const std::string&, const JsonObject&, const std::string&) { return EffectOutcome::ImmediateSucceeded(); });
 
-    auto miss_rep = boss_sdk.handle_origin_execute({"slot-boss-cpp", 1, "invoke", "exec-miss-1", "#07", "boss", {}});
-    assert(miss_rep.state == "failed" && miss_rep.failure_reason.value_or("") == "missing_required_arg:sector_id");
+    expect_origin_error([&] { boss_sdk.handle_origin_execute({"slot-boss-cpp", 1, "invoke", "exec-miss-1", "#07", "boss", {}}); }, "invalid_arguments");
 
     boss_sdk.report_npc_host_handoff("teammate-2");
     assert(handoff_posts.back().first == "origin.player_event");
@@ -245,8 +248,7 @@ int main() {
         [](const std::string&, const JsonObject&, const std::string&) {
             return EffectOutcome::ImmediateSucceeded(JsonObject{{"bought", true}});
         });
-    auto over_max = ext_sdk.handle_origin_execute({"slot-ext-cpp", 1, "invoke", "ex-max", "#09", "companion", JsonObject{{"qty", int64_t(999)}}});
-    assert(over_max.state == "failed" && over_max.failure_reason.value_or("") == "above_maximum:qty");
+    expect_origin_error([&] { ext_sdk.handle_origin_execute({"slot-ext-cpp", 1, "invoke", "ex-max", "#09", "companion", JsonObject{{"qty", int64_t(999)}}}); }, "invalid_arguments");
 
     http::LoopbackExecuteListener listener(ext_sdk, 0, "cpp-ka-tok");
     http::detail::SocketHandle cli = http::detail::connect_ipv4("127.0.0.1", listener.bound_port());
@@ -312,13 +314,14 @@ int main() {
         [](const std::string&, const JsonObject&, const std::string&) {
             return EffectOutcome::StartedExecuting();
         });
-    assert(ext_sdk.handle_origin_execute({"slot-ext-cpp", 1, "invoke", "ex-bad-enum", "#11", "companion", JsonObject{{"mode", "wild"}, {"power", int64_t(10)}}}).state == "failed");
+    expect_origin_error([&] { ext_sdk.handle_origin_execute({"slot-ext-cpp", 1, "invoke", "ex-bad-enum", "#11", "companion", JsonObject{{"mode", "wild"}, {"power", int64_t(10)}}}); }, "invalid_arguments");
     assert(ext_sdk.handle_origin_execute({"slot-ext-cpp", 1, "invoke", "ex-tok-1", "#11", "companion", JsonObject{{"mode", "careful"}, {"power", int64_t(50)}}}).state == "executing");
     auto cpp_tok = ext_sdk.make_step_token("ex-tok-1");
     assert(cpp_tok.is_in_flight());
     cpp_tok.complete_succeeded(JsonObject{{"tuned", true}});
     assert(!cpp_tok.is_in_flight());
 
+    run_audit_regressions();
     std::cout << "C++17 G2A OriginSdk SelfTest PASSED | JCS=" << digest << "\n";
     return 0;
 }

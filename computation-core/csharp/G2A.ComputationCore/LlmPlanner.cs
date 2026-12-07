@@ -22,7 +22,7 @@ public sealed class OpenAICompatibleLlmPlanner : ICognitivePlanner, IDisposable
         _model = model;
         _apiKey = apiKey;
         _allowLoopback = allowLoopback;
-        _http = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(15) };
+        _http = new HttpClient(SsrfGuard.CreateHttpHandler(allowLoopback)) { Timeout = TimeSpan.FromSeconds(15) };
     }
 
     public static string EscapeUntrustedFenceJson(object? value)
@@ -67,14 +67,15 @@ public sealed class OpenAICompatibleLlmPlanner : ICognitivePlanner, IDisposable
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
 
         using var resp = await _http.SendAsync(req, ct);
+        resp.EnsureSuccessStatusCode();
         string rawResp = await resp.Content.ReadAsStringAsync(ct);
-        using var outerDoc = JsonDocument.Parse(rawResp);
+        using var outerDoc = JcsDigest.ParseStrictDocument(rawResp);
         if (!outerDoc.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
             return new PlanDecision();
         string? content = choices[0].GetProperty("message").GetProperty("content").GetString();
         if (string.IsNullOrWhiteSpace(content)) return new PlanDecision();
 
-        using var planDoc = JsonDocument.Parse(content);
+        using var planDoc = JcsDigest.ParseStrictDocument(content);
         return SanitizeLlmPlan(planDoc.RootElement, capById, context);
     }
 
@@ -332,7 +333,7 @@ public sealed class OpenAICompatibleLlmPlanner : ICognitivePlanner, IDisposable
             case "boolean":
                 return val is bool;
             case "integer":
-                return ToNum(val, out double iv) && Math.Truncate(iv) == iv && CheckBounds(iv, spec);
+                return ToNum(val, out double iv) && double.IsFinite(iv) && Math.Truncate(iv) == iv && CheckBounds(iv, spec);
             case "number":
                 return ToNum(val, out double nv) && double.IsFinite(nv) && CheckBounds(nv, spec);
             case "array":

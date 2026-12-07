@@ -33,7 +33,13 @@
     "directory": "computation-core/typescript"
   },
   "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
     "test": "node ./tests/self_test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3"
   },
   "license": "LGPL-3.0-only"
 }

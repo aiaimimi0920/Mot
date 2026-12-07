@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -51,7 +52,10 @@ struct JsonValue {
 
 namespace jcs {
 
+inline std::vector<uint16_t> utf8_to_utf16_units(const std::string& s);
+
 inline void append_escaped_string(std::string& out, const std::string& s) {
+    (void)utf8_to_utf16_units(s);
     out.push_back('"');
     for (unsigned char ch : s) {
         switch (ch) {
@@ -80,32 +84,31 @@ inline std::string format_rfc8785_double(double f) {
         throw std::invalid_argument("G2A strict JSON forbids NaN or Infinity");
     }
     if (f == 0.0) return "0";
-    double abs_f = std::fabs(f);
-    if (abs_f >= 1e-6 && abs_f < 1e21) {
-        if (std::trunc(f) == f && abs_f <= 9007199254740991.0) {
-            return std::to_string(static_cast<int64_t>(f));
-        }
-        std::ostringstream oss;
-        oss << std::setprecision(16) << f;
-        std::string s = oss.str();
-        if (s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
-            if (s.find('.') != std::string::npos) {
-                while (!s.empty() && s.back() == '0') s.pop_back();
-                if (!s.empty() && s.back() == '.') s.pop_back();
-            }
-            return s;
-        }
+    // C++17 shortest-roundtrip digits; use ECMAScript's decimal/exponent cutoffs.
+    char buffer[64];
+    auto converted = std::to_chars(buffer, buffer + sizeof(buffer), std::fabs(f), std::chars_format::general);
+    if (converted.ec != std::errc{}) throw std::invalid_argument("Cannot serialize binary64");
+    std::string digits(buffer, converted.ptr);
+    const size_t e = digits.find('e');
+    const int exponent = e == std::string::npos ? 0 : std::stoi(digits.substr(e + 1));
+    if (e != std::string::npos) digits.resize(e);
+    const size_t dot = digits.find('.');
+    int point = static_cast<int>(dot == std::string::npos ? digits.size() : dot) + exponent;
+    if (dot != std::string::npos) digits.erase(dot, 1);
+    while (digits.size() > 1 && digits.front() == '0') { digits.erase(0, 1); --point; }
+    while (digits.size() > 1 && digits.back() == '0') digits.pop_back();
+    std::string result = f < 0 ? "-" : "";
+    if (point > 0 && point <= 21) {
+        if (point >= static_cast<int>(digits.size())) result += digits + std::string(point - digits.size(), '0');
+        else result += digits.substr(0, point) + "." + digits.substr(point);
+    } else if (point <= 0 && point > -6) {
+        result += "0." + std::string(-point, '0') + digits;
+    } else {
+        result += digits.substr(0, 1);
+        if (digits.size() > 1) result += "." + digits.substr(1);
+        result += "e" + std::string(point > 0 ? "+" : "") + std::to_string(point - 1);
     }
-    std::ostringstream oss;
-    oss << std::scientific << std::setprecision(15) << f;
-    std::string s = oss.str();
-    auto e_pos = s.find('e');
-    if (e_pos == std::string::npos) e_pos = s.find('E');
-    std::string mant = s.substr(0, e_pos);
-    while (!mant.empty() && mant.back() == '0') mant.pop_back();
-    if (!mant.empty() && mant.back() == '.') mant.pop_back();
-    int exp_val = std::stoi(s.substr(e_pos + 1));
-    return mant + "e" + (exp_val >= 0 ? "+" : "") + std::to_string(exp_val);
+    return result;
 }
 
 inline bool is_ascii_str(const std::string& s) {
@@ -123,26 +126,28 @@ inline std::vector<uint16_t> utf8_to_utf16_units(const std::string& s) {
     while (i < n) {
         unsigned char b0 = static_cast<unsigned char>(s[i]);
         uint32_t cp = 0;
+        size_t width = 1;
         if (b0 < 0x80) {
             cp = b0;
-            i += 1;
-        } else if ((b0 & 0xE0) == 0xC0 && i + 1 < n) {
-            cp = ((b0 & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
-            i += 2;
-        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < n) {
-            cp = ((b0 & 0x0F) << 12) |
-                 ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
-                 (static_cast<unsigned char>(s[i + 2]) & 0x3F);
-            i += 3;
-        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < n) {
-            cp = ((b0 & 0x07) << 18) |
-                 ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
-                 ((static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
-                 (static_cast<unsigned char>(s[i + 3]) & 0x3F);
-            i += 4;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            cp = b0 & 0x1F; width = 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            cp = b0 & 0x0F; width = 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            cp = b0 & 0x07; width = 4;
         } else {
-            throw std::invalid_argument("Invalid UTF-8 sequence in JCS key");
+            throw std::invalid_argument("Invalid UTF-8 sequence in JSON string");
         }
+        if (i + width > n) throw std::invalid_argument("Truncated UTF-8 sequence");
+        for (size_t j = 1; j < width; ++j) {
+            unsigned char next = static_cast<unsigned char>(s[i + j]);
+            if ((next & 0xC0) != 0x80) throw std::invalid_argument("Invalid UTF-8 continuation");
+            cp = (cp << 6) | (next & 0x3F);
+        }
+        if ((width == 2 && cp < 0x80) || (width == 3 && cp < 0x800) ||
+            (width == 4 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+            throw std::invalid_argument("Invalid Unicode scalar value");
+        i += width;
         if (cp <= 0xFFFF) {
             out.push_back(static_cast<uint16_t>(cp));
         } else {
@@ -163,13 +168,14 @@ inline bool less_utf16_jcs_key(const std::string& a, const std::string& b) {
     return std::lexicographical_compare(ua.begin(), ua.end(), ub.begin(), ub.end());
 }
 
-inline void append_canonical(std::string& out, const JsonValue& v) {
+inline void append_canonical(std::string& out, const JsonValue& v, size_t depth = 0) {
+    if (depth > 128) throw std::invalid_argument("JSON nesting limit exceeded");
     if (v.is_null()) {
         out += "null";
     } else if (const auto* b = std::get_if<bool>(&v.data)) {
         out += (*b ? "true" : "false");
     } else if (const auto* i = std::get_if<int64_t>(&v.data)) {
-        out += std::to_string(*i);
+        out += format_rfc8785_double(static_cast<double>(*i));
     } else if (const auto* d = std::get_if<double>(&v.data)) {
         out += format_rfc8785_double(*d);
     } else if (const auto* s = std::get_if<std::string>(&v.data)) {
@@ -178,7 +184,7 @@ inline void append_canonical(std::string& out, const JsonValue& v) {
         out.push_back('[');
         for (size_t idx = 0; idx < arr->size(); ++idx) {
             if (idx > 0) out.push_back(',');
-            append_canonical(out, (*arr)[idx]);
+            append_canonical(out, (*arr)[idx], depth + 1);
         }
         out.push_back(']');
     } else if (const auto* obj = std::get_if<JsonObject>(&v.data)) {
@@ -197,7 +203,7 @@ inline void append_canonical(std::string& out, const JsonValue& v) {
                 first = false;
                 append_escaped_string(out, k);
                 out.push_back(':');
-                append_canonical(out, child);
+                append_canonical(out, child, depth + 1);
             }
         } else {
             std::vector<const JsonObject::value_type*> entries;
@@ -210,7 +216,7 @@ inline void append_canonical(std::string& out, const JsonValue& v) {
                 if (idx > 0) out.push_back(',');
                 append_escaped_string(out, entries[idx]->first);
                 out.push_back(':');
-                append_canonical(out, entries[idx]->second);
+                append_canonical(out, entries[idx]->second, depth + 1);
             }
         }
         out.push_back('}');
@@ -252,6 +258,7 @@ public:
 private:
     const std::string& s_;
     size_t pos_;
+    size_t depth_ = 0;
 
     void skip_ws() {
         while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\r' || s_[pos_] == '\n')) {
@@ -271,6 +278,9 @@ private:
     }
 
     JsonValue parse_value() {
+        if (depth_ >= 128) throw std::invalid_argument("JSON nesting limit exceeded");
+        struct DepthGuard { size_t& depth; ~DepthGuard() { --depth; } } guard{depth_};
+        ++depth_;
         skip_ws();
         char c = peek();
         if (c == '"') return JsonValue(parse_string());
@@ -294,7 +304,7 @@ private:
         std::string out;
         while (true) {
             char c = get();
-            if (c == '"') return out;
+            if (c == '"') { (void)utf8_to_utf16_units(out); return out; }
             if (static_cast<unsigned char>(c) < 0x20) {
                 throw std::invalid_argument("Unescaped control character in JSON string");
             }
@@ -401,9 +411,16 @@ private:
         }
         std::string token = s_.substr(start, pos_ - start);
         if (!is_float) {
-            return JsonValue(static_cast<int64_t>(std::stoll(token)));
+            int64_t value = 0;
+            const auto parsed = std::from_chars(token.data(), token.data() + token.size(), value);
+            if (parsed.ec == std::errc{} && value >= -9007199254740991LL && value <= 9007199254740991LL)
+                return JsonValue(value);
         }
-        return JsonValue(std::stod(token));
+        double value = 0;
+        const auto parsed = std::from_chars(token.data(), token.data() + token.size(), value);
+        if (parsed.ec != std::errc{} || parsed.ptr != token.data() + token.size() || !std::isfinite(value))
+            throw std::invalid_argument("JSON number outside finite binary64 range");
+        return JsonValue(value);
     }
 
     JsonValue parse_array() {

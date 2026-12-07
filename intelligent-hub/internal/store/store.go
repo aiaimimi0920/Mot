@@ -1,15 +1,18 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/jcs"
 	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/model"
 )
 
@@ -137,11 +140,13 @@ type HubStoreData struct {
 	Queues           map[string]*QueueLedgerRecord `json:"queues"`
 	QueueOrder       []string                      `json:"queue_order,omitempty"`
 	ChatDedup        map[string]bool               `json:"chat_dedup"`
+	ChatDigests      map[string]string             `json:"chat_digests,omitempty"`
+	ChatPending      map[string]string             `json:"chat_pending,omitempty"`
 	ChatDedupOrder   []string                      `json:"chat_dedup_order,omitempty"`
 	ConfirmCooldowns map[string]int64              `json:"confirm_cooldowns"`        // session_id|fingerprint -> deadline_ms
 	SlotCooldowns    map[string]int64              `json:"slot_cooldowns,omitempty"` // slot_id -> FRAND shared cooldown deadline_ms
 	ApprovedScopes   map[string]bool               `json:"approved_scopes"`          // exact scope_digests approved for auto-join
-	PolicyOverrides  map[string]string             `json:"policy_overrides"`  // slot_id|method_id|actor -> allow|confirm|prohibit
+	PolicyOverrides  map[string]string             `json:"policy_overrides"`         // slot_id|method_id|actor -> allow|confirm|prohibit
 	AuditLog         []AuditEntry                  `json:"audit_log"`
 
 	slotSessions map[string]map[string]struct{} `json:"-"` // in-memory O(1) slot_id -> session_ids index
@@ -156,6 +161,8 @@ func NewHubStoreData() *HubStoreData {
 		Queues:           make(map[string]*QueueLedgerRecord),
 		QueueOrder:       make([]string, 0),
 		ChatDedup:        make(map[string]bool),
+		ChatDigests:      make(map[string]string),
+		ChatPending:      make(map[string]string),
 		ChatDedupOrder:   make([]string, 0),
 		ConfirmCooldowns: make(map[string]int64),
 		SlotCooldowns:    make(map[string]int64),
@@ -285,6 +292,7 @@ func (d *HubStoreData) RecordChatDedup(key string) bool {
 		}
 		for _, old := range d.ChatDedupOrder[:evict] {
 			delete(d.ChatDedup, old)
+			delete(d.ChatDigests, old)
 		}
 		d.ChatDedupOrder = append([]string(nil), d.ChatDedupOrder[evict:]...)
 	}
@@ -382,6 +390,12 @@ func (d *HubStoreData) EnsureMaps() {
 	if d.ChatDedup == nil {
 		d.ChatDedup = make(map[string]bool)
 	}
+	if d.ChatDigests == nil {
+		d.ChatDigests = make(map[string]string)
+	}
+	if d.ChatPending == nil {
+		d.ChatPending = make(map[string]string)
+	}
 	if d.ConfirmCooldowns == nil {
 		d.ConfirmCooldowns = make(map[string]int64)
 	}
@@ -465,6 +479,7 @@ type PersistencePort struct {
 	stopFlush chan struct{}
 	flushDone chan struct{}
 	closeOnce sync.Once
+	closeErr  error
 }
 
 func NewPersistencePort(filePath string) (*PersistencePort, error) {
@@ -475,16 +490,31 @@ func NewPersistencePort(filePath string) (*PersistencePort, error) {
 		flushDone: make(chan struct{}),
 	}
 	if filePath != "" {
-		if raw, err := os.ReadFile(filePath); err == nil && len(raw) > 0 {
+		raw, err := os.ReadFile(filePath)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("read hub ledger %s: %w", filePath, err)
+		}
+		if err == nil {
+			if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
+				return nil, fmt.Errorf("load hub ledger %s: expected non-empty JSON object", filePath)
+			}
+			if err := jcs.ValidateStrictJSONBytes(raw); err != nil {
+				return nil, fmt.Errorf("load hub ledger %s: %w", filePath, err)
+			}
 			loaded := NewHubStoreData()
 			if err := json.Unmarshal(raw, loaded); err != nil {
+				return nil, fmt.Errorf("load hub ledger %s: %w", filePath, err)
+			}
+			if err := validateLedgerRecords(loaded); err != nil {
 				return nil, fmt.Errorf("load hub ledger %s: %w", filePath, err)
 			}
 			loaded.EnsureMaps()
 			sanitized := loaded.SanitizeAfterRestart()
 			p.data = loaded
 			if sanitized {
-				_ = p.persistLocked()
+				if err := p.persistLocked(); err != nil {
+					return nil, fmt.Errorf("persist restart recovery %s: %w", filePath, err)
+				}
 			}
 		}
 		go p.backgroundFlushLoop(250 * time.Millisecond)
@@ -501,7 +531,6 @@ func (p *PersistencePort) backgroundFlushLoop(interval time.Duration) {
 	for {
 		select {
 		case <-p.stopFlush:
-			_ = p.Flush()
 			return
 		case <-ticker.C:
 			_ = p.Flush()
@@ -526,14 +555,14 @@ func (p *PersistencePort) Flush() error {
 }
 
 func (p *PersistencePort) Close() error {
-	var err error
 	p.closeOnce.Do(func() {
 		if p.filePath != "" {
 			close(p.stopFlush)
 			<-p.flushDone
 		}
+		p.closeErr = p.Flush()
 	})
-	return err
+	return p.closeErr
 }
 
 // ReadOnly executes a concurrent read transaction under RLock with zero JSON marshaling or disk I/O.
@@ -601,21 +630,23 @@ func (d *HubStoreData) Clone() *HubStoreData {
 		Slots:            make(map[string]*SlotRecord, len(d.Slots)),
 		SlotViews:        make(map[string]*SlotView, len(d.SlotViews)),
 		Sessions:         make(map[string]*SessionRecord, len(d.Sessions)),
-		SessionOrder:     append([]string(nil), d.SessionOrder...),
+		SessionOrder:     slices.Clone(d.SessionOrder),
 		Queues:           make(map[string]*QueueLedgerRecord, len(d.Queues)),
-		QueueOrder:       append([]string(nil), d.QueueOrder...),
+		QueueOrder:       slices.Clone(d.QueueOrder),
 		ChatDedup:        make(map[string]bool, len(d.ChatDedup)),
-		ChatDedupOrder:   append([]string(nil), d.ChatDedupOrder...),
+		ChatDigests:      make(map[string]string, len(d.ChatDigests)),
+		ChatPending:      make(map[string]string, len(d.ChatPending)),
+		ChatDedupOrder:   slices.Clone(d.ChatDedupOrder),
 		ConfirmCooldowns: make(map[string]int64, len(d.ConfirmCooldowns)),
 		SlotCooldowns:    make(map[string]int64, len(d.SlotCooldowns)),
 		ApprovedScopes:   make(map[string]bool, len(d.ApprovedScopes)),
 		PolicyOverrides:  make(map[string]string, len(d.PolicyOverrides)),
-		AuditLog:         append([]AuditEntry(nil), d.AuditLog...),
+		AuditLog:         slices.Clone(d.AuditLog),
 		slotSessions:     make(map[string]map[string]struct{}, len(d.slotSessions)),
 	}
 	for k, sl := range d.Slots {
 		cp := *sl
-		cp.Capabilities = append([]model.CapabilityEntry(nil), sl.Capabilities...)
+		cp.Capabilities = slices.Clone(sl.Capabilities)
 		cp.CapabilityByID = make(map[string]model.CapabilityEntry, len(sl.CapabilityByID))
 		for cid, ce := range sl.CapabilityByID {
 			cp.CapabilityByID[cid] = ce
@@ -632,21 +663,17 @@ func (d *HubStoreData) Clone() *HubStoreData {
 		cp.Methods = make(map[string]model.ActiveMethodGrant, len(sv.Methods))
 		for mk, mg := range sv.Methods {
 			mgCopy := mg
-			if mg.Targets != nil {
-				mgCopy.Targets = append([]model.TargetCandidate(nil), mg.Targets...)
-			}
+			mgCopy.Targets = slices.Clone(mg.Targets)
 			cp.Methods[mk] = mgCopy
 		}
 		cp.SettledExecutions = make(map[string]model.OriginExecuteReply, len(sv.SettledExecutions))
 		for ek, er := range sv.SettledExecutions {
 			cp.SettledExecutions[ek] = er
 		}
-		cp.SettledOrder = append([]string(nil), sv.SettledOrder...)
+		cp.SettledOrder = slices.Clone(sv.SettledOrder)
 		cp.LatestVisual = cloneStringAnyMap(sv.LatestVisual)
 		cp.LatestAudio = cloneStringAnyMap(sv.LatestAudio)
-		if sv.AllowedTimelineTags != nil {
-			cp.AllowedTimelineTags = append([]string(nil), sv.AllowedTimelineTags...)
-		}
+		cp.AllowedTimelineTags = slices.Clone(sv.AllowedTimelineTags)
 		cp.ExtensionsData = cloneNestedStringAnyMap(sv.ExtensionsData)
 		out.SlotViews[k] = &cp
 	}
@@ -654,12 +681,10 @@ func (d *HubStoreData) Clone() *HubStoreData {
 		cp := *se
 		cp.ActiveQueueID = cloneOptionalString(se.ActiveQueueID)
 		cp.ConsumptionCap = cloneOptionalInt64(se.ConsumptionCap)
-		if se.NegotiatedExtensions != nil {
-			cp.NegotiatedExtensions = append([]string(nil), se.NegotiatedExtensions...)
-		}
+		cp.NegotiatedExtensions = slices.Clone(se.NegotiatedExtensions)
 		permCopy := make(map[string][]string, len(se.Scope.PermittedMethods))
 		for pmKey, actors := range se.Scope.PermittedMethods {
-			permCopy[pmKey] = append([]string(nil), actors...)
+			permCopy[pmKey] = slices.Clone(actors)
 		}
 		cp.Scope.PermittedMethods = permCopy
 		out.Sessions[k] = &cp
@@ -669,8 +694,8 @@ func (d *HubStoreData) Clone() *HubStoreData {
 		cp := *qr
 		cp.ApprovedDigest = cloneOptionalString(qr.ApprovedDigest)
 		cp.CurrentExecutionID = cloneOptionalString(qr.CurrentExecutionID)
-		cp.Queue.Steps = append([]model.QueueStep(nil), qr.Queue.Steps...)
-		cp.StepReceipts = make([]model.StepReceipt, len(qr.StepReceipts))
+		cp.Queue.Steps = slices.Clone(qr.Queue.Steps)
+		cp.StepReceipts = slices.Clone(qr.StepReceipts)
 		for i, sr := range qr.StepReceipts {
 			srCopy := sr
 			srCopy.FailureReason = cloneOptionalString(sr.FailureReason)
@@ -681,6 +706,12 @@ func (d *HubStoreData) Clone() *HubStoreData {
 	}
 	for k, v := range d.ChatDedup {
 		out.ChatDedup[k] = v
+	}
+	for k, v := range d.ChatDigests {
+		out.ChatDigests[k] = v
+	}
+	for k, v := range d.ChatPending {
+		out.ChatPending[k] = v
 	}
 	for k, v := range d.ConfirmCooldowns {
 		out.ConfirmCooldowns[k] = v
@@ -775,7 +806,7 @@ func validateObjectAtDepth(prefix string, args map[string]any, schema map[string
 		}
 	}
 	props, _ := schema["properties"].(map[string]any)
-	if addl, ok := schema["additionalProperties"].(bool); ok && !addl && props != nil {
+	if addl, ok := schema["additionalProperties"].(bool); ok && !addl {
 		for k := range args {
 			if _, declared := props[k]; !declared {
 				return model.NewError(model.ErrInvalidArguments, 400, fmt.Sprintf("Unexpected argument %q", qualify(k)))

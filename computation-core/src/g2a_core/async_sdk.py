@@ -26,6 +26,7 @@ from .core_sdk import (
 )
 from .jcs import jcs_sha256, parse_strict_json
 from .memory import InMemoryCompanionStore, MemoryRecord, SpoilerGuard
+from .network import open_outbound_stream
 from .schemas import (
     CapabilityEntry,
     FrozenScope,
@@ -36,6 +37,7 @@ from .schemas import (
     QueueReceipt,
 )
 from .ssrf import validate_outbound_url_against_ssrf
+from .websocket_frames import WebSocketMessages, validate_server_frame_header
 
 AsyncPlannerCallable = Callable[
     [List[CapabilityEntry], ProjectedContext, List[MemoryRecord]],
@@ -93,13 +95,10 @@ class AsyncQueueBuilder:
     async def submit_and_wait(self, queue_id: Optional[str] = None, timeout_sec: float = 15.0) -> Optional[QueueReceipt]:
         q = self.build(queue_id=queue_id)
         initial = await self._async_sdk.submit_queue_with_standard_recovery(q)
-        return await asyncio.to_thread(
-            self._async_sdk._sync_delegate.wait_for_queue_terminal,
+        return await self._async_sdk.wait_for_queue_terminal(
             q.queue_id,
-            initial,
-            None,
-            None,
-            timeout_sec,
+            initial_receipt=initial,
+            timeout_sec=timeout_sec,
         )
 
 
@@ -212,11 +211,12 @@ class AsyncCoreSDK:
         if self._sync_delegate.closed:
             return
         self._sync_delegate.closed = True
+        current = asyncio.current_task()
         for t in (self._hb_task, self._ws_task):
-            if t is not None and not t.done():
+            if t is not None and t is not current and not t.done():
                 t.cancel()
         for t in (self._hb_task, self._ws_task):
-            if t is not None:
+            if t is not None and t is not current:
                 try:
                     await t
                 except (asyncio.CancelledError, Exception):
@@ -508,6 +508,8 @@ class AsyncCoreSDK:
         timeout_sec: float = 5.0,
     ) -> Optional[QueueReceipt]:
         rec = initial_receipt
+        if rec is not None and rec.queue_id != queue_id:
+            raise G2AError("invalid_request", 400, "Queue receipt identity does not match requested queue")
         if rec is not None and rec.queue_state not in ("running", "executing", "awaiting_confirmation"):
             return rec
         d = self._sync_delegate
@@ -528,10 +530,7 @@ class AsyncCoreSDK:
                 await asyncio.sleep(min(0.05, max(0.01, end_t - time.monotonic())))
                 continue
 
-            try:
-                rec = await self.query_queue(queue_id)
-            except G2AError:
-                break
+            rec = await self.query_queue(queue_id)
             if rec is not None and rec.queue_state not in ("running", "executing", "awaiting_confirmation"):
                 if submitted_steps is not None:
                     d.goal_tracker.record_receipt(rec, submitted_steps, submit_ctx)
@@ -549,28 +548,20 @@ class AsyncCoreSDK:
             return PlanDecision()
         d = self._sync_delegate
         if hasattr(self._planner, "plan_async"):
-            return await self._planner.plan_async(  # type: ignore[union-attr]
-                caps,
-                ctx,
-                memories,
-                active_goal=d.goal_tracker.active_goal,
-                recent_outcomes=d.goal_tracker.recent_outcomes,
-            )
-        target_fn = self._planner.plan if hasattr(self._planner, "plan") else self._planner
+            target_fn = self._planner.plan_async
+        else:
+            target_fn = self._planner.plan if hasattr(self._planner, "plan") else self._planner
         try:
             sig = inspect.signature(target_fn)  # type: ignore[arg-type]
-            if "active_goal" in sig.parameters or "recent_outcomes" in sig.parameters:
-                res = target_fn(  # type: ignore[operator]
-                    caps,
-                    ctx,
-                    memories,
-                    active_goal=d.goal_tracker.active_goal,
-                    recent_outcomes=d.goal_tracker.recent_outcomes,
-                )
-            else:
-                res = target_fn(caps, ctx, memories)  # type: ignore[operator]
         except (TypeError, ValueError):
-            res = target_fn(caps, ctx, memories)  # type: ignore[operator]
+            sig = None
+        kwargs: Dict[str, Any] = {}
+        if sig is not None:
+            if "active_goal" in sig.parameters:
+                kwargs["active_goal"] = d.goal_tracker.active_goal
+            if "recent_outcomes" in sig.parameters:
+                kwargs["recent_outcomes"] = d.goal_tracker.recent_outcomes
+        res = target_fn(caps, ctx, memories, **kwargs)  # type: ignore[operator]
         if inspect.isawaitable(res):
             return await res
         return res
@@ -606,7 +597,12 @@ class AsyncCoreSDK:
                 intent_summary=decision.intent_summary or "Execute planned companion queue",
                 steps=decision.planned_steps,
             )
-            return await self.submit_queue_with_standard_recovery(q, _replan_depth=_replan_depth)
+            try:
+                return await self.submit_queue_with_standard_recovery(q, _replan_depth=_replan_depth)
+            except G2AError as err:
+                if err.code == "stale_context" and err.fresh_context is not None and _replan_depth < 2:
+                    return await self.on_context_received(err.fresh_context, _replan_depth=_replan_depth + 1)
+                raise
         return None
 
     async def submit_queue_with_standard_recovery(
@@ -617,6 +613,8 @@ class AsyncCoreSDK:
         d = self._sync_delegate
         if d.closed or not d.session_id:
             return None
+        if d.actions_paused:
+            raise G2AError("conflict", 409, "Session actions are paused")
         now_ms = int(time.time() * 1000)
         with d._state_lock:
             for k in [k for k, until in d.refusal_cooldowns.items() if now_ms >= until]:
@@ -630,6 +628,8 @@ class AsyncCoreSDK:
             d.metrics.queues_submitted += 1
             res = await asyncio.to_thread(d._post_envelope, "queue.submit", queue.to_dict(), d.session_id)
             receipt = QueueReceipt.from_dict(res)
+            if receipt.queue_id != queue.queue_id:
+                raise G2AError("invalid_request", 400, "Queue receipt identity does not match submitted queue")
             d.goal_tracker.record_receipt(
                 receipt,
                 [(s.method_id, s.actor, s.args) for s in queue.steps],
@@ -655,12 +655,12 @@ class AsyncCoreSDK:
                 if resubmit_now:
                     return await self.submit_queue_with_standard_recovery(queue, _replan_depth=_replan_depth)
                 return None
-            if err.code == "stale_context" and err.fresh_context is not None and _replan_depth < 2:
-                return await self.on_context_received(err.fresh_context, _replan_depth=_replan_depth + 1)
+            if err.code == "stale_context" and err.fresh_context is not None:
+                d.latest_context = err.fresh_context
             if err.code == "outcome_unknown":
                 d.metrics.reconciled_unknowns += 1
                 return await asyncio.to_thread(d.reconcile_unknown_queue, queue.queue_id)
-            return None
+            raise
 
     async def _handle_push_envelope(self, env: Dict[str, Any]) -> None:
         d = self._sync_delegate
@@ -725,17 +725,19 @@ class AsyncCoreSDK:
                         if gerr.code in ("revoked", "permission_denied"):
                             await self.close(notify_hub=False)
                             return
+                        raise
                 first_connect = False
 
-                ssl_ctx = (d.ssl_context or ssl.create_default_context()) if is_tls else None
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(host, port, ssl=ssl_ctx, server_hostname=host if is_tls else None),
+                reader, writer = await open_outbound_stream(
+                    d.hub_endpoint,
+                    allow_loopback=d.allow_loopback,
                     timeout=10.0,
+                    ssl_context=d.ssl_context,
                 )
                 ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
                 req_head = (
                     f"GET {ws_path} HTTP/1.1\r\n"
-                    f"Host: {host}:{port}\r\n"
+                    f"Host: {'[' + host + ']' if ':' in host else host}:{port}\r\n"
                     "Upgrade: websocket\r\n"
                     "Connection: Upgrade\r\n"
                     f"Sec-WebSocket-Key: {ws_key}\r\n"
@@ -745,7 +747,11 @@ class AsyncCoreSDK:
                 writer.write(req_head.encode("ascii"))
                 await writer.drain()
 
-                status_line = (await reader.readline()).decode("latin1").rstrip("\r\n")
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=d.request_timeout_sec)
+                if len(head) > 16384:
+                    raise ConnectionError("Oversized WebSocket handshake headers")
+                header_lines = head.decode("latin1").split("\r\n")
+                status_line = header_lines[0]
                 if " 101 " not in status_line:
                     if " 401 " in status_line or " 403 " in status_line:
                         await self.close(notify_hub=False)
@@ -756,10 +762,7 @@ class AsyncCoreSDK:
                     hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
                 ).decode("ascii")
                 actual_accept = ""
-                while True:
-                    hl = (await reader.readline()).decode("latin1").rstrip("\r\n")
-                    if not hl:
-                        break
+                for hl in header_lines[1:]:
                     if ":" in hl:
                         hk, hv = hl.split(":", 1)
                         if hk.strip().lower() == "sec-websocket-accept":
@@ -769,21 +772,20 @@ class AsyncCoreSDK:
 
                 attempt = 0
                 self._stream_ready.set()
+                messages = WebSocketMessages()
                 while not d.closed:
                     hdr = await reader.readexactly(2)
-                    opcode = hdr[0] & 0x0F
-                    masked = (hdr[1] & 0x80) != 0
                     length = hdr[1] & 0x7F
                     if length == 126:
                         length = struct.unpack("!H", await reader.readexactly(2))[0]
                     elif length == 127:
                         length = struct.unpack("!Q", await reader.readexactly(8))[0]
-                    if length > (4 << 20):
-                        raise ConnectionError("WebSocket frame exceeds 4 MiB limit")
-                    mask_key = await reader.readexactly(4) if masked else b""
+                    validate_server_frame_header(hdr[0], hdr[1], length)
                     data = await reader.readexactly(length) if length > 0 else b""
-                    if masked:
-                        data = bytes(b ^ mask_key[i % 4] for i, b in enumerate(data))
+                    message = messages.accept(hdr[0], data)
+                    if message is None:
+                        continue
+                    opcode, data = message
                     if opcode == 0x8:
                         await _send_ws_masked_control(writer, 0x8, b"")
                         break

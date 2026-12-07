@@ -5,8 +5,15 @@ using Orig = G2A.InteractionOrigin;
 
 internal static class Program
 {
-    private static async Task<int> Main()
+    private static async Task<int> Main(string[] arguments)
     {
+        await CoreBoundaryRegression.RunAsync();
+        await StreamRecoveryRegression.RunAsync();
+        if (arguments.Contains("--boundary-only"))
+        {
+            Console.WriteLine("C# Core boundary regression PASSED");
+            return 0;
+        }
         // 1. Cross-language Golden RFC 8785 (JCS) SHA-256 vector parity
         string digest = JcsDigest.ComputeSha256("g2a.confirm.v1", new Dictionary<string, object?>
         {
@@ -43,9 +50,9 @@ internal static class Program
 
         // 3. MemoryService epoch spoiler guard & conservative bundle import
         var store = new InMemoryCompanionStore();
-        store.UpsertPlayerRecord("alice", new MemoryRecord("m-pin", 10, "player_stated", true, "same_game_companion", "Never sell heirloom sword"));
-        store.UpsertPlayerRecord("alice", new MemoryRecord("m-spoil", 20, "game_observed", false, "same_game_companion", "Act 4 traitor", ObservedEpoch: 4));
-        var safeEp1 = store.RecallSafe("alice", new SpoilerGuard(CurrentEpoch: 1));
+        store.UpsertPlayerRecord("alice", new MemoryRecord("m-pin", 10, "player_stated", true, "same_game_companion", "Never sell heirloom sword", GameOriginId: "game-a"));
+        store.UpsertPlayerRecord("alice", new MemoryRecord("m-spoil", 20, "game_observed", false, "same_game_companion", "Act 4 traitor", GameOriginId: "game-a", ObservedEpoch: 4));
+        var safeEp1 = store.RecallSafe("alice", new SpoilerGuard(CurrentEpoch: 1, GameOriginId: "game-a"));
         if (safeEp1.Count != 1 || safeEp1[0].MemoryId != "m-pin")
             throw new Exception("Expected future epoch memory to be filtered");
 

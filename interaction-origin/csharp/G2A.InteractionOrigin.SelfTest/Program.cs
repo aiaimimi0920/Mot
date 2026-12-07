@@ -20,6 +20,8 @@ internal static class Program
             return RunLiveHubHost(hubOriginUrl, slotId);
         }
 
+        SyncRecoveryTests.Run();
+        AuditRegressionTests.Run();
         return RunUnitSelfTest();
     }
 

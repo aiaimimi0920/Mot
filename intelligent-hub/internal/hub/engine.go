@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,11 +16,11 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/jcs"
 	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/model"
 	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/store"
+	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/transportpolicy"
 )
 
 type Config struct {
@@ -72,21 +73,16 @@ type HTTPOriginClient struct {
 	SharedToken string
 }
 
-type rawOriginReplyEnvelope struct {
-	Acceptance model.AcceptanceState `json:"acceptance"`
-	Result     json.RawMessage       `json:"result"`
-	Error      *model.G2AError       `json:"error"`
-}
-
 func NewHTTPOriginClient(sharedToken string) *HTTPOriginClient {
 	transport := &http.Transport{
 		Proxy:               nil,
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS13},
 		MaxIdleConns:        64,
 		MaxIdleConnsPerHost: 32,
 		IdleConnTimeout:     90 * time.Second,
 	}
 	return &HTTPOriginClient{
-		Client:      &http.Client{Timeout: 10 * time.Second, Transport: transport},
+		Client:      &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: transportpolicy.RejectRedirect},
 		SharedToken: sharedToken,
 	}
 }
@@ -95,6 +91,9 @@ func (c *HTTPOriginClient) Execute(targetURL string, req model.OriginExecuteRequ
 	var zero model.OriginExecuteReply
 	if targetURL == "" {
 		return zero, model.NewError(model.ErrUnavailable, 503, "Origin execute endpoint is not registered for slot")
+	}
+	if err := transportpolicy.ValidateEndpoint(targetURL, c.SharedToken); err != nil {
+		return zero, model.NewError(model.ErrPermissionDenied, 403, err.Error())
 	}
 	payloadBytes, err := json.Marshal(req)
 	if err != nil {
@@ -130,21 +129,14 @@ func (c *HTTPOriginClient) Execute(targetURL string, req model.OriginExecuteRequ
 	if err != nil {
 		return zero, model.NewError(model.ErrOutcomeUnknown, 504, "Failed reading Origin response")
 	}
-	var replyEnv rawOriginReplyEnvelope
+	if err := jcs.ValidateStrictJSONBytes(respBytes); err != nil {
+		return zero, model.NewError(model.ErrOutcomeUnknown, 504, "Malformed Origin reply envelope")
+	}
+	var replyEnv OutboundReplyEnvelope
 	if err := json.Unmarshal(respBytes, &replyEnv); err != nil {
-		return zero, model.NewError(model.ErrUnavailable, 503, "Malformed Origin reply envelope")
+		return zero, model.NewError(model.ErrOutcomeUnknown, 504, "Malformed Origin reply envelope")
 	}
-	if replyEnv.Acceptance != model.AcceptanceAccepted {
-		if replyEnv.Error != nil {
-			return zero, replyEnv.Error
-		}
-		return zero, model.NewError(model.ErrUnavailable, 503, "Origin rejected execution")
-	}
-	var out model.OriginExecuteReply
-	if err := json.Unmarshal(replyEnv.Result, &out); err != nil {
-		return zero, model.NewError(model.ErrUnavailable, 503, "Malformed OriginExecuteReply")
-	}
-	return out, nil
+	return validateOriginReply(replyEnv, env.RequestID, req.ExecutionID, resp.StatusCode)
 }
 
 // EventStreamHub manages SSE / push subscribers per session_id with bounded session history.
@@ -745,7 +737,13 @@ func (e *Engine) HandleOriginSync(frame model.OriginSyncFrame) *model.G2AError {
 		if frame.Epoch < view.Epoch {
 			return zeroRes, model.NewError(model.ErrStaleContext, 409, "Origin frame epoch is older than active Hub epoch")
 		}
-		if frame.Mode == "full" || frame.Epoch > view.Epoch {
+		if frame.Epoch > view.Epoch && frame.Mode != "full" {
+			return zeroRes, model.NewError(model.ErrStaleContext, 409, "New Origin epoch requires a full frame")
+		}
+		if frame.Epoch == view.Epoch && frame.Rev < view.Rev {
+			return zeroRes, model.NewError(model.ErrStaleContext, 409, "Origin frame rev is older than active Hub rev")
+		}
+		if frame.Mode == "full" {
 			oldEpoch := view.Epoch
 			view.Epoch = frame.Epoch
 			view.Rev = frame.Rev
@@ -898,8 +896,7 @@ type cancelTarget struct {
 func (e *Engine) HandleOriginPlayerEvent(ev model.OriginPlayerEvent) *model.G2AError {
 	switch ev.Kind {
 	case "presence_changed":
-		e.OnPlayerPresenceChanged(ev.SlotID, ev.Online, ev.RemainingOnlineHumans)
-		return nil
+		return e.OnPlayerPresenceChanged(ev.SlotID, ev.Online, ev.RemainingOnlineHumans)
 
 	case "emergency_stop":
 		cancels, gErr := store.Atomic(e.persistence, func(d *store.HubStoreData) ([]cancelTarget, *model.G2AError) {
@@ -949,19 +946,7 @@ func (e *Engine) HandleOriginPlayerEvent(ev model.OriginPlayerEvent) *model.G2AE
 		return nil
 
 	case "queue_approval":
-		_, gErr := store.ReadOnly(e.persistence, func(d *store.HubStoreData) (struct{}, *model.G2AError) {
-			rec, ok := d.Queues[store.QueueKey(ev.SessionID, ev.QueueID)]
-			if !ok || rec.RequiresRealMoneyUI {
-				return struct{}{}, model.NewError(model.ErrPermissionDenied, 403, "Real-money confirmation requires native platform security UI")
-			}
-			return struct{}{}, nil
-		})
-		if gErr != nil {
-			return gErr
-		}
-		e.consent.PopQueuePrompt(ev.SessionID, ev.QueueID)
-		e.OnTrustedConfirmationResult(ev.SessionID, ev.QueueID, ev.QueueDigest, ev.Fingerprint, ev.Approved)
-		return nil
+		return e.applyQueueConfirmation(&ev.SlotID, ev.SessionID, ev.QueueID, ev.QueueDigest, ev.Fingerprint, ev.Approved)
 
 	case "host_handoff":
 		return e.HandoffMeteredNPCSlot(ev.SlotID, ev.NewPlayerID)
@@ -1038,8 +1023,8 @@ func (e *Engine) HandoffMeteredNPCSlot(slotID, newPlayerID string) *model.G2AErr
 	return nil
 }
 
-func (e *Engine) OnPlayerPresenceChanged(slotID string, online bool, remainingOnlineHumans int) {
-	closedSessions, _ := store.Atomic(e.persistence, func(d *store.HubStoreData) ([]string, *model.G2AError) {
+func (e *Engine) OnPlayerPresenceChanged(slotID string, online bool, remainingOnlineHumans int) *model.G2AError {
+	closedSessions, gErr := store.Atomic(e.persistence, func(d *store.HubStoreData) ([]string, *model.G2AError) {
 		slot, ok := d.Slots[slotID]
 		var targetRoomID string
 		if ok {
@@ -1088,10 +1073,14 @@ func (e *Engine) OnPlayerPresenceChanged(slotID string, online bool, remainingOn
 		}
 		return closed, nil
 	})
+	if gErr != nil {
+		return gErr
+	}
 	e.broadcastWakeup()
 	for _, sid := range closedSessions {
 		e.pushStream.PushEvent(sid, "session.closed", map[string]any{"reason": "player_offline"})
 	}
+	return nil
 }
 
 // --- Core Interface Handlers ---
@@ -1112,11 +1101,11 @@ func (e *Engine) HandleSessionAuthorize(g2aVersion, callerCoreID string, req mod
 	sort.Strings(negotiatedExts)
 
 	type prepInfo struct {
-		scope         model.FrozenScope
-		scopeDigest   string
-		capDigest     string
-		preApproved   bool
-		caps          []model.CapabilityEntry
+		scope       model.FrozenScope
+		scopeDigest string
+		capDigest   string
+		preApproved bool
+		caps        []model.CapabilityEntry
 	}
 
 	prep, gErr := store.ReadOnly(e.persistence, func(d *store.HubStoreData) (prepInfo, *model.G2AError) {
@@ -1173,6 +1162,17 @@ func (e *Engine) HandleSessionAuthorize(g2aVersion, callerCoreID string, req mod
 		slot, ok := d.Slots[req.SlotID]
 		if !ok || !slot.PlayerOnline || slot.Disabled {
 			return zr, model.NewError(model.ErrPermissionDenied, 403, "Player went offline or slot was disabled during consent")
+		}
+		if slot.AllowlistEnabled && !slot.AllowlistedCores[callerCoreID] {
+			return zr, model.NewError(model.ErrPermissionDenied, 403, "Core allowlist authorization changed during consent")
+		}
+		currentScope := intersectScopeWithCapabilities(req.RequestedScope, slot, callerCoreID)
+		currentDigest, digestErr := jcs.DigestSHA256("g2a.scope.v1", currentScope)
+		if digestErr != nil || currentDigest != prep.scopeDigest || slot.CapabilityTableDigest != prep.capDigest {
+			return zr, model.NewError(model.ErrConflict, 409, "Scope or capabilities changed during consent; request authorization again")
+		}
+		if prep.preApproved && !d.ApprovedScopes[prep.scopeDigest] {
+			return zr, model.NewError(model.ErrPermissionDenied, 403, "Remembered scope approval was revoked")
 		}
 		if slot.MaxSessions > 0 {
 			otherLive := 0
@@ -1275,13 +1275,12 @@ func (e *Engine) HandleSessionResume(callerCoreID, sessionID string) (model.Resu
 	return reply, nil
 }
 
-func (e *Engine) OnTrustedResumeDecision(sessionID string, approved bool) {
-	e.consent.PopResumePrompt(sessionID)
+func (e *Engine) OnTrustedResumeDecision(sessionID string, approved bool) *model.G2AError {
 	type resumeOutcome struct {
 		kind string
 		ctx  model.ProjectedContext
 	}
-	out, _ := store.Atomic(e.persistence, func(d *store.HubStoreData) (resumeOutcome, *model.G2AError) {
+	out, gErr := store.Atomic(e.persistence, func(d *store.HubStoreData) (resumeOutcome, *model.G2AError) {
 		var zo resumeOutcome
 		sess, ok := d.Sessions[sessionID]
 		if !ok || sess.State != "paused_awaiting_player" {
@@ -1297,11 +1296,16 @@ func (e *Engine) OnTrustedResumeDecision(sessionID string, approved bool) {
 		d.PruneClosedSessions()
 		return resumeOutcome{kind: "closed"}, nil
 	})
+	if gErr != nil {
+		return gErr
+	}
+	e.consent.PopResumePrompt(sessionID)
 	if out.kind == "resumed" {
 		e.pushStream.PushEvent(sessionID, "session.resumed", out.ctx)
 	} else if out.kind == "closed" {
 		e.pushStream.PushEvent(sessionID, "session.closed", map[string]any{"reason": "resume_declined"})
 	}
+	return nil
 }
 
 func (e *Engine) HandleSessionClose(callerCoreID, sessionID string) *model.G2AError {
@@ -1352,60 +1356,6 @@ func (e *Engine) HandleContextPull(callerCoreID, sessionID string) (model.Projec
 	})
 }
 
-func (e *Engine) HandleChatSend(callerCoreID, sessionID string, msg model.ChatMessage) *model.G2AError {
-	if strings.TrimSpace(msg.MessageID) == "" {
-		return model.NewError(model.ErrInvalidArguments, 400, "message_id is required")
-	}
-	if strings.TrimSpace(msg.Text) == "" || utf8.RuneCountInString(msg.Text) > 4096 {
-		return model.NewError(model.ErrInvalidArguments, 400, "chat text must be non-empty and at most 4096 characters")
-	}
-	audience := msg.Audience
-	if audience == "" {
-		audience = "player_only"
-	}
-	if audience != "player_only" && audience != "party" && audience != "public" {
-		return model.NewError(model.ErrInvalidArguments, 400, "audience must be player_only, party, or public")
-	}
-	type chatDispatch struct {
-		url string
-		req model.OriginExecuteRequest
-	}
-	disp, gErr := store.Atomic(e.persistence, func(d *store.HubStoreData) (*chatDispatch, *model.G2AError) {
-		sess, err := d.GetSessionForCaller(sessionID, callerCoreID)
-		if err != nil {
-			return nil, err
-		}
-		if !sess.PlayerOnline || sess.State != "active" || !sess.Scope.AllowChat {
-			return nil, model.NewError(model.ErrPermissionDenied, 403, "Chat not authorized or player offline")
-		}
-		dedupKey := sessionID + "|" + msg.MessageID
-		if d.RecordChatDedup(dedupKey) {
-			return nil, nil
-		}
-		slot := d.Slots[sess.Scope.SlotID]
-		view := d.SlotViews[sess.Scope.SlotID]
-		return &chatDispatch{
-			url: slot.OriginExecuteURL,
-			req: model.OriginExecuteRequest{
-				SlotID:      sess.Scope.SlotID,
-				Epoch:       view.Epoch,
-				Kind:        "deliver_chat",
-				ExecutionID: "chat-" + msg.MessageID,
-				Args: map[string]any{
-					"audience":      audience,
-					"text":          msg.Text,
-					"ai_provenance": true,
-				},
-			},
-		}, nil
-	})
-	if gErr != nil || disp == nil {
-		return gErr
-	}
-	_, gErr = e.originClient.Execute(disp.url, disp.req)
-	return gErr
-}
-
 // --- QueueScheduler (Section 3.4) ---
 
 func resolveStepReadiness(grant *model.ActiveMethodGrant, args map[string]any) *string {
@@ -1437,10 +1387,11 @@ func computeTargetFingerprint(steps []model.QueueStep) string {
 }
 
 type submitDecision struct {
-	kind                  string // "early_receipt" | "still_awaiting" | "needs_confirm" | "ready_dispatch"
-	receipt               model.QueueReceipt
-	prompt                PendingQueuePrompt
-	cooldownMs            int64
+	kind       string // "early_receipt" | "still_awaiting" | "needs_confirm" | "ready_dispatch"
+	receipt    model.QueueReceipt
+	prompt     PendingQueuePrompt
+	cooldownMs int64
+	cancel     *cancelTarget
 }
 
 func (e *Engine) HandleQueueSubmit(callerCoreID, sessionID string, q model.MethodCallQueue) (model.QueueReceipt, *model.G2AError) {
@@ -1472,6 +1423,20 @@ func (e *Engine) HandleQueueSubmit(callerCoreID, sessionID string, q model.Metho
 		if !sess.PlayerOnline || sess.State != "active" {
 			return zd, model.NewError(model.ErrPermissionDenied, 403, "Session inactive, paused, or player offline")
 		}
+		// A previously accepted queue is a receipt read, not new work. Keep
+		// caller/lifecycle checks, but do not reapply current cap or revision.
+		qKey := store.QueueKey(sessionID, q.QueueID)
+		if existing, exists := d.Queues[qKey]; exists {
+			if existing.QueueDigest != queueDigest {
+				return zd, model.NewError(model.ErrConflict, 409, "queue_id reused with different steps or arguments")
+			}
+			if existing.State != "awaiting_confirmation" {
+				return submitDecision{
+					kind:    "early_receipt",
+					receipt: e.toReceiptInTx(d, sess, existing),
+				}, nil
+			}
+		}
 		if sess.ConsumptionCap != nil && sess.ConsumptionUsed >= *sess.ConsumptionCap {
 			return zd, model.NewError(model.ErrResourceLimit, 429, "Player consumption cap reached")
 		}
@@ -1494,36 +1459,14 @@ func (e *Engine) HandleQueueSubmit(callerCoreID, sessionID string, q model.Metho
 		d.SweepExpiredCooldowns(now)
 		slot := d.Slots[sess.Scope.SlotID]
 
-		// 1. Pre-execution anti-replay barrier: exact deduplication on (session_id, queue_id)
-		qKey := store.QueueKey(sessionID, q.QueueID)
+		// Confirmation was not acceptance: recheck current execution gates.
 		if existing, exists := d.Queues[qKey]; exists {
-			if existing.QueueDigest != queueDigest {
-				return zd, model.NewError(model.ErrConflict, 409, "queue_id reused with different steps or arguments")
-			}
-			if existing.State != "awaiting_confirmation" {
-				return submitDecision{
-					kind:    "early_receipt",
-					receipt: e.toReceiptInTx(d, sess, existing),
-				}, nil
-			}
 			if existing.ApprovedDigest == nil || *existing.ApprovedDigest != queueDigest {
 				return submitDecision{
 					kind:       "still_awaiting",
 					cooldownMs: e.cfg.DefaultConfirmCooldownMs,
 				}, nil
 			}
-			if until, inSlotCd := d.SlotCooldowns[sess.Scope.SlotID]; inSlotCd && now < until {
-				wait := until - now
-				scErr := model.NewError(model.ErrResourceLimit, 429, "Slot shared FRAND cooldown active")
-				scErr.RetryAfterMs = &wait
-				scErr.CooldownMs = &wait
-				return zd, scErr
-			}
-			if slot != nil && slot.SharedCooldownMs > 0 {
-				d.SlotCooldowns[sess.Scope.SlotID] = now + slot.SharedCooldownMs
-			}
-			existing.State = "running"
-			return submitDecision{kind: "ready_dispatch"}, nil
 		}
 
 		// 2. Validate scope, tri-state policy, target-level readiness, FRAND shared cooldown, and refusal cooldown
@@ -1572,14 +1515,14 @@ func (e *Engine) HandleQueueSubmit(callerCoreID, sessionID string, q model.Metho
 			if override, hasOverride := d.PolicyOverrides[store.PolicyKey(sess.Scope.SlotID, step.MethodID, step.Actor)]; hasOverride {
 				effectivePolicy = override
 			}
+			if effectivePolicy == "prohibit" {
+				return zd, model.NewError(model.ErrPermissionDenied, 403, "Prohibited by policy")
+			}
 			if containsString(capDef.RiskFlags, "real_money") {
 				effectivePolicy = "confirm"
 				requiresRealMoneyUI = true
 			} else if q.Trigger == "proactive" && step.Actor == "player" && effectivePolicy == "allow" {
 				effectivePolicy = "confirm"
-			}
-			if effectivePolicy == "prohibit" {
-				return zd, model.NewError(model.ErrPermissionDenied, 403, "Prohibited by policy")
 			}
 			if effectivePolicy == "confirm" {
 				needsConfirm = true
@@ -1603,6 +1546,21 @@ func (e *Engine) HandleQueueSubmit(callerCoreID, sessionID string, q model.Metho
 				stErr.FreshContext = &fresh
 				return zd, stErr
 			}
+		}
+
+		if existing := d.Queues[qKey]; existing != nil {
+			if requiresRealMoneyUI && !existing.RequiresRealMoneyUI {
+				return zd, model.NewError(model.ErrPermissionDenied, 403, "Updated risk policy requires a new native confirmation")
+			}
+			toCancel, err := e.acquireSlotQueueInTx(d, sess, existing)
+			if err != nil {
+				return zd, err
+			}
+			existing.State = "running"
+			if slot.SharedCooldownMs > 0 {
+				d.SlotCooldowns[sess.Scope.SlotID] = now + slot.SharedCooldownMs
+			}
+			return submitDecision{kind: "ready_dispatch", cancel: toCancel}, nil
 		}
 
 		// 3. Persist ledger entry BEFORE returning 409 confirmation_required outside transaction!
@@ -1652,11 +1610,15 @@ func (e *Engine) HandleQueueSubmit(callerCoreID, sessionID string, q model.Metho
 				},
 			}, nil
 		}
+		toCancel, err := e.acquireSlotQueueInTx(d, sess, rec)
+		if err != nil {
+			return zd, err
+		}
 		if slot != nil && slot.SharedCooldownMs > 0 {
 			d.SlotCooldowns[sess.Scope.SlotID] = now + slot.SharedCooldownMs
 		}
 		d.AppendAudit(now, "queue.accepted", sess.Scope.SlotID, sessionID, q.QueueID, q.IntentSummary)
-		return submitDecision{kind: "ready_dispatch"}, nil
+		return submitDecision{kind: "ready_dispatch", cancel: toCancel}, nil
 	})
 	if gErr != nil {
 		return zero, gErr
@@ -1677,98 +1639,14 @@ func (e *Engine) HandleQueueSubmit(callerCoreID, sessionID string, q model.Metho
 		errHold.CooldownMs = &cd
 		return zero, errHold
 	default:
+		if c := decision.cancel; c != nil {
+			e.broadcastWakeup()
+			_, _ = e.originClient.Execute(c.targetURL, model.OriginExecuteRequest{
+				SlotID: c.slotID, Epoch: c.epoch, Kind: "cancel", ExecutionID: c.execID, Args: map[string]any{},
+			})
+		}
 		return e.dispatchQueueSteps(sessionID, q.QueueID)
 	}
-}
-
-func (e *Engine) OnTrustedConfirmationResult(sessionID, queueID, queueDigest, fingerprint string, approved bool) {
-	e.consent.PopQueuePrompt(sessionID, queueID)
-	eventName := ""
-	var eventPayload map[string]any
-
-	_, _ = store.Atomic(e.persistence, func(d *store.HubStoreData) (struct{}, *model.G2AError) {
-		rec, ok := d.Queues[store.QueueKey(sessionID, queueID)]
-		if !ok || rec.State != "awaiting_confirmation" {
-			return struct{}{}, nil
-		}
-		if queueDigest == "" {
-			queueDigest = rec.QueueDigest
-		}
-		if fingerprint == "" {
-			fingerprint = rec.Fingerprint
-		}
-		if approved && queueDigest == rec.QueueDigest {
-			dCopy := queueDigest
-			rec.ApprovedDigest = &dCopy
-			eventName = "queue.confirmed"
-			eventPayload = map[string]any{"queue_id": queueID, "queue_digest": queueDigest}
-		} else {
-			rec.State = "cancelled"
-			for i := range rec.StepReceipts {
-				if rec.StepReceipts[i].State == "pending" {
-					rec.StepReceipts[i].State = "cancelled"
-				}
-			}
-			d.ConfirmCooldowns[sessionID+"|"+fingerprint] = e.cfg.ClockNowMs() + e.cfg.DefaultConfirmCooldownMs
-			eventName = "queue.declined"
-			eventPayload = map[string]any{
-				"queue_id":    queueID,
-				"cooldown_ms": e.cfg.DefaultConfirmCooldownMs,
-			}
-		}
-		return struct{}{}, nil
-	})
-	if eventName != "" {
-		e.pushStream.PushEvent(sessionID, eventName, eventPayload)
-	}
-}
-
-func (e *Engine) preemptOrAcquireSlotQueue(sessionID, queueID string) *model.G2AError {
-	toCancel, gErr := store.Atomic(e.persistence, func(d *store.HubStoreData) (*cancelTarget, *model.G2AError) {
-		sess := d.Sessions[sessionID]
-		incoming := d.Queues[store.QueueKey(sessionID, queueID)]
-		var cancelOut *cancelTarget
-		if sess.ActiveQueueID != nil && *sess.ActiveQueueID != queueID {
-			prev, ok := d.Queues[store.QueueKey(sessionID, *sess.ActiveQueueID)]
-			if ok && prev.State == "running" {
-				if !incoming.Queue.Supersedes {
-					return nil, model.NewError(model.ErrConflict, 409, "Another queue is already running on this slot; set supersedes=true to preempt")
-				}
-				prev.State = "aborted"
-				for i := range prev.StepReceipts {
-					if prev.StepReceipts[i].State == "pending" {
-						prev.StepReceipts[i].State = "aborted"
-					} else if prev.StepReceipts[i].State == "executing" {
-						prev.StepReceipts[i].State = "cancelled"
-					}
-				}
-				if prev.CurrentExecutionID != nil {
-					slot := d.Slots[sess.Scope.SlotID]
-					view := d.SlotViews[sess.Scope.SlotID]
-					cancelOut = &cancelTarget{
-						targetURL: slot.OriginExecuteURL,
-						slotID:    sess.Scope.SlotID,
-						epoch:     view.Epoch,
-						execID:    *prev.CurrentExecutionID,
-					}
-					prev.CurrentExecutionID = nil
-				}
-			}
-		}
-		qidCopy := queueID
-		sess.ActiveQueueID = &qidCopy
-		return cancelOut, nil
-	})
-	if gErr != nil {
-		return gErr
-	}
-	if toCancel != nil {
-		e.broadcastWakeup()
-		_, _ = e.originClient.Execute(toCancel.targetURL, model.OriginExecuteRequest{
-			SlotID: toCancel.slotID, Epoch: toCancel.epoch, Kind: "cancel", ExecutionID: toCancel.execID, Args: map[string]any{},
-		})
-	}
-	return nil
 }
 
 type stepPrepOutcome struct {
@@ -1786,52 +1664,17 @@ func (e *Engine) waitUntilStepReadyOrAbort(sessionID, queueID string, stepIndex 
 	deadlineMs := e.cfg.ClockNowMs() + grace
 
 	for {
-		out, _ := store.MutateVolatile(e.persistence, func(d *store.HubStoreData) (stepPrepOutcome, *model.G2AError) {
-			sess := d.Sessions[sessionID]
-			rec := d.Queues[store.QueueKey(sessionID, queueID)]
-			view := d.SlotViews[sess.Scope.SlotID]
-			slot := d.Slots[sess.Scope.SlotID]
-
-			if !sess.PlayerOnline || sess.State != "active" || rec.State != "running" || rec.Queue.Epoch != view.Epoch {
-				return stepPrepOutcome{kind: "abort", reason: "session_or_queue_interrupted"}, nil
-			}
-			if sess.ConsumptionCap != nil && sess.ConsumptionUsed >= *sess.ConsumptionCap {
-				return stepPrepOutcome{kind: "abort", reason: "consumption_cap_reached"}, nil
-			}
-			step := rec.Queue.Steps[stepIndex]
-			var grantPtr *model.ActiveMethodGrant
-			if g, ok := view.Methods[store.MethodKey(step.MethodID, step.Actor)]; ok {
-				gCopy := g
-				grantPtr = &gCopy
-			}
-			r := resolveStepReadiness(grantPtr, step.Args)
-			if r != nil && *r == "ready" {
-				execID := generateID("exec")
-				rec.CurrentExecutionID = &execID
-				rec.StepReceipts[stepIndex].State = "executing"
-				sess.ConsumptionUsed++
-				mID := step.MethodID
-				act := step.Actor
-				return stepPrepOutcome{
-					kind:      "ready",
-					targetURL: slot.OriginExecuteURL,
-					execReq: model.OriginExecuteRequest{
-						SlotID:      sess.Scope.SlotID,
-						Epoch:       view.Epoch,
-						Kind:        "invoke",
-						ExecutionID: execID,
-						MethodID:    &mID,
-						Actor:       &act,
-						Args:        step.Args,
-					},
-				}, nil
-			}
-			if r == nil {
-				return stepPrepOutcome{kind: "abort", reason: "target_disappeared_or_invalid"}, nil
-			}
-			return stepPrepOutcome{kind: "wait"}, nil
+		out, gErr := store.ReadOnly(e.persistence, func(d *store.HubStoreData) (stepPrepOutcome, *model.G2AError) {
+			return prepareStepInTx(d, sessionID, queueID, stepIndex, false), nil
 		})
-
+		if out.kind == "ready" {
+			out, gErr = store.Atomic(e.persistence, func(d *store.HubStoreData) (stepPrepOutcome, *model.G2AError) {
+				return prepareStepInTx(d, sessionID, queueID, stepIndex, true), nil
+			})
+		}
+		if gErr != nil {
+			return stepPrepOutcome{kind: "abort", reason: gErr.Message}
+		}
 		if out.kind == "ready" || out.kind == "abort" {
 			return out
 		}
@@ -1889,11 +1732,6 @@ func (e *Engine) awaitStepSettlementOrCancel(sessionID, queueID, executionID, ta
 }
 
 func (e *Engine) dispatchQueueSteps(sessionID, queueID string) (model.QueueReceipt, *model.G2AError) {
-	var zero model.QueueReceipt
-	if gErr := e.preemptOrAcquireSlotQueue(sessionID, queueID); gErr != nil {
-		return zero, gErr
-	}
-
 	stepCount, _ := store.ReadOnly(e.persistence, func(d *store.HubStoreData) (int, *model.G2AError) {
 		return len(d.Queues[store.QueueKey(sessionID, queueID)].Queue.Steps), nil
 	})
@@ -1901,7 +1739,7 @@ func (e *Engine) dispatchQueueSteps(sessionID, queueID string) (model.QueueRecei
 	for i := 0; i < stepCount; i++ {
 		prep := e.waitUntilStepReadyOrAbort(sessionID, queueID, i)
 		if prep.kind == "abort" {
-			return e.abortRemainingSteps(sessionID, queueID, i, prep.reason), nil
+			return e.abortRemainingSteps(sessionID, queueID, i, prep.reason)
 		}
 
 		execReply, gErr := e.originClient.Execute(prep.targetURL, prep.execReq)
@@ -1930,6 +1768,11 @@ func (e *Engine) dispatchQueueSteps(sessionID, queueID string) (model.QueueRecei
 				execReply, gErr = e.originClient.Execute(prep.targetURL, prep.execReq)
 			}
 		}
+		if gErr != nil && gErr.Code == model.ErrOutcomeUnknown {
+			// Preserve the durable execution_id instead of claiming failure
+			// when neither transport nor Origin can establish its outcome.
+			return model.QueueReceipt{}, gErr
+		}
 		if gErr != nil {
 			reason := gErr.Message
 			execReply = model.OriginExecuteReply{
@@ -1949,11 +1792,11 @@ func (e *Engine) dispatchQueueSteps(sessionID, queueID string) (model.QueueRecei
 			if execReply.FailureReason != nil {
 				reason = *execReply.FailureReason
 			}
-			return e.abortRemainingSteps(sessionID, queueID, i+1, reason), nil
+			return e.abortRemainingSteps(sessionID, queueID, i+1, reason)
 		}
 	}
 
-	return e.finalizeCompletedQueue(sessionID, queueID), nil
+	return e.finalizeCompletedQueue(sessionID, queueID)
 }
 
 func (e *Engine) recordStepOutcome(sessionID, queueID string, stepIdx int, rep model.OriginExecuteReply) {
@@ -1969,49 +1812,6 @@ func (e *Engine) recordStepOutcome(sessionID, queueID string, stepIdx int, rep m
 		rec.StepReceipts[stepIdx].FailureReason = rep.FailureReason
 		return struct{}{}, nil
 	})
-}
-
-func (e *Engine) abortRemainingSteps(sessionID, queueID string, fromIndex int, reason string) model.QueueReceipt {
-	receipt, _ := store.Atomic(e.persistence, func(d *store.HubStoreData) (model.QueueReceipt, *model.G2AError) {
-		sess := d.Sessions[sessionID]
-		rec := d.Queues[store.QueueKey(sessionID, queueID)]
-		rec.CurrentExecutionID = nil
-		if rec.State == "running" {
-			rec.State = "aborted"
-		}
-		for idx := fromIndex; idx < len(rec.StepReceipts); idx++ {
-			if rec.StepReceipts[idx].State == "pending" || rec.StepReceipts[idx].State == "executing" {
-				rec.StepReceipts[idx].State = "aborted"
-				rCopy := reason
-				rec.StepReceipts[idx].FailureReason = &rCopy
-			}
-		}
-		if sess.ActiveQueueID != nil && *sess.ActiveQueueID == queueID {
-			sess.ActiveQueueID = nil
-		}
-		sess.LastContextPushMs = e.cfg.ClockNowMs()
-		d.PruneTerminalQueues()
-		return e.toReceiptInTx(d, sess, rec), nil
-	})
-	return receipt
-}
-
-func (e *Engine) finalizeCompletedQueue(sessionID, queueID string) model.QueueReceipt {
-	receipt, _ := store.Atomic(e.persistence, func(d *store.HubStoreData) (model.QueueReceipt, *model.G2AError) {
-		sess := d.Sessions[sessionID]
-		rec := d.Queues[store.QueueKey(sessionID, queueID)]
-		rec.CurrentExecutionID = nil
-		if rec.State == "running" {
-			rec.State = "completed"
-		}
-		if sess.ActiveQueueID != nil && *sess.ActiveQueueID == queueID {
-			sess.ActiveQueueID = nil
-		}
-		sess.LastContextPushMs = e.cfg.ClockNowMs()
-		d.PruneTerminalQueues()
-		return e.toReceiptInTx(d, sess, rec), nil
-	})
-	return receipt
 }
 
 func (e *Engine) HandleQueueCancel(callerCoreID, sessionID, queueID string) (model.QueueReceipt, *model.G2AError) {
@@ -2106,10 +1906,10 @@ func (e *Engine) SetPolicyOverride(slotID, methodID, actor, policy string) *mode
 	return gErr
 }
 
-func (e *Engine) RevokeAutoJoinScope(scopeDigest string, closeMatchingSessions bool) {
+func (e *Engine) RevokeAutoJoinScope(scopeDigest string, closeMatchingSessions bool) *model.G2AError {
 	var cancels []cancelTarget
 	var closedIDs []string
-	_, _ = store.Atomic(e.persistence, func(d *store.HubStoreData) (struct{}, *model.G2AError) {
+	_, gErr := store.Atomic(e.persistence, func(d *store.HubStoreData) (struct{}, *model.G2AError) {
 		delete(d.ApprovedScopes, scopeDigest)
 		if closeMatchingSessions {
 			for _, sess := range d.Sessions {
@@ -2126,6 +1926,9 @@ func (e *Engine) RevokeAutoJoinScope(scopeDigest string, closeMatchingSessions b
 		d.AppendAudit(e.cfg.ClockNowMs(), "scope.auto_join_revoked", "", "", "", scopeDigest)
 		return struct{}{}, nil
 	})
+	if gErr != nil {
+		return gErr
+	}
 	e.broadcastWakeup()
 	for _, c := range cancels {
 		_, _ = e.originClient.Execute(c.targetURL, model.OriginExecuteRequest{
@@ -2135,6 +1938,7 @@ func (e *Engine) RevokeAutoJoinScope(scopeDigest string, closeMatchingSessions b
 	for _, sid := range closedIDs {
 		e.pushStream.PushEvent(sid, "session.closed", map[string]any{"reason": "scope_revoked"})
 	}
+	return nil
 }
 
 func (e *Engine) RevokeSessionFromTrustedUI(sessionID string) *model.G2AError {
@@ -2185,13 +1989,13 @@ func (e *Engine) ToggleSessionModality(sessionID string, allowVisual, allowAudio
 	return gErr
 }
 
-func (e *Engine) CheckSessionRateLimit(sessionID string) *model.G2AError {
-	if e.cfg.RateLimitPerWindow <= 0 || e.cfg.RateLimitWindowMs <= 0 {
-		return nil
-	}
+func (e *Engine) CheckSessionRateLimit(callerCoreID, sessionID string) *model.G2AError {
 	_, gErr := store.MutateVolatile(e.persistence, func(d *store.HubStoreData) (struct{}, *model.G2AError) {
-		sess, ok := d.Sessions[sessionID]
-		if !ok {
+		sess, err := d.GetSessionForCaller(sessionID, callerCoreID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if e.cfg.RateLimitPerWindow <= 0 || e.cfg.RateLimitWindowMs <= 0 {
 			return struct{}{}, nil
 		}
 		now := e.cfg.ClockNowMs()
@@ -2416,6 +2220,9 @@ func (e *Engine) projectContextInTx(d *store.HubStoreData, sess *store.SessionRe
 		g := view.Methods[k]
 		allowed := sess.Scope.PermittedMethods[g.MethodID]
 		if containsString(allowed, g.Actor) && (g.Readiness == "ready" || g.Readiness == "staged") {
+			if g.Targets == nil {
+				g.Targets = []model.TargetCandidate{}
+			}
 			projected = append(projected, g)
 		}
 	}

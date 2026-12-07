@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.join(ROOT_DIR, "interaction-origin", "python", "src")
 
 from g2a_core import CoreSDK, SQLiteCompanionStore
 from g2a_core.cli import HeuristicReferencePlanner
+from g2a_core.workbench import _read_dashboard_csrf
 from g2a_origin.demo_host import (
     build_deduction_demo_sdk,
     build_spatial_demo_sdk,
@@ -223,6 +224,7 @@ class TestThreeAppsHeterogeneousE2E(unittest.TestCase):
 
             # Verify pending prompt appears on isolated Trusted Player Consent port, then approve once for the whole queue!
             no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            consent_csrf = _read_dashboard_csrf(no_proxy, self.consent_url)
             with no_proxy.open(f"{self.consent_url}/trusted/pending", timeout=3.0) as resp:
                 pending_data = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(len(pending_data["queue_prompts"]), 1)
@@ -241,7 +243,7 @@ class TestThreeAppsHeterogeneousE2E(unittest.TestCase):
                     }
                 ).encode("utf-8"),
                 method="POST",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-G2A-CSRF": consent_csrf},
             )
             with no_proxy.open(approve_req, timeout=3.0):
                 pass

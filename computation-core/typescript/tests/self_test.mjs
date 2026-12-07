@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { testSseRecovery } from "./stream_recovery.mjs";
+import { testCoreBoundaries } from "./core_boundaries.mjs";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -22,6 +24,8 @@ import { OriginSDK } from "../../../interaction-origin/typescript/esm/index.mjs"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..", "..", "..");
+await testSseRecovery();
+await testCoreBoundaries();
 
 // 1. Golden JCS SHA-256 vector & SSRF guard
 const golden = "sha256:8d8634fd72ae48e655a9151e50b06a3e1095e753cacb2c293706e59af1b9ccd8";
@@ -51,6 +55,7 @@ memStore.upsertPlayerRecord("alice", {
   epistemic_source: "player_stated",
   pinned_by_player: true,
   max_disclosure_scope: "same_game_companion",
+  game_origin_id: "game-a",
   content: "Sacred pinned rule",
 });
 memStore.upsertPlayerRecord("alice", {
@@ -59,10 +64,11 @@ memStore.upsertPlayerRecord("alice", {
   epistemic_source: "game_observed",
   pinned_by_player: false,
   max_disclosure_scope: "same_game_companion",
+  game_origin_id: "game-a",
   content: "Epoch 6 ending spoiler",
   observed_epoch: 6,
 });
-assert.equal(memStore.recallSafe("alice", { current_epoch: 2 }).length, 1);
+assert.equal(memStore.recallSafe("alice", { current_epoch: 2, game_origin_id: "game-a" }).length, 1);
 
 const memSvc = new MemoryService(memStore, "same_game_companion");
 const imp = memSvc.importBundle("alice", {

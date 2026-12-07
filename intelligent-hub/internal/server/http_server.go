@@ -235,7 +235,7 @@ func NewCoreHandler(engine *hub.Engine, auth AuthRegistry) http.Handler {
 			return
 		}
 		sid := *env.SessionID
-		if rlErr := engine.CheckSessionRateLimit(sid); rlErr != nil {
+		if rlErr := engine.CheckSessionRateLimit(coreID, sid); rlErr != nil {
 			writeReplyError(w, env.RequestID, &sid, rlErr)
 			return
 		}
@@ -479,13 +479,18 @@ func NewTrustedConsentHandler(engine *hub.Engine, auth AuthRegistry) http.Handle
 	}
 
 	checkTrustedAuth := func(r *http.Request) bool {
-		if secureTokenEquals(r.Header.Get("X-G2A-CSRF"), csrfToken) || secureTokenEquals(r.URL.Query().Get("csrf"), csrfToken) {
+		readOnly := r.Method == http.MethodGet || r.Method == http.MethodHead
+		if secureTokenEquals(r.Header.Get("X-G2A-CSRF"), csrfToken) ||
+			(readOnly && secureTokenEquals(r.URL.Query().Get("csrf"), csrfToken)) {
 			return true
 		}
 		if auth.ConsentToken == "" {
-			return true
+			return readOnly
 		}
-		return secureTokenEquals(extractStreamToken(r), auth.ConsentToken)
+		if readOnly {
+			return secureTokenEquals(extractStreamToken(r), auth.ConsentToken)
+		}
+		return secureTokenEquals(extractBearer(r), auth.ConsentToken)
 	}
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -595,9 +600,15 @@ func NewTrustedConsentHandler(engine *hub.Engine, auth AuthRegistry) http.Handle
 			Fingerprint string `json:"fingerprint"`
 			Approved    bool   `json:"approved"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		engine.OnTrustedConfirmationResult(body.SessionID, body.QueueID, body.QueueDigest, body.Fingerprint, body.Approved)
 		setSecurityHeaders(w)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeReplyError(w, "", nil, model.NewError(model.ErrInvalidRequest, 400, "Invalid queue confirmation body"))
+			return
+		}
+		if gErr := engine.OnTrustedConfirmationResult(body.SessionID, body.QueueID, body.QueueDigest, body.Fingerprint, body.Approved); gErr != nil {
+			writeReplyError(w, "", nil, gErr)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
@@ -612,7 +623,10 @@ func NewTrustedConsentHandler(engine *hub.Engine, auth AuthRegistry) http.Handle
 			Approved  bool   `json:"approved"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		engine.OnTrustedResumeDecision(body.SessionID, body.Approved)
+		if gErr := engine.OnTrustedResumeDecision(body.SessionID, body.Approved); gErr != nil {
+			writeReplyError(w, "", nil, gErr)
+			return
+		}
 		setSecurityHeaders(w)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
@@ -706,7 +720,10 @@ func NewTrustedConsentHandler(engine *hub.Engine, auth AuthRegistry) http.Handle
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		setSecurityHeaders(w)
-		engine.RevokeAutoJoinScope(body.ScopeDigest, body.CloseMatchingSessions)
+		if gErr := engine.RevokeAutoJoinScope(body.ScopeDigest, body.CloseMatchingSessions); gErr != nil {
+			writeReplyError(w, "", nil, gErr)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
@@ -730,7 +747,7 @@ func NewTrustedConsentHandler(engine *hub.Engine, auth AuthRegistry) http.Handle
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
 
-	return withLoopbackHostGuard(mux)
+	return withLoopbackHostGuard(withTrustedRequestGuard(mux))
 }
 
 func secureTokenEquals(a, b string) bool {

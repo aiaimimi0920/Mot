@@ -10,6 +10,7 @@ import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from .jcs import StrictJSONError, parse_strict_json
+from .execution_protocol import validate_execute_envelope, validate_execute_payload
 from .origin_sdk import (
     G2A_WIRE_VERSION,
     ActiveMethodGrant,
@@ -73,6 +74,7 @@ class AsyncOriginSDK:
         self._async_handlers: Dict[str, Callable[..., Awaitable[EffectInvocationResult]]] = {}
         self._server: Optional[asyncio.AbstractServer] = None
         self._closed = False
+        self._execution_lock = asyncio.Lock()
 
     @property
     def slot_id(self) -> str:
@@ -247,15 +249,34 @@ class AsyncOriginSDK:
         return _decorator
 
     async def handle_origin_execute(self, req: OriginExecuteRequest) -> OriginExecuteReply:
+        async with self._execution_lock:
+            return await self._handle_origin_execute(req)
+
+    async def _handle_origin_execute(self, req: OriginExecuteRequest) -> OriginExecuteReply:
+        validate_execute_payload(vars(req))
+        if req.slot_id != self.slot_id:
+            raise G2AOriginError("permission_denied", 403, "Slot mismatch")
+        if req.epoch != self._core.current_epoch:
+            raise G2AOriginError("stale_context", 409, "Epoch mismatch")
         if req.kind == "cancel":
-            return await asyncio.to_thread(self._core.cancel_in_flight_step, req.execution_id)
+            try:
+                return await asyncio.to_thread(self._core.cancel_in_flight_step, req.execution_id)
+            except Exception as exc:
+                raise G2AOriginError("outcome_unknown", 504, "Cancellation outcome must be reconciled") from exc
         if req.kind == "deliver_chat":
+            if req.execution_id in self._core.execution_ledger:
+                return self._core.execution_ledger[req.execution_id]
             aud = str(req.args.get("audience", "player_only"))
             txt = str(req.args.get("text", ""))
-            cb_res = self._core.chat_ui_handler(aud, txt, True)
-            if inspect.isawaitable(cb_res):
-                await cb_res
-            return OriginExecuteReply(req.execution_id, "succeeded")
+            try:
+                cb_res = self._core.chat_ui_handler(aud, txt, True)
+                if inspect.isawaitable(cb_res):
+                    await cb_res
+                rep = OriginExecuteReply(req.execution_id, "succeeded")
+            except Exception as exc:
+                rep = OriginExecuteReply(req.execution_id, "failed", failure_reason=f"chat_handler_error:{type(exc).__name__}")
+            self._core._store_ledger_reply(rep)
+            return rep
 
         if req.execution_id in self._core.execution_ledger:
             return self._core.execution_ledger[req.execution_id]
@@ -274,20 +295,26 @@ class AsyncOriginSDK:
         self._core.metrics.steps_executed += 1
 
         async_fn = self._async_handlers.get(req.method_id)
-        if async_fn is not None:
-            outcome = await async_fn(req.actor, self._core.actors[req.actor], req.args, token)
-        else:
-            outcome = reg.effect_handler(req.actor, self._core.actors[req.actor], req.args, token)
+        try:
+            if async_fn is not None:
+                outcome = await async_fn(req.actor, self._core.actors[req.actor], req.args, token)
+            else:
+                outcome = reg.effect_handler(req.actor, self._core.actors[req.actor], req.args, token)
+        except asyncio.CancelledError:
+            self._core._store_ledger_reply(OriginExecuteReply(req.execution_id, "failed", failure_reason="handler_cancelled"))
+            raise
+        except Exception as exc:
+            outcome = ImmediateFailed(f"handler_error:{type(exc).__name__}")
 
         if isinstance(outcome, ImmediateSucceeded):
             rep = OriginExecuteReply(req.execution_id, "succeeded", effect_summary=outcome.effect_summary)
             self._core._store_ledger_reply(rep)
-            await self.flush_dirty_sync(False)
+            await self._sync_after_effect()
             return rep
         if isinstance(outcome, ImmediateFailed):
             rep = OriginExecuteReply(req.execution_id, "failed", failure_reason=outcome.reason)
             self._core._store_ledger_reply(rep)
-            await self.flush_dirty_sync(False)
+            await self._sync_after_effect()
             return rep
         if isinstance(outcome, StartedExecuting):
             self._core.in_flight_steps[req.execution_id] = outcome.cancel_fn
@@ -295,7 +322,15 @@ class AsyncOriginSDK:
             rep = OriginExecuteReply(req.execution_id, "executing")
             self._core._store_ledger_reply(rep)
             return rep
-        raise G2AOriginError("invalid_request", 400, "Invalid EffectInvocationResult")
+        rep = OriginExecuteReply(req.execution_id, "failed", failure_reason="invalid_effect_result")
+        self._core._store_ledger_reply(rep)
+        return rep
+
+    async def _sync_after_effect(self) -> None:
+        try:
+            await self.flush_dirty_sync(False)
+        except Exception as exc:
+            raise G2AOriginError("outcome_unknown", 504, "Effect completed but state sync failed; reconcile execution_id") from exc
 
     async def start_loopback_execute_listener(self, host: str = "127.0.0.1", port: int = 0) -> str:
         async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -314,7 +349,13 @@ class AsyncOriginSDK:
                             k, v = decoded.split(":", 1)
                             headers[k.strip().lower()] = v.strip()
                     want_close = headers.get("connection", "").lower() == "close"
-                    length = int(headers.get("content-length", "0"))
+                    try:
+                        length = int(headers.get("content-length", "0"))
+                        if length < 0 or length > 4 << 20:
+                            raise ValueError("Invalid body size")
+                    except ValueError:
+                        await _send_json(writer, 400, "", "not_accepted", None, {"code": "invalid_request", "http_status": 400, "message": "Invalid Content-Length"}, True)
+                        break
                     raw_body = await reader.readexactly(length) if length > 0 else b""
 
                     if self._core.shared_token:
@@ -326,18 +367,21 @@ class AsyncOriginSDK:
                                 break
                             continue
 
+                    req_id = ""
                     try:
                         env = parse_strict_json(raw_body)
-                        req_id = str(env.get("request_id", ""))
-                        if env.get("operation") != "origin.execute":
-                            raise G2AOriginError("invalid_request", 400, "Only origin.execute is accepted")
+                        if isinstance(env, dict) and isinstance(env.get("request_id"), str):
+                            req_id = env["request_id"]
+                        if req_line.split()[:2] != [b"POST", b"/g2a/v1/origin/execute"]:
+                            raise G2AOriginError("invalid_request", 400, "Expected POST /g2a/v1/origin/execute")
+                        validate_execute_envelope(env, G2A_WIRE_VERSION)
                         exec_req = OriginExecuteRequest.from_dict(env["payload"])
                         reply_obj = await self.handle_origin_execute(exec_req)
                         await _send_json(writer, 200, req_id, "accepted", reply_obj.to_dict(), None, want_close)
                     except StrictJSONError as jerr:
-                        await _send_json(writer, 400, "", "not_accepted", None, {"code": "invalid_request", "http_status": 400, "message": str(jerr)}, want_close)
+                        await _send_json(writer, 400, req_id, "not_accepted", None, {"code": "invalid_request", "http_status": 400, "message": str(jerr)}, want_close)
                     except G2AOriginError as gerr:
-                        await _send_json(writer, gerr.http_status, "", "not_accepted", None, {"code": gerr.code, "http_status": gerr.http_status, "message": gerr.message}, want_close)
+                        await _send_json(writer, gerr.http_status, req_id, "unknown" if gerr.code == "outcome_unknown" else "not_accepted", None, {"code": gerr.code, "http_status": gerr.http_status, "message": gerr.message}, want_close)
                     if want_close:
                         break
             except Exception:

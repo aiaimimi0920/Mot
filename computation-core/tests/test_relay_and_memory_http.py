@@ -50,6 +50,7 @@ class TestNatOutboundRelayAndMemoryHTTP(unittest.TestCase):
                 "-outbound-relay", relay_url,
                 "-hub-id", "home-pc-hub-7",
                 "-relay-token", "tun-secret-01",
+                "-core-tokens", "cloud-core-alpha=cloud-core-alpha",
                 "-print-ports-json",
             ],
             stdout=subprocess.PIPE,
@@ -57,7 +58,11 @@ class TestNatOutboundRelayAndMemoryHTTP(unittest.TestCase):
             text=True,
         )
         try:
-            info = json.loads(hub_proc.stdout.readline().strip())
+            startup_line = hub_proc.stdout.readline().strip()
+            if not startup_line:
+                startup_error = hub_proc.stderr.read() if hub_proc.stderr else ""
+                self.fail(f"Hub NAT startup failed: {startup_error}")
+            info = json.loads(startup_line)
             origin_url = f"http://{info['origin_addr']}"
 
             # Wait until home-pc-hub-7 outbound tunnel attaches to CloudRelayServer!

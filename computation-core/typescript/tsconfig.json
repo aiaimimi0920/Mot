@@ -5,7 +5,7 @@
     "moduleResolution": "bundler",
     "strict": true,
     "declaration": true,
-    "outDir": "./dist",
+    "outDir": "./esm",
     "rootDir": "./src",
     "lib": ["ES2022", "DOM"]
   },
