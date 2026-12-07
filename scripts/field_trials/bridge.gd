@@ -2,9 +2,17 @@ extends Node
 const Connection = preload("demo_game_connection.gd")
 var connection := Connection.new()
 var hall: Node
+var companion_line := Label.new()
 
 func start(host: Node) -> void:
 	hall = host
+	companion_line.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	companion_line.hide()
+	hall.add_child(companion_line)
+	connection.sdk.ai_chat_delivered.connect(func(audience, text):
+		if audience == "player_only":
+			companion_line.text = text
+			companion_line.show())
 	add_child(connection)
 	connection.state_changed.connect(func():
 		if connection.is_ready:
@@ -22,6 +30,7 @@ func active_methods() -> Array:
 		"readiness":"ready" if hall.world.status == "playing" else "staged"}]
 
 func changed() -> void:
+	companion_line.hide() # Advice from the previous board is no longer current.
 	connection.sdk.notify_module_changed("trial", true)
 
 func effect(_actor: String, _subject: Variant, args: Dictionary, execution_id: String) -> Dictionary:

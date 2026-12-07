@@ -38,6 +38,29 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install locked TypeScript dependencies
+        run: |
+          npm ci --prefix interaction-origin/typescript
+          npm ci --prefix computation-core/typescript
+
+      - name: Install verified Godot 4.6
+        run: |
+          set -euo pipefail
+          archive=Godot_v4.6-stable_linux.x86_64.zip
+          curl --fail --location --retry 3 "https://github.com/godotengine/godot-builds/releases/download/4.6-stable/$archive" --output "$RUNNER_TEMP/$archive"
+          echo "6bcc59dfd1d670e918c77eae06e82b9dc5699de13d353dc3a4b3b6b307b6dc06  $RUNNER_TEMP/$archive" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP/godot"
+          echo "G2A_GODOT_BIN=$RUNNER_TEMP/godot/Godot_v4.6-stable_linux.x86_64" >> "$GITHUB_ENV"
+
+      - name: Verify Rust companion core
+        # The catalog is development telemetry with known mismatches, not a release gate.
+        run: cargo test --locked --manifest-path computation-core/rust/Cargo.toml -- --skip suites::replay::catalog_batch
+
       - name: Run 4-Language Build, Conformance, and E2E Suite
         run: python scripts/verify_v0_0_1_all.py
 

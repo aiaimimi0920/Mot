@@ -70,7 +70,9 @@ func TestQueueTerminalPersistenceFailureIsNotSuccess(t *testing.T) {
 				t.Fatalf("effect already dispatched: need outcome_unknown, got receipt=%+v error=%v", rec, gErr)
 			}
 			queried, gErr := eng.HandleQueueQuery("core-queue", sid, q.QueueID)
-			if gErr != nil || queried.QueueID != q.QueueID || queried.QueueState != "running" {
+			if state == "succeeded" && gErr != nil && gErr.Code == model.ErrOutcomeUnknown && gErr.HTTPStatus == 504 {
+				// This query attempted a ledger-only reconciliation, but storage is still blocked.
+			} else if gErr != nil || queried.QueueID != q.QueueID || queried.QueueState != "running" {
 				t.Fatalf("failed durable terminal transition must not report completion: %+v %v", queried, gErr)
 			}
 			if len(origin.calls) != 1 {

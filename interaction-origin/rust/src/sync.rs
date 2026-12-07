@@ -1,17 +1,36 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Needed {
+    Delta,
+    Full,
+    Register,
+}
+
 impl OriginSdk {
     // The caller owns sync_gate. Never hold state while invoking host code or IO.
     pub(crate) fn flush_sync_locked(&self, full: bool, significant: bool) -> Result<bool, String> {
-        let modules = {
+        let (modules, full, registration) = {
             let st = self.state.lock().unwrap();
             if !full && !st.sync_enabled && st.pending_settled.is_empty() {
                 return Ok(false);
             }
-            st.modules.clone()
+            (
+                st.modules.clone(),
+                full || st.sync_needed != Needed::Delta,
+                if st.sync_needed == Needed::Register {
+                    st.last_cap_payload.clone()
+                } else {
+                    None
+                },
+            )
         };
+        if let Some(cap) = registration {
+            (self.transport)("origin.capabilities", &cap)?;
+            self.state.lock().unwrap().sync_needed = Needed::Full;
+        }
         let (brief, grants) = collect_view(&modules);
-        let (frame, rev, digest, methods, settled_count, capability) = {
+        let (frame, rev, digest, methods, settled_count) = {
             let mut st = self.state.lock().unwrap();
             let ext = build_ext_json(&st.extensions_data);
             let digest = digest_sha256("g2a.brief.v1", &build_digest_target(&st, &brief, &ext))?;
@@ -77,17 +96,24 @@ impl OriginSdk {
                 digest,
                 methods,
                 settled_count,
-                st.last_cap_payload.clone(),
             )
         };
         // Fail before handing an invalid body to even an infallible custom transport.
         canonicalize_utf8(&frame)?;
         if let Err(error) = (self.transport)("origin.sync", &frame) {
-            if !full && (error.contains("stale_context") || error.contains("not_found")) {
-                if let Some(capability) = capability {
-                    (self.transport)("origin.capabilities", &capability)?;
-                }
+            let mut st = self.state.lock().unwrap();
+            st.metrics.frames_rejected += 1;
+            if !full
+                && ["stale_context", "HTTP 409", "not_found"]
+                    .iter()
+                    .any(|marker| error.contains(marker))
+            {
+                st.sync_needed = Needed::Register;
+                drop(st);
                 return self.flush_sync_locked(true, true);
+            }
+            if full {
+                st.sync_needed = Needed::Full;
             }
             return Err(error);
         }
@@ -97,6 +123,7 @@ impl OriginSdk {
         st.last_sent_methods = methods;
         st.pending_settled.drain(..settled_count);
         st.metrics.frames_synced += 1;
+        st.sync_needed = Needed::Delta;
         Ok(true)
     }
 }

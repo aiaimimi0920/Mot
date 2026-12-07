@@ -18,6 +18,8 @@ use state_view::*;
 mod execution;
 #[cfg(test)]
 mod regression_tests;
+#[cfg(test)]
+mod resync_tests;
 mod sync;
 pub use execution::OriginExecuteError;
 
@@ -144,6 +146,7 @@ struct InnerState {
     last_sent_methods: BTreeMap<(String, String), String>,
     last_brief_digest: String,
     last_cap_payload: Option<JsonValue>,
+    sync_needed: sync::Needed,
     last_sync_error: Option<String>,
     visual_ref: Option<JsonObject>,
     audio_ref: Option<JsonObject>,
@@ -154,6 +157,7 @@ struct InnerState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OriginMetrics {
     pub frames_synced: u64,
+    pub frames_rejected: u64,
     pub zero_change_skips: u64,
     pub steps_executed: u64,
     pub steps_settled_batch: u64,
@@ -227,6 +231,7 @@ impl OriginSdk {
                 last_sent_methods: BTreeMap::new(),
                 last_brief_digest: String::new(),
                 last_cap_payload: None,
+                sync_needed: sync::Needed::Delta,
                 last_sync_error: None,
                 visual_ref: None,
                 audio_ref: None,
@@ -440,8 +445,11 @@ impl OriginSdk {
             let payload = JsonValue::Object(o);
             payload
         };
-        (self.transport)("origin.capabilities", &cap_payload)?;
-        self.state.lock().unwrap().last_cap_payload = Some(cap_payload);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.last_cap_payload = Some(cap_payload);
+            st.sync_needed = sync::Needed::Register;
+        }
         self.flush_sync_locked(true, true).map(|_| ())
     }
 
@@ -575,6 +583,9 @@ impl OriginSdk {
             let mut st = self.state.lock().unwrap();
             st.current_epoch = st.current_epoch.checked_add(1).ok_or("epoch_overflow")?;
             st.current_rev = 0;
+            if st.sync_needed != sync::Needed::Register {
+                st.sync_needed = sync::Needed::Full;
+            }
             st.last_sent_methods.clear();
             drain_all_in_flight(&mut st, "epoch_advanced")
         };

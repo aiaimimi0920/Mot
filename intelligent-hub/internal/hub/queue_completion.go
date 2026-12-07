@@ -45,7 +45,10 @@ func (e *Engine) finalizeCompletedQueue(sessionID, queueID string) (model.QueueR
 		d.PruneTerminalQueues()
 		return e.toReceiptInTx(d, sess, rec), nil
 	})
-	return receipt, terminalPersistenceError(gErr)
+	if gErr != nil && gErr.Code == model.ErrUnavailable {
+		return model.QueueReceipt{}, completionUnknown(queueID)
+	}
+	return receipt, gErr
 }
 
 func terminalPersistenceError(gErr *model.G2AError) *model.G2AError {

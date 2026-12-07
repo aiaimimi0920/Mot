@@ -1238,8 +1238,12 @@ func (e *Engine) HandleSessionHeartbeat(callerCoreID, sessionID string) (model.H
 		if !sess.PlayerOnline || sess.State == "closed" {
 			return zero, model.NewError(model.ErrRevoked, 403, "Player offline or session closed")
 		}
-		sess.LeaseDeadlineMs = e.cfg.ClockNowMs() + e.cfg.LeaseTTLMs
-		return model.HeartbeatReply{LeaseDeadlineMs: sess.LeaseDeadlineMs}, nil
+		now := e.cfg.ClockNowMs()
+		if sess.SessionID != sessionID || !readyGrant(sess, d.Slots[sess.Scope.SlotID], callerCoreID, now) {
+			return zero, model.NewError(model.ErrPermissionDenied, 403, "Session is not ready")
+		}
+		sess.LeaseDeadlineMs = now + e.cfg.LeaseTTLMs
+		return model.HeartbeatReply{LeaseDeadlineMs: sess.LeaseDeadlineMs, State: "active", Ready: true, ScopeDigest: sess.ScopeDigest}, nil
 	})
 }
 
@@ -1420,8 +1424,8 @@ func (e *Engine) HandleQueueSubmit(callerCoreID, sessionID string, q model.Metho
 		if sErr != nil {
 			return zd, sErr
 		}
-		if !sess.PlayerOnline || sess.State != "active" {
-			return zd, model.NewError(model.ErrPermissionDenied, 403, "Session inactive, paused, or player offline")
+		if sess.SessionID != sessionID || !readyGrant(sess, d.Slots[sess.Scope.SlotID], callerCoreID, e.cfg.ClockNowMs()) {
+			return zd, model.NewError(model.ErrPermissionDenied, 403, "Session is not ready")
 		}
 		// A previously accepted queue is a receipt read, not new work. Keep
 		// caller/lifecycle checks, but do not reapply current cap or revision.
@@ -1429,6 +1433,9 @@ func (e *Engine) HandleQueueSubmit(callerCoreID, sessionID string, q model.Metho
 		if existing, exists := d.Queues[qKey]; exists {
 			if existing.QueueDigest != queueDigest {
 				return zd, model.NewError(model.ErrConflict, 409, "queue_id reused with different steps or arguments")
+			}
+			if completionPending(existing) {
+				return zd, completionUnknown(q.QueueID)
 			}
 			if existing.State != "awaiting_confirmation" {
 				return submitDecision{
@@ -1864,7 +1871,8 @@ func (e *Engine) HandleQueueCancel(callerCoreID, sessionID, queueID string) (mod
 }
 
 func (e *Engine) HandleQueueQuery(callerCoreID, sessionID, queueID string) (model.QueueReceipt, *model.G2AError) {
-	return store.ReadOnly(e.persistence, func(d *store.HubStoreData) (model.QueueReceipt, *model.G2AError) {
+	var pending bool
+	receipt, err := store.ReadOnly(e.persistence, func(d *store.HubStoreData) (model.QueueReceipt, *model.G2AError) {
 		var zero model.QueueReceipt
 		sess, err := d.GetSessionForCaller(sessionID, callerCoreID)
 		if err != nil {
@@ -1874,8 +1882,16 @@ func (e *Engine) HandleQueueQuery(callerCoreID, sessionID, queueID string) (mode
 		if !ok {
 			return zero, model.NewError(model.ErrNotFound, 404, "Unknown queue_id")
 		}
+		pending = completionPending(rec)
+		if pending {
+			return zero, nil
+		}
 		return e.toReceiptInTx(d, sess, rec), nil
 	})
+	if err == nil && pending {
+		return e.reconcileCompletedQueue(callerCoreID, sessionID, queueID)
+	}
+	return receipt, err
 }
 
 // --- Trusted Player Governance, Policy Overrides, Lease Reaper & Dashboard Status ---

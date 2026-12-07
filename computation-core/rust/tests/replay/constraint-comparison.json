@@ -1,0 +1,54 @@
+{
+    "schema":  "mot.catalog.comparison.v1",
+    "scope":  "92 fixed catalog cases; checkpoint counts exclude 7 programmatic cases",
+    "runs":  [
+                 {
+                     "report":  "target/scenario-replay-367644cd40980fbd7becdfea71a19b1d.json",
+                     "run":  92,
+                     "passed":  39,
+                     "failed":  53,
+                     "matched_choice":  122,
+                     "matched_playing_abstention":  1,
+                     "terminal_silence":  33,
+                     "unexpected_abstention":  0,
+                     "other_mismatch":  58
+                 },
+                 {
+                     "report":  "target/scenario-replay-2c85975624bbc577055a008e6d95ec7b.json",
+                     "run":  92,
+                     "passed":  49,
+                     "failed":  43,
+                     "matched_choice":  132,
+                     "matched_playing_abstention":  3,
+                     "terminal_silence":  33,
+                     "unexpected_abstention":  0,
+                     "other_mismatch":  46
+                 }
+             ],
+    "newly_passing":  [
+                          "02-03",
+                          "02-05",
+                          "04-07",
+                          "04-10",
+                          "07-06",
+                          "08-01",
+                          "08-04",
+                          "08-05",
+                          "08-08",
+                          "10-02"
+                      ],
+    "fixtures_sha256":  {
+                            "public-frames":  "988C2C9C0DC08E53DB5CAB857CE6AE5454097BC1B829D08D6680856B3C995AFC",
+                            "mechanisms":  "FE37838D633038D24EB11F70BEB04F857004FD9101B4375E2A9B04931BD98F6B",
+                            "remaining":  "2E5F92F675A9EB43AF12483780EFC8B445DBDAA70CBBC6F7DFF4C4ACD8AFC1B4",
+                            "alternate-frames":  "0973796E803C92E07FB28F2943468C3027EFDF0CF717275F498B62301B794E64"
+                        },
+    "supplement":  {
+                       "engine":  "4.6.stable.custom_build.a8cacb6f2",
+                       "exit":  0,
+                       "levels":  8,
+                       "traces":  32,
+                       "public_frames":  153,
+                       "agent_decisions_tested":  false
+                   }
+}

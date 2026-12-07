@@ -274,7 +274,10 @@ type ResumeReply struct {
 }
 
 type HeartbeatReply struct {
-	LeaseDeadlineMs int64 `json:"lease_deadline_ms"`
+	LeaseDeadlineMs int64  `json:"lease_deadline_ms"`
+	State           string `json:"state"`
+	Ready           bool   `json:"ready"`
+	ScopeDigest     string `json:"scope_digest"`
 }
 
 type ChatMessage struct {
