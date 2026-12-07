@@ -690,10 +690,10 @@ impl OriginHostBuilder {
 
         if self.use_outbound_pull {
             let stream = OutboundExecuteStreamClient::start(Arc::clone(&sdk), &resolved, &slot_copy, &self.shared_token)?;
-            sdk.publish_capabilities_and_baseline(crate::SlotPublishOptions {
+            sdk.try_publish_capabilities_and_baseline(crate::SlotPublishOptions {
                 origin_execute_url: PULL_EXECUTE_SENTINEL.to_owned(),
                 ..Default::default()
-            });
+            })?;
             Ok(RunningOriginHost {
                 sdk,
                 _listener: None,
@@ -702,10 +702,10 @@ impl OriginHostBuilder {
         } else {
             let listener = LoopbackExecuteListener::start(Arc::clone(&sdk), 0, &self.shared_token)?;
             let exec_url = listener.execute_url().to_owned();
-            sdk.publish_capabilities_and_baseline(crate::SlotPublishOptions {
+            sdk.try_publish_capabilities_and_baseline(crate::SlotPublishOptions {
                 origin_execute_url: exec_url,
                 ..Default::default()
-            });
+            })?;
             Ok(RunningOriginHost {
                 sdk,
                 _listener: Some(listener),

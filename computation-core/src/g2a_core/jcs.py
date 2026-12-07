@@ -4,6 +4,7 @@ import hashlib
 import json
 from json.encoder import encode_basestring as _c_encode_jcs_string
 import math
+from decimal import Decimal
 from typing import Any, List, Tuple
 
 from .schemas import G2AError
@@ -23,21 +24,31 @@ def _no_duplicate_object_pairs(pairs: List[Tuple[str, Any]]) -> dict:
 
 
 def parse_strict_json(raw: str | bytes) -> Any:
-    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
     try:
-        return json.loads(
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+        value = json.loads(
             text,
             object_pairs_hook=_no_duplicate_object_pairs,
             parse_constant=_reject_constant,
         )
+        validate_strict_json_value(value)
+        return value
     except G2AError:
         raise
     except Exception as exc:
         raise G2AError("invalid_request", 400, f"Invalid RFC 8259 JSON: {exc}") from exc
 
 
-def validate_strict_json_value(val: Any) -> None:
-    if val is None or isinstance(val, (bool, str, int)):
+def validate_strict_json_value(val: Any, _depth: int = 0) -> None:
+    if _depth > 64:
+        raise G2AError("invalid_request", 400, "JSON nesting depth exceeds 64")
+    if isinstance(val, str):
+        try:
+            val.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise G2AError("invalid_request", 400, "Lone UTF-16 surrogate forbidden in I-JSON") from exc
+        return
+    if val is None or isinstance(val, (bool, int)):
         return
     if isinstance(val, float):
         if math.isnan(val) or math.isinf(val):
@@ -47,11 +58,12 @@ def validate_strict_json_value(val: Any) -> None:
         for k, child in val.items():
             if not isinstance(k, str):
                 raise G2AError("invalid_request", 400, "JSON object keys must be strings")
-            validate_strict_json_value(child)
+            validate_strict_json_value(k, _depth + 1)
+            validate_strict_json_value(child, _depth + 1)
         return
     if isinstance(val, (list, tuple)):
         for item in val:
-            validate_strict_json_value(item)
+            validate_strict_json_value(item, _depth + 1)
         return
     raise G2AError("invalid_request", 400, f"Unsupported JSON value type: {type(val).__name__}")
 
@@ -74,8 +86,9 @@ def _format_jcs_float(f: float) -> str:
             if "." in s:
                 s = s.rstrip("0").rstrip(".")
             return s
-        s_fixed = f"{f:.16f}".rstrip("0").rstrip(".")
-        return s_fixed
+        # Expand the shortest round-trippable decimal, not a fixed precision
+        # binary-float rendering (which loses digits around the 1e-6 boundary).
+        return format(Decimal(s), "f")
     s = repr(f).lower()
     if "e" in s:
         mant, exp_str = s.split("e", 1)

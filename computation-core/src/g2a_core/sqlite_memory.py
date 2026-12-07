@@ -227,7 +227,9 @@ class SQLiteCompanionStore:
 
     def autonomous_compact(self, player_id: str, summary_record: MemoryRecord) -> None:
         """Deletes only unpinned, non-player-edited records before storing the compacted summary."""
-        with self._lock:
+        with self._lock, self._conn:
+            if self.is_record_protected(player_id, summary_record.memory_id):
+                raise ValueError("Compaction summary must not overwrite a protected memory")
             self._conn.execute(
                 """
                 DELETE FROM memory_records
@@ -235,7 +237,8 @@ class SQLiteCompanionStore:
                 """,
                 (player_id,),
             )
-            self._conn.commit()
+            # upsert commits only after its INSERT succeeds; the outer
+            # transaction rolls back the DELETE if serialization/INSERT fails.
             self.upsert_player_record(player_id, summary_record)
 
     def recall_safe(self, player_id: str, guard: SpoilerGuard) -> List[MemoryRecord]:

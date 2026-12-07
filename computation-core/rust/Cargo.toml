@@ -1,0 +1,64 @@
+[package]
+name = "g2a-companion-core"
+version = "0.1.0"
+edition = "2021"
+default-run = "mot-companiond"
+license = "Apache-2.0"
+
+[[bin]]
+name = "mot-companiond"
+path = "src/main.rs"
+
+[dependencies]
+g2a-origin = { path = "../../interaction-origin/rust" }
+rusqlite = { version = "=0.32.1", features = ["bundled"] }
+serde_json = "1"
+ureq = { version = "=2.12.1", default-features = false }
+getrandom = "0.2"
+
+# Keep the SHA-pinned first candidate and its live regressions runnable.
+[profile.companion]
+inherits = "dev"
+
+[profile.player-hint]
+inherits = "dev"
+
+[profile.scene-recall]
+inherits = "dev"
+
+[profile.grant-check]
+inherits = "dev"
+
+[profile.next-step]
+inherits = "dev"
+
+[profile.presence]
+inherits = "dev"
+
+[profile.catalog]
+inherits = "dev"
+
+# Independent executable; leave all previously accepted binaries in place.
+[profile.teammate]
+inherits = "dev"
+
+[profile.chest-service]
+inherits = "dev"
+
+[profile.chest-panel]
+inherits = "dev"
+
+[profile.field-pace]
+inherits = "dev"
+
+[profile.ten-local]
+inherits = "dev"
+
+[profile.arch-local]
+inherits = "dev"
+
+[profile.recipe-local]
+inherits = "dev"
+
+[profile.exchange-local]
+inherits = "dev"

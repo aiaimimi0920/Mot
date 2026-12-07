@@ -5,7 +5,10 @@
 
 pub mod jcs;
 pub mod sha256;
+mod sync;
 pub mod transport;
+#[cfg(test)]
+mod resync_tests;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
@@ -570,6 +573,7 @@ struct InnerState {
     current_epoch: i64,
     current_rev: i64,
     sync_enabled: bool,
+    sync_needed: sync::Needed,
     capabilities: BTreeMap<String, RegCap>,
     actors: BTreeMap<String, bool>,
     modules: BTreeMap<String, StateModule>,
@@ -590,6 +594,7 @@ struct InnerState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OriginMetrics {
     pub frames_synced: u64,
+    pub frames_rejected: u64,
     pub zero_change_skips: u64,
     pub steps_executed: u64,
     pub steps_settled_batch: u64,
@@ -605,6 +610,7 @@ pub struct OriginSdk {
     transport: FallibleTransportFn,
     chat_handler: Option<Box<dyn Fn(&str, &str) + Send + Sync + 'static>>,
     state: Mutex<InnerState>,
+    send_lock: Mutex<()>,
 }
 
 impl OriginSdk {
@@ -645,10 +651,12 @@ impl OriginSdk {
             faction_id: faction_id.into(),
             transport,
             chat_handler: None,
+            send_lock: Mutex::new(()),
             state: Mutex::new(InnerState {
                 current_epoch: 1,
                 current_rev: 0,
                 sync_enabled: true,
+                sync_needed: sync::Needed::Delta,
                 capabilities: BTreeMap::new(),
                 actors: BTreeMap::new(),
                 modules: BTreeMap::new(),
@@ -774,8 +782,13 @@ impl OriginSdk {
     }
 
     pub fn publish_capabilities_and_baseline(&self, opts: SlotPublishOptions) {
-        let cap_payload = {
-            let st = self.state.lock().unwrap();
+        let _ = self.try_publish_capabilities_and_baseline(opts);
+    }
+
+    pub fn try_publish_capabilities_and_baseline(&self, opts: SlotPublishOptions) -> Result<(), String> {
+        let _sender = self.send_lock.lock().unwrap();
+        {
+            let mut st = self.state.lock().unwrap();
             let defs: JsonArray = st.capabilities.values().map(|r| r.def.to_json()).collect();
             let cap_digest = digest_sha256("g2a.cap.v1", &JsonValue::Array(defs.clone()))
                 .expect("Capability JCS digest failed");
@@ -810,146 +823,10 @@ impl OriginSdk {
             if !self.faction_id.is_empty() {
                 o.insert("faction_id".to_owned(), JsonValue::from(self.faction_id.as_str()));
             }
-            let payload = JsonValue::Object(o);
-            drop(st);
-            self.state.lock().unwrap().last_cap_payload = Some(payload.clone());
-            payload
-        };
-        let _ = (self.transport)("origin.capabilities", &cap_payload);
-        self.flush_full_sync();
-    }
-
-    pub fn flush_dirty_sync(&self, significant_event: bool) -> bool {
-        let maybe_prep = {
-            let mut st = self.state.lock().unwrap();
-            if !st.sync_enabled && st.pending_settled.is_empty() {
-                return false;
-            }
-            let (brief, grants) = collect_view(&st);
-            let ext_json = build_ext_json(&st.extensions_data);
-            let digest_target = build_digest_target(&st, &brief, &ext_json);
-            let brief_digest = digest_sha256("g2a.brief.v1", &digest_target).unwrap_or_default();
-
-            let mut cur_canon = BTreeMap::new();
-            let mut upserted = JsonArray::new();
-            let mut removed = JsonArray::new();
-            for (key, g) in &grants {
-                let g_val = g.to_json();
-                let canon = canonicalize_utf8(&g_val).unwrap_or_default();
-                if st.last_sent_methods.get(key) != Some(&canon) {
-                    upserted.push(g_val);
-                }
-                cur_canon.insert(key.clone(), canon);
-            }
-            for old_key in st.last_sent_methods.keys() {
-                if !cur_canon.contains_key(old_key) {
-                    let mut rem = JsonObject::new();
-                    rem.insert("method_id".to_owned(), JsonValue::from(old_key.0.as_str()));
-                    rem.insert("actor".to_owned(), JsonValue::from(old_key.1.as_str()));
-                    removed.push(JsonValue::Object(rem));
-                }
-            }
-            let settled_backup: Vec<OriginExecuteReply> = st.pending_settled.drain(..).collect();
-            let settled: JsonArray = settled_backup.iter().map(|r| r.to_json()).collect();
-
-            if brief_digest == st.last_brief_digest
-                && upserted.is_empty()
-                && removed.is_empty()
-                && settled.is_empty()
-            {
-                st.metrics.zero_change_skips += 1;
-                return false;
-            }
-
-            let prev_rev = st.current_rev;
-            let prev_digest = st.last_brief_digest.clone();
-            let prev_methods = st.last_sent_methods.clone();
-            st.current_rev += 1;
-            st.metrics.frames_synced += 1;
-            st.last_brief_digest = brief_digest;
-            st.last_sent_methods = cur_canon;
-
-            let mut frame = JsonObject::new();
-            frame.insert("slot_id".to_owned(), JsonValue::from(self.slot_id.as_str()));
-            frame.insert("epoch".to_owned(), JsonValue::from(st.current_epoch));
-            frame.insert("rev".to_owned(), JsonValue::from(st.current_rev));
-            frame.insert("base_rev".to_owned(), JsonValue::from(prev_rev));
-            frame.insert("mode".to_owned(), JsonValue::from("delta"));
-            frame.insert("significant_event".to_owned(), JsonValue::from(significant_event));
-            frame.insert("state_brief".to_owned(), JsonValue::Object(brief));
-            frame.insert("upserted_methods".to_owned(), JsonValue::Array(upserted));
-            frame.insert("removed_methods".to_owned(), JsonValue::Array(removed));
-            frame.insert("settled_executions".to_owned(), JsonValue::Array(settled));
-            append_optional_sync_fields(&st, &mut frame, ext_json);
-            Some((
-                JsonValue::Object(frame),
-                settled_backup,
-                prev_rev,
-                prev_digest,
-                prev_methods,
-                st.last_cap_payload.clone(),
-            ))
-        };
-        if let Some((frame, mut settled_backup, prev_rev, prev_digest, prev_methods, maybe_cap)) = maybe_prep {
-            if let Err(err) = (self.transport)("origin.sync", &frame) {
-                {
-                    let mut st = self.state.lock().unwrap();
-                    if !settled_backup.is_empty() {
-                        settled_backup.append(&mut st.pending_settled);
-                        st.pending_settled = settled_backup;
-                    }
-                    st.current_rev = prev_rev;
-                    st.last_brief_digest = prev_digest;
-                    st.last_sent_methods = prev_methods;
-                }
-                if err.contains("stale_context") || err.contains("HTTP 409") || err.contains("not_found") {
-                    if let Some(cap_pl) = maybe_cap {
-                        let _ = (self.transport)("origin.capabilities", &cap_pl);
-                    }
-                    self.flush_full_sync();
-                    return true;
-                }
-                return false;
-            }
-            true
-        } else {
-            false
+            st.last_cap_payload = Some(JsonValue::Object(o));
+            st.sync_needed = sync::Needed::Register;
         }
-    }
-
-    pub fn flush_full_sync(&self) {
-        let frame = {
-            let mut st = self.state.lock().unwrap();
-            let (brief, grants) = collect_view(&st);
-            let ext_json = build_ext_json(&st.extensions_data);
-            let digest_target = build_digest_target(&st, &brief, &ext_json);
-            st.current_rev += 1;
-            st.metrics.frames_synced += 1;
-            st.last_brief_digest = digest_sha256("g2a.brief.v1", &digest_target).unwrap_or_default();
-            st.last_sent_methods.clear();
-            let mut upserted = JsonArray::new();
-            for (key, g) in &grants {
-                let g_val = g.to_json();
-                st.last_sent_methods
-                    .insert(key.clone(), canonicalize_utf8(&g_val).unwrap_or_default());
-                upserted.push(g_val);
-            }
-            let settled: JsonArray = st.pending_settled.drain(..).map(|r| r.to_json()).collect();
-
-            let mut frame = JsonObject::new();
-            frame.insert("slot_id".to_owned(), JsonValue::from(self.slot_id.as_str()));
-            frame.insert("epoch".to_owned(), JsonValue::from(st.current_epoch));
-            frame.insert("rev".to_owned(), JsonValue::from(st.current_rev));
-            frame.insert("mode".to_owned(), JsonValue::from("full"));
-            frame.insert("significant_event".to_owned(), JsonValue::from(true));
-            frame.insert("state_brief".to_owned(), JsonValue::Object(brief));
-            frame.insert("upserted_methods".to_owned(), JsonValue::Array(upserted));
-            frame.insert("removed_methods".to_owned(), JsonValue::Array(JsonArray::new()));
-            frame.insert("settled_executions".to_owned(), JsonValue::Array(settled));
-            append_optional_sync_fields(&st, &mut frame, ext_json);
-            JsonValue::Object(frame)
-        };
-        let _ = (self.transport)("origin.sync", &frame);
+        self.sync_locked(true, true).map(|_| ())
     }
 
     pub fn handle_origin_execute(&self, req: &OriginExecuteRequest) -> OriginExecuteReply {
@@ -1144,9 +1021,13 @@ impl OriginSdk {
 
     pub fn advance_epoch(&self) {
         let callbacks = {
+            let _sender = self.send_lock.lock().unwrap();
             let mut st = self.state.lock().unwrap();
             st.current_epoch += 1;
             st.current_rev = 0;
+            if st.sync_needed != sync::Needed::Register {
+                st.sync_needed = sync::Needed::Full;
+            }
             st.last_sent_methods.clear();
             drain_all_in_flight(&mut st, "epoch_advanced")
         };

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,16 @@ def _wait(pred, timeout_sec: float = 5.0) -> bool:
             return True
         time.sleep(0.04)
     return pred()
+
+
+def _read_dashboard_csrf(opener: urllib.request.OpenerDirector, consent_url: str) -> str:
+    """Read the nonce served to this demo's local trusted dashboard."""
+    with opener.open(f"{consent_url.rstrip('/')}/", timeout=3.0) as response:
+        page = response.read().decode("utf-8")
+    match = re.search(r'\bconst CSRF = "([0-9a-f]{32})";', page)
+    if match is None:
+        raise RuntimeError("Trusted dashboard did not provide its CSRF token")
+    return match.group(1)
 
 
 def run_three_tier_demo_workbench(genre: str = "all") -> Dict[str, str]:
@@ -85,6 +96,7 @@ def run_three_tier_demo_workbench(genre: str = "all") -> Dict[str, str]:
             manifest = discover_local_hub_manifest(runtime_file=runtime_path)
             consent_url = manifest["dashboard_url"].rstrip("/")
             no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            consent_csrf = _read_dashboard_csrf(no_proxy, consent_url)
 
             for g in genres:
                 store = SQLiteCompanionStore(db_path)
@@ -138,7 +150,7 @@ def run_three_tier_demo_workbench(genre: str = "all") -> Dict[str, str]:
                                 "approved": True,
                             }).encode("utf-8"),
                             method="POST",
-                            headers={"Content-Type": "application/json"},
+                            headers={"Content-Type": "application/json", "X-G2A-CSRF": consent_csrf},
                         )
                         with no_proxy.open(req, timeout=3.0):
                             pass

@@ -11,6 +11,7 @@ from .core_sdk import CoreSDK
 from .llm_planner import OpenAICompatibleLLMPlanner
 from .memory import MemoryBundleV1, MemoryRecord, MemoryService
 from .schemas import CapabilityEntry, PlanDecision, ProjectedContext, QueueStep
+from .sokoban_planner import plan_sokoban
 from .sqlite_memory import SQLiteCompanionStore
 
 
@@ -23,6 +24,9 @@ class HeuristicReferencePlanner:
         context: ProjectedContext,
         recalled_memories: List[MemoryRecord],
     ) -> PlanDecision:
+        sokoban = plan_sokoban(capabilities, context)
+        if sokoban is not None:
+            return sokoban
         grants_by_id = {(g.method_id, g.actor): g for g in context.active_methods}
         cmd = (context.player_command or "").lower()
 
@@ -234,6 +238,8 @@ def main() -> None:
     memsrv_p.add_argument("--ceiling", default="same_game_companion")
     memsrv_p.add_argument("--host", default="127.0.0.1")
     memsrv_p.add_argument("--port", type=int, default=19290)
+    memsrv_p.add_argument("--player", required=True, help="Authenticated memory owner")
+    memsrv_p.add_argument("--player-token", required=True, help="Bearer token mapped to --player")
 
     mcp_p = sub.add_parser("serve-mcp", help="Expose a G2A slot as a Model Context Protocol (MCP) JSON-RPC 2.0 server")
     mcp_p.add_argument("--hub", default="auto", help="Hub Core URL or 'auto' for hub.runtime.json")
@@ -277,7 +283,10 @@ def main() -> None:
         from .memory_server import MemoryHTTPServer
 
         store = SQLiteCompanionStore(args.db)
-        srv = MemoryHTTPServer(store=store, platform_ceiling=args.ceiling, host=args.host, port=args.port)
+        srv = MemoryHTTPServer(
+            store=store, platform_ceiling=args.ceiling, host=args.host, port=args.port,
+            player_tokens={args.player_token: args.player},
+        )
         url = srv.start()
         print(f"[G2A Memory HTTP Server V0.0.1] Listening on {url}")
         try:

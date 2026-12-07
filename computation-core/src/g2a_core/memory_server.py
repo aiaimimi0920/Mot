@@ -12,8 +12,12 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import quote, unquote, urlparse
 
 from .jcs import parse_strict_json
-from .memory import ImportReceiptV1, MemoryBundleV1, MemoryRecord, MemoryService
+from .memory import (
+    DISCLOSURE_ORDER, MAX_MEMORY_CONTENT_CHARS, VALID_EPISTEMIC_SOURCES,
+    ImportReceiptV1, MemoryBundleV1, MemoryRecord, MemoryService,
+)
 from .schemas import G2AError
+from .network import OutboundHTTPConnection
 from .sqlite_memory import SQLiteCompanionStore
 from .ssrf import validate_outbound_url_against_ssrf
 
@@ -51,7 +55,7 @@ class MemoryHTTPServer:
         self.service = MemoryService(store, platform_ceiling=platform_ceiling)
         self.host = host
         self.port = port
-        self.player_tokens = player_tokens or {}  # bearer_token -> verified_player_id
+        self.player_tokens = dict(player_tokens or {})  # bearer_token -> verified_player_id
         self._httpd: Optional[ThreadingHTTPServer] = None
 
     @property
@@ -66,6 +70,10 @@ class MemoryHTTPServer:
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def setup(self) -> None:
+                super().setup()
+                self.connection.settimeout(10.0)
+
             def log_message(self, fmt: str, *args: Any) -> None:
                 return
 
@@ -76,14 +84,15 @@ class MemoryHTTPServer:
                 tok = auth[7:].strip()
                 if not tok:
                     return None
-                if not srv_ref.player_tokens:
-                    return tok
                 for expected_tok, pid in srv_ref.player_tokens.items():
-                    if hmac.compare_digest(tok, expected_tok):
+                    if hmac.compare_digest(tok.encode("utf-8"), expected_tok.encode("utf-8")):
                         return pid
                 return None
 
             def _read_strict_body(self) -> Optional[Dict[str, Any]]:
+                if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+                    self._send_json(400, {"error": "invalid_content_length"})
+                    return None
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                 except ValueError:
@@ -134,8 +143,10 @@ class MemoryHTTPServer:
                 if clean_path == "/g2a/v1/memory/import":
                     try:
                         bundle = MemoryBundleV1.from_dict(body["bundle"])
-                        selected = body.get("selected_ids") or [r.memory_id for r in bundle.records]
-                        receipt = srv_ref.service.import_bundle(pid, bundle, list(selected))
+                        selected = body.get("selected_ids", [r.memory_id for r in bundle.records])
+                        if not isinstance(selected, list) or any(not isinstance(mid, str) for mid in selected):
+                            raise ValueError("selected_ids must be an array of strings")
+                        receipt = srv_ref.service.import_bundle(pid, bundle, selected)
                     except (KeyError, ValueError, TypeError) as exc:
                         self._send_json(400, {"error": "invalid_arguments", "message": str(exc)})
                         return
@@ -147,17 +158,17 @@ class MemoryHTTPServer:
                     return
 
                 if clean_path == "/g2a/v1/memory/records":
-                    if "content" not in body:
-                        self._send_json(400, {"error": "invalid_arguments", "message": "Missing content"})
+                    if not self._valid_record_fields(body, require_content=True):
+                        self._send_json(400, {"error": "invalid_arguments", "message": "Invalid memory record fields"})
                         return
                     mid = body.get("memory_id") or f"mem-{uuid.uuid4().hex[:8]}"
                     rec = MemoryRecord(
-                        memory_id=str(mid),
+                        memory_id=mid,
                         created_at_ms=int(time.time() * 1000),
-                        epistemic_source=str(body.get("epistemic_source", "player_stated")),
-                        pinned_by_player=bool(body.get("pinned_by_player", False)),
-                        max_disclosure_scope=str(body.get("max_disclosure_scope", "same_game_companion")),
-                        content=str(body["content"]),
+                        epistemic_source=body.get("epistemic_source", "player_stated"),
+                        pinned_by_player=body.get("pinned_by_player", False),
+                        max_disclosure_scope=body.get("max_disclosure_scope", "same_game_companion"),
+                        content=body["content"],
                         game_origin_id=body.get("game_origin_id"),
                         timeline_tag=body.get("timeline_tag"),
                     )
@@ -178,11 +189,14 @@ class MemoryHTTPServer:
                     body = self._read_strict_body()
                     if body is None:
                         return
+                    if not self._valid_record_fields(body):
+                        self._send_json(400, {"error": "invalid_arguments", "message": "Invalid memory record fields"})
+                        return
                     ok = False
                     if "content" in body:
-                        ok = srv_ref.store.edit_player_record(pid, mid, str(body["content"])) or ok
+                        ok = srv_ref.store.edit_player_record(pid, mid, body["content"]) or ok
                     if "pinned_by_player" in body:
-                        ok = srv_ref.store.set_pinned(pid, mid, bool(body["pinned_by_player"])) or ok
+                        ok = srv_ref.store.set_pinned(pid, mid, body["pinned_by_player"]) or ok
                     self._send_json(200 if ok else 404, {"updated": ok})
                     return
                 self._send_json(404, {"error": "not_found"})
@@ -200,9 +214,29 @@ class MemoryHTTPServer:
                     return
                 self._send_json(404, {"error": "not_found"})
 
+            @staticmethod
+            def _valid_record_fields(body: Dict[str, Any], require_content: bool = False) -> bool:
+                if require_content and "content" not in body:
+                    return False
+                for key in ("memory_id", "content", "game_origin_id", "timeline_tag"):
+                    if key in body and (not isinstance(body[key], str) or (key in ("memory_id", "content") and not body[key].strip())):
+                        return False
+                if "content" in body and len(body["content"]) > MAX_MEMORY_CONTENT_CHARS:
+                    return False
+                if "pinned_by_player" in body and not isinstance(body["pinned_by_player"], bool):
+                    return False
+                for key in ("epistemic_source", "max_disclosure_scope"):
+                    if key in body and not isinstance(body[key], str):
+                        return False
+                return (
+                    body.get("epistemic_source", "player_stated") in VALID_EPISTEMIC_SOURCES
+                    and body.get("max_disclosure_scope", "same_game_companion") in DISCLOSURE_ORDER
+                )
+
             def _send_json(self, status: int, obj: Any) -> None:
                 out = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-                want_close = self.headers.get("Connection", "").strip().lower() == "close"
+                want_close = status >= 400 or self.headers.get("Connection", "").strip().lower() == "close"
+                self.close_connection = want_close
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(out)))
@@ -276,20 +310,26 @@ class MemoryHTTPClient:
             headers["Content-Type"] = "application/json"
             headers["Content-Length"] = str(len(raw_body))
 
+        safe_query = method == "GET"
         with self._lock:
-            for attempt in range(2):
+            for attempt in range(2 if safe_query else 1):
                 if self._conn is None:
-                    if self._is_https:
-                        ctx = self.ssl_context or ssl.create_default_context()
-                        self._conn = http.client.HTTPSConnection(self._host, self._port, timeout=self.timeout_sec, context=ctx)
-                    else:
-                        self._conn = http.client.HTTPConnection(self._host, self._port, timeout=self.timeout_sec)
+                    self._conn = OutboundHTTPConnection(
+                        self.base_url,
+                        allow_loopback=self.allow_loopback,
+                        timeout=self.timeout_sec,
+                        ssl_context=self.ssl_context,
+                    )
+                request_started = False
                 try:
+                    if self._conn.sock is None:
+                        self._conn.connect()
+                    request_started = True
                     self._conn.request(method, full_path, body=raw_body, headers=headers)
                     resp = self._conn.getresponse()
                     raw_resp = resp.read()
                     parsed = parse_strict_json(raw_resp) if raw_resp else {}
-                    if resp.status >= 400:
+                    if not 200 <= resp.status < 300:
                         msg = str(parsed.get("message") or parsed.get("error") or f"HTTP {resp.status}")
                         code = "unauthenticated" if resp.status == 401 else "not_found" if resp.status == 404 else "invalid_request"
                         raise G2AError(code, resp.status, msg)
@@ -302,8 +342,11 @@ class MemoryHTTPClient:
                     except Exception:
                         pass
                     self._conn = None
-                    if attempt == 1:
-                        raise G2AError("unavailable", 503, f"Memory HTTP request failed: {exc}") from exc
+                    if safe_query and attempt == 0:
+                        continue
+                    if request_started and not safe_query:
+                        raise G2AError("outcome_unknown", 504, f"Memory response lost; request was not replayed: {exc}") from exc
+                    raise G2AError("unavailable", 503, f"Memory HTTP request failed: {exc}") from exc
         raise G2AError("unavailable", 503, "Unreachable")
 
     def export_bundle(self) -> MemoryBundleV1:
