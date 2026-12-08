@@ -9,11 +9,15 @@ license = "Apache-2.0"
 name = "mot-companiond"
 path = "src/main.rs"
 
+[[bin]]
+name = "mot-providerd"
+path = "src/provider_main.rs"
+
 [dependencies]
 g2a-origin = { path = "../../interaction-origin/rust" }
 rusqlite = { version = "=0.32.1", features = ["bundled"] }
 serde_json = "1"
-ureq = { version = "=2.12.1", default-features = false }
+ureq = { version = "=2.12.1", default-features = false, features = ["native-tls"] }
 getrandom = "0.2"
 
 # Keep the SHA-pinned first candidate and its live regressions runnable.

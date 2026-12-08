@@ -1,0 +1,23 @@
+; Engine configuration file.
+; Standalone Sokoban game integrated with G2A Origin Plugin (V0.0.1).
+
+config_version=5
+
+[application]
+
+config/name="Mot 推箱子 · 引擎插件与本地汇总终端联调"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.6")
+
+[display]
+
+window/size/viewport_width=1040
+window/size/viewport_height=680
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/g2a_origin/plugin.cfg")
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"

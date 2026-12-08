@@ -9,6 +9,7 @@ pub mod hub;
 mod learning;
 pub mod memory;
 pub mod mood;
+pub mod provider;
 mod presence;
 mod public_timing;
 mod sokoban;

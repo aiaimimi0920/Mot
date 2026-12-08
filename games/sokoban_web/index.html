@@ -1,0 +1,817 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Mot 推箱子 · G2A 引擎插件与本地汇总终端实机联调</title>
+<style>
+  :root {
+    --bg: #EBF1F8;
+    --card: #FFFFFF;
+    --border: #CBD5E1;
+    --text: #0F172A;
+    --muted: #475569;
+    --primary: #2563EB;
+    --primary-hover: #1D4ED8;
+    --ok: #15803D;
+    --warn: #B45309;
+    --danger: #B91C1C;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    background: var(--card);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 20px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  header h1 { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 10px; }
+  .badge {
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-weight: 600;
+    background: #FEF3C7;
+    color: #92400E;
+  }
+  .badge.ok { background: #DCFCE7; color: #166534; }
+  .workspace {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 390px;
+    gap: 16px;
+    padding: 16px 20px;
+    min-height: 0;
+  }
+  .board-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    min-height: 0;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    border-radius: 8px;
+    background: #F4F7FB;
+  }
+  .side-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 0;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+  }
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  button {
+    cursor: pointer;
+    border: none;
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    background: var(--primary);
+    color: #FFF;
+  }
+  button:hover { background: var(--primary-hover); }
+  button.secondary { background: #E2E8F0; color: #1E293B; }
+  button.secondary:hover { background: #CBD5E1; }
+  button.quick { background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE; text-align: left; }
+  button.quick:hover { background: #DBEAFE; }
+  .quick-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  input[type="text"] {
+    flex: 1;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 13px;
+    background: #F8FAFC;
+    color: var(--text);
+  }
+  .feedback {
+    padding: 10px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    background: #E0F2FE;
+    color: #0369A1;
+    border: 1px solid #7DD3FC;
+  }
+  .feedback.blocked {
+    background: #FEE2E2;
+    color: #991B1B;
+    border-color: #FCA5A5;
+  }
+  .stats {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #1E293B;
+    background: #F8FAFC;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid #E2E8F0;
+  }
+  #logBox {
+    flex: 1;
+    overflow-y: auto;
+    background: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-radius: 8px;
+    padding: 10px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>📦 Mot 推箱子 · G2A 引擎插件实机联调</h1>
+  <div class="row">
+    <span id="connBadge" class="badge">正在连接本地游戏信息汇总终端...</span>
+    <button id="btnSwitchEp" class="secondary">切换终端 (19211 ⇄ 19210)</button>
+  </div>
+</header>
+
+<div class="workspace">
+  <div class="board-card">
+    <canvas id="boardCanvas" width="640" height="540"></canvas>
+  </div>
+
+  <aside class="side-card">
+    <div class="row">
+      <button class="secondary" data-lvl="0">第 1 关</button>
+      <button class="secondary" data-lvl="1">第 2 关</button>
+      <button class="secondary" data-lvl="2">第 3 关</button>
+      <button id="btnReset" class="secondary">重置本关</button>
+    </div>
+
+    <div id="statsBox" class="stats"></div>
+    <div id="feedbackBox" class="feedback">准备就绪：试试输入或点击「往上推箱子」「往左推箱子」！</div>
+
+    <div style="font-size:12px;color:var(--muted);font-weight:600;">快捷指令测试（也可键盘 WASD / 方向键手动推）：</div>
+    <div class="quick-grid">
+      <button class="quick" data-cmd="往上推箱子">🗣️ 往上推箱子</button>
+      <button class="quick" data-cmd="往左推箱子">🗣️ 往左推箱子</button>
+      <button class="quick" data-cmd="把左上角的箱子往下推">🎯 把左上角的箱子往下推</button>
+      <button class="quick" data-cmd="将所有箱子推到目标位置">🏆 将所有箱子推到目标位置</button>
+    </div>
+
+    <div class="row">
+      <input id="cmdInput" type="text" placeholder="如：将所有箱子推到目标位置 / 把左上角的箱子往下推" />
+      <button id="btnSend">发送</button>
+    </div>
+
+    <div style="font-size:12px;color:var(--muted);font-weight:600;">双向通信与伴玩实时物理反馈日志：</div>
+    <div id="logBox"></div>
+  </aside>
+</div>
+
+<script type="module">
+import { WebOriginSDK } from "./g2a_web_origin.js";
+
+const LEVELS = [
+  {
+    title: "第 1 关 · 四向自由推箱工坊",
+    rows: [
+      "#########",
+      "#   .   #",
+      "# .   . #",
+      "#  $ $  #",
+      "#   @   #",
+      "#   $   #",
+      "#       #",
+      "#########",
+    ],
+  },
+  {
+    title: "第 2 关 · 双箱对位庭院",
+    rows: [
+      "########",
+      "#  . . #",
+      "#  $ $ #",
+      "#      #",
+      "#  @   #",
+      "########",
+    ],
+  },
+  {
+    title: "第 3 关 · 回旋走廊解谜",
+    rows: [
+      "#########",
+      "# .   . #",
+      "#  $ $  #",
+      "#  # #  #",
+      "#   @   #",
+      "#       #",
+      "#########",
+    ],
+  },
+];
+
+const DIRS = {
+  up: { dx: 0, dy: -1, zh: "上" },
+  down: { dx: 0, dy: 1, zh: "下" },
+  left: { dx: -1, dy: 0, zh: "左" },
+  right: { dx: 1, dy: 0, zh: "右" },
+};
+
+const params = new URLSearchParams(location.search);
+let hubUrl = params.get("hub") || "http://127.0.0.1:19211";
+const slotId = params.get("slot") || "slot-sokoban-web";
+
+let sdk = null;
+let levelIdx = 0;
+let gridW = 9;
+let gridH = 8;
+let walls = new Set();
+let goals = new Set();
+let boxes = new Set();
+let player = { x: 4, y: 4 };
+let facing = { dx: 0, dy: -1 };
+let moves = 0;
+let pushes = 0;
+let won = false;
+let lastFeedback = "准备就绪";
+let anim = null;
+let blockedFlash = null;
+let pushRipple = null;
+
+const key = (x, y) => `${x},${y}`;
+const logBox = document.getElementById("logBox");
+const statsBox = document.getElementById("statsBox");
+const feedbackBox = document.getElementById("feedbackBox");
+const connBadge = document.getElementById("connBadge");
+const canvas = document.getElementById("boardCanvas");
+const ctx = canvas.getContext("2d");
+
+function addLog(line) {
+  const ts = new Date().toLocaleTimeString();
+  logBox.textContent += `[${ts}] ${line}\n`;
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+function setFeedback(text, isBlocked = false) {
+  lastFeedback = text;
+  feedbackBox.textContent = text;
+  feedbackBox.className = isBlocked ? "feedback blocked" : "feedback";
+}
+
+function countOnGoal() {
+  let c = 0;
+  for (const b of boxes) if (goals.has(b)) c++;
+  return c;
+}
+
+function checkWon() {
+  if (boxes.size === 0) return false;
+  for (const b of boxes) if (!goals.has(b)) return false;
+  return true;
+}
+
+function updateStats() {
+  statsBox.textContent = `${LEVELS[levelIdx].title}  ｜  步数: ${moves}  ｜  推箱: ${pushes} 次  ｜  已就位: ${countOnGoal()} / ${boxes.size}`;
+}
+
+function loadLevel(idx, notifyEpoch = false) {
+  levelIdx = Math.max(0, Math.min(LEVELS.length - 1, idx));
+  const rows = LEVELS[levelIdx].rows;
+  walls.clear();
+  goals.clear();
+  boxes.clear();
+  gridH = rows.length;
+  gridW = rows[0].length;
+  for (let y = 0; y < gridH; y++) {
+    for (let x = 0; x < gridW; x++) {
+      const ch = rows[y][x];
+      const k = key(x, y);
+      if (ch === "#") walls.add(k);
+      if (ch === "." || ch === "+" || ch === "*") goals.add(k);
+      if (ch === "$" || ch === "*") boxes.add(k);
+      if (ch === "@" || ch === "+") player = { x, y };
+    }
+  }
+  moves = 0;
+  pushes = 0;
+  won = checkWon();
+  anim = null;
+  setFeedback(`已加载 ${LEVELS[levelIdx].title}。试试说「往上推箱子」或「往左推箱子」！`, false);
+  updateStats();
+  if (notifyEpoch && sdk) {
+    sdk.advanceEpoch().then(() => addLog(`🔄 [关卡重置] 已同步新 Epoch=${sdk.currentEpoch}`));
+  }
+}
+
+function snapshotBoard() {
+  const board = [];
+  const crateList = [];
+  const goalList = [];
+  for (let y = 0; y < gridH; y++) {
+    let line = "";
+    for (let x = 0; x < gridW; x++) {
+      const k = key(x, y);
+      const isGoal = goals.has(k);
+      const isBox = boxes.has(k);
+      if (isGoal) goalList.push({ pos: [x, y], occupied: isBox });
+      if (isBox) crateList.push({ pos: [x, y], on_goal: isGoal });
+      let ch = isGoal ? "." : " ";
+      if (walls.has(k)) ch = "#";
+      else if (isBox) ch = isGoal ? "*" : "$";
+      else if (player.x === x && player.y === y) ch = isGoal ? "+" : "@";
+      line += ch;
+    }
+    board.push(line);
+  }
+  return {
+    format: "sokoban/ascii-v1",
+    level: levelIdx + 1,
+    grid_size: [gridW, gridH],
+    coords_and_rules: "[x,y] 0-indexed top-left (up=[0,-1],down=[0,1],left=[-1,0],right=[1,0]); moving into crate pushes it 1 cell if beyond cell is ' ' or '.'; win when unplaced_crates_count==0 (#=wall .=goal $=crate *=crate_on_goal @=player +=player_on_goal)",
+    board,
+    player_pos: [player.x, player.y],
+    crates: crateList,
+    goals: goalList,
+    unplaced_crates_count: boxes.size - countOnGoal(),
+    won,
+    last_feedback: lastFeedback,
+  };
+}
+
+function isWall(x, y) {
+  return x < 0 || y < 0 || x >= gridW || y >= gridH || walls.has(key(x, y));
+}
+
+function startAnimWithTimer(spec) {
+  if (anim && anim.timerId) {
+    clearTimeout(anim.timerId);
+  }
+  const entry = { ...spec, timerId: null };
+  entry.timerId = setTimeout(() => {
+    if (anim === entry) {
+      anim = null;
+      entry.onDone?.();
+    }
+  }, spec.duration);
+  anim = entry;
+}
+
+function executeDirection(direction, onDone) {
+  const d = DIRS[direction];
+  if (!d) {
+    onDone({ moved: false, error: "invalid_direction" });
+    return;
+  }
+  facing = { dx: d.dx, dy: d.dy };
+  const nx = player.x + d.dx;
+  const ny = player.y + d.dy;
+  const nk = key(nx, ny);
+
+  if (isWall(nx, ny)) {
+    const msg = `💥 受阻反馈：往【${d.zh}】撞上墙壁，无法通行！`;
+    setFeedback(msg, true);
+    addLog(msg);
+    blockedFlash = { x: nx, y: ny, until: performance.now() + 450 };
+    startAnimWithTimer({
+      type: "bump",
+      start: performance.now(),
+      duration: 160,
+      pFrom: { ...player },
+      dir: d,
+      boxCell: null,
+      onDone: () => onDone({ direction, moved: false, pushed: false, bumped: true, reason: "wall_collision" }),
+    });
+    return;
+  }
+
+  if (boxes.has(nk)) {
+    const bx = nx + d.dx;
+    const by = ny + d.dy;
+    const bk = key(bx, by);
+    if (isWall(bx, by) || boxes.has(bk)) {
+      const obs = isWall(bx, by) ? "墙壁" : "另一个箱子";
+      const msg = `💥 受阻反馈：箱子【${d.zh}】方紧贴${obs}，顶住推不动！`;
+      setFeedback(msg, true);
+      addLog(msg);
+      blockedFlash = { x: bx, y: by, until: performance.now() + 450 };
+      startAnimWithTimer({
+        type: "bump",
+        start: performance.now(),
+        duration: 160,
+        pFrom: { ...player },
+        dir: d,
+        boxCell: { x: nx, y: ny },
+        onDone: () => onDone({ direction, moved: false, pushed: false, bumped: true, reason: "box_blocked" }),
+      });
+      return;
+    }
+
+    // Valid box push!
+    const pFrom = { ...player };
+    boxes.delete(nk);
+    boxes.add(bk);
+    player = { x: nx, y: ny };
+    moves++;
+    pushes++;
+    won = checkWon();
+    const onGoal = goals.has(bk);
+    const goalTag = onGoal ? "（🎯 已推入目标点！）" : "";
+    const msg = `📦 真实推箱反馈：箱子已向【${d.zh}】推动 1 格！(${nx},${ny} → ${bx},${by})${goalTag}`;
+    setFeedback(msg, false);
+    addLog(msg);
+    updateStats();
+    pushRipple = { x: bx, y: by, start: performance.now(), duration: 380 };
+    startAnimWithTimer({
+      type: "move",
+      start: performance.now(),
+      duration: 175,
+      pFrom,
+      pTo: { ...player },
+      boxFrom: { x: nx, y: ny },
+      boxTo: { x: bx, y: by },
+      hiddenBoxKey: bk,
+      onDone: () =>
+        onDone({
+          direction,
+          moved: true,
+          pushed: true,
+          box_to: [bx, by],
+          on_goal: onGoal,
+          won,
+        }),
+    });
+    return;
+  }
+
+  // Normal walk step
+  const pFrom = { ...player };
+  player = { x: nx, y: ny };
+  moves++;
+  setFeedback(`🚶 角色走位：向【${d.zh}】移动 1 步 → (${nx},${ny})`, false);
+  updateStats();
+  startAnimWithTimer({
+    type: "move",
+    start: performance.now(),
+    duration: 160,
+    pFrom,
+    pTo: { ...player },
+    boxFrom: null,
+    boxTo: null,
+    hiddenBoxKey: null,
+    onDone: () =>
+      onDone({
+        direction,
+        moved: true,
+        pushed: false,
+        player: [nx, ny],
+        won,
+      }),
+  });
+}
+
+function initPlugin(targetHubUrl) {
+  if (sdk && sdk.eventSource) {
+    try { sdk.eventSource.close(); } catch (_) {}
+  }
+  hubUrl = targetHubUrl;
+  const targetName = hubUrl.endsWith(":19211")
+    ? "本地游戏信息汇总终端 (127.0.0.1:19211)"
+    : "本地商业化聚合平台 (127.0.0.1:19210)";
+
+  connBadge.textContent = `正在连接 ${targetName}...`;
+  connBadge.className = "badge";
+
+  sdk = new WebOriginSDK({
+    slotId,
+    hubOriginBaseUrl: hubUrl,
+    onChatDelivered: (_aud, text) => {
+      addLog(`🤖 [伴玩] ${text}`);
+    },
+  });
+  // Monotonic Unix-second epoch ensures browser refresh / endpoint switch never collides with prior epoch/rev!
+  sdk.currentEpoch = Math.floor(Date.now() / 1000);
+
+  sdk.bindActorSubject("player", player);
+  sdk.bindStateModule(
+    "sokoban",
+    () => snapshotBoard(),
+    () => [
+      {
+        method_id: "#20",
+        actor: "player",
+        readiness: won ? "staged" : "ready",
+        targets: [],
+      },
+    ]
+  );
+
+  sdk.registerCapability(
+    {
+      method_id: "#20",
+      name: "sokoban_move",
+      description: "Move player one grid cell (up, down, left, right). Pushing an adjacent crate moves the crate one cell forward if the cell beyond is free.",
+      permitted_actors: ["player"],
+      params_schema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["direction"],
+        properties: {
+          direction: { type: "string", enum: ["up", "down", "left", "right"] },
+        },
+      },
+      sustained: true,
+      risk_flags: [],
+      default_policy: "allow",
+    },
+    (_actor, _subj, args, execId) => {
+      if (anim) return { kind: "failed", reason: "movement_in_progress" };
+      if (won) return { kind: "failed", reason: "level_already_completed" };
+      const dir = String(args?.direction || "");
+      if (!DIRS[dir]) return { kind: "failed", reason: "invalid_direction" };
+      queueMicrotask(() => {
+        executeDirection(dir, (summary) => {
+          sdk.completeStep(execId, true, summary);
+        });
+      });
+      return {
+        kind: "executing",
+        cancel_fn: () => { anim = null; },
+      };
+    }
+  );
+
+  sdk
+    .connect()
+    .then(() => {
+      connBadge.textContent = `🟢 已对接：${targetName} · 槽位 ${slotId}`;
+      connBadge.className = "badge ok";
+      addLog(`[插件就绪] WebOriginSDK 已对接 ${targetName}，实时流监听已激活。`);
+    })
+    .catch((err) => {
+      connBadge.textContent = `🔴 连接失败: ${err.message}`;
+      connBadge.className = "badge";
+      addLog(`[连接异常] ${err.message}`);
+    });
+}
+
+function sendPlayerCommand(raw) {
+  const txt = String(raw || "").trim();
+  if (!txt || !sdk) return;
+  document.getElementById("cmdInput").value = "";
+  addLog(`🧑 [你] ${txt}`);
+  setFeedback(`⏳ 已向汇总终端发送指令「${txt}」，等待伴玩规划执行…`, false);
+  sdk.reportPlayerCommand(txt);
+}
+
+// UI Bindings
+document.getElementById("btnSend").onclick = () => sendPlayerCommand(document.getElementById("cmdInput").value);
+document.getElementById("cmdInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") sendPlayerCommand(e.target.value);
+});
+for (const btn of document.querySelectorAll("button.quick")) {
+  btn.onclick = () => sendPlayerCommand(btn.dataset.cmd);
+}
+for (const btn of document.querySelectorAll("button[data-lvl]")) {
+  btn.onclick = () => loadLevel(Number(btn.dataset.lvl), true);
+}
+document.getElementById("btnReset").onclick = () => loadLevel(levelIdx, true);
+document.getElementById("btnSwitchEp").onclick = () => {
+  const next = hubUrl.endsWith(":19211") ? "http://127.0.0.1:19210" : "http://127.0.0.1:19211";
+  initPlugin(next);
+};
+
+window.addEventListener("keydown", (e) => {
+  if (document.activeElement === document.getElementById("cmdInput")) return;
+  if (anim || won) return;
+  const map = {
+    ArrowUp: "up", KeyW: "up",
+    ArrowDown: "down", KeyS: "down",
+    ArrowLeft: "left", KeyA: "left",
+    ArrowRight: "right", KeyD: "right",
+  };
+  const dir = map[e.code];
+  if (dir) {
+    e.preventDefault();
+    executeDirection(dir, () => {
+      if (sdk) sdk.flushDirtySync(true);
+    });
+  }
+});
+
+// High-DPI 60FPS Canvas Renderer
+function drawCrate(x, y, tile, onGoal) {
+  const pad = 5;
+  const rx = x + pad;
+  const ry = y + pad;
+  const rw = tile - pad * 2;
+  ctx.fillStyle = "rgba(15, 23, 42, 0.16)";
+  ctx.fillRect(rx + 2, ry + 3, rw, rw);
+  ctx.fillStyle = onGoal ? "#15803D" : "#B45309";
+  ctx.fillRect(rx, ry, rw, rw);
+  ctx.fillStyle = onGoal ? "#22C55E" : "#F59E0B";
+  ctx.fillRect(rx + 4, ry + 4, rw - 8, rw - 8);
+  ctx.strokeStyle = onGoal ? "#DCFCE7" : "#FEF3C7";
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(rx + 4, ry + 4);
+  ctx.lineTo(rx + rw - 4, ry + rw - 4);
+  ctx.moveTo(rx + rw - 4, ry + 4);
+  ctx.lineTo(rx + 4, ry + rw - 4);
+  ctx.stroke();
+}
+
+function drawPlayer(px, py, tile) {
+  const cx = px + tile * 0.5;
+  const cy = py + tile * 0.5;
+  const r = tile * 0.32;
+  ctx.fillStyle = "rgba(15, 23, 42, 0.18)";
+  ctx.beginPath();
+  ctx.arc(cx + 1.5, cy + 3, r, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = "#1D4ED8";
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = "#3B82F6";
+  ctx.beginPath();
+  ctx.arc(cx - r * 0.14, cy - r * 0.16, r * 0.78, 0, Math.PI * 2);
+  ctx.fill();
+
+  const perpX = -facing.dy;
+  const perpY = facing.dx;
+  for (const s of [-1, 1]) {
+    const ex = cx + facing.dx * (r * 0.34) + perpX * s * (r * 0.26);
+    const ey = cy + facing.dy * (r * 0.34) + perpY * s * (r * 0.26);
+    ctx.fillStyle = "#FFFFFF";
+    ctx.beginPath();
+    ctx.arc(ex, ey, Math.max(2.6, r * 0.17), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#0F172A";
+    ctx.beginPath();
+    ctx.arc(ex + facing.dx * 1.3, ey + facing.dy * 1.3, Math.max(1.4, r * 0.09), 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function render(now) {
+  const rect = canvas.parentElement.getBoundingClientRect();
+  const targetW = Math.max(480, Math.floor(rect.width - 24));
+  const targetH = Math.max(380, Math.floor(rect.height - 24));
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+
+  ctx.fillStyle = "#F4F7FB";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const pad = 20;
+  const tile = Math.max(28, Math.floor(Math.min((canvas.width - pad * 2) / gridW, (canvas.height - pad * 2) / gridH)));
+  const ox = Math.floor((canvas.width - tile * gridW) * 0.5);
+  const oy = Math.floor((canvas.height - tile * gridH) * 0.5);
+
+  for (let y = 0; y < gridH; y++) {
+    for (let x = 0; x < gridW; x++) {
+      const k = key(x, y);
+      const tx = ox + x * tile;
+      const ty = oy + y * tile;
+      if (walls.has(k)) {
+        ctx.fillStyle = "#94A3B8";
+        ctx.fillRect(tx, ty, tile, tile);
+        ctx.fillStyle = "#CBD5E1";
+        ctx.fillRect(tx + 2, ty + 2, tile - 4, tile - 6);
+        ctx.fillStyle = "#64748B";
+        ctx.fillRect(tx + 2, ty + tile - 4, tile - 4, 3);
+        ctx.strokeStyle = "#64748B";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(tx, ty, tile, tile);
+      } else {
+        ctx.fillStyle = (x + y) % 2 === 0 ? "#FFFFFF" : "#EEF3F9";
+        ctx.fillRect(tx, ty, tile, tile);
+        ctx.strokeStyle = "#E2E8F0";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(tx, ty, tile, tile);
+        if (goals.has(k)) {
+          const cx = tx + tile * 0.5;
+          const cy = ty + tile * 0.5;
+          ctx.fillStyle = "rgba(22, 163, 74, 0.22)";
+          ctx.beginPath();
+          ctx.arc(cx, cy, tile * 0.24, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = "#16A34A";
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.arc(cx, cy, tile * 0.19, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+    }
+  }
+
+  if (blockedFlash && now < blockedFlash.until) {
+    const alpha = Math.min(1, (blockedFlash.until - now) / 450) * 0.6;
+    ctx.fillStyle = `rgba(239, 68, 68, ${alpha})`;
+    ctx.fillRect(ox + blockedFlash.x * tile, oy + blockedFlash.y * tile, tile, tile);
+  }
+
+  // Static boxes
+  for (const bk of boxes) {
+    if (anim && anim.type === "move" && anim.hiddenBoxKey === bk) continue;
+    const [bx, by] = bk.split(",").map(Number);
+    if (anim && anim.type === "bump" && anim.boxCell && anim.boxCell.x === bx && anim.boxCell.y === by) continue;
+    drawCrate(ox + bx * tile, oy + by * tile, tile, goals.has(bk));
+  }
+
+  let pGridX = player.x;
+  let pGridY = player.y;
+
+  if (anim) {
+    const t = Math.min(1, (now - anim.start) / anim.duration);
+    if (anim.type === "bump") {
+      const lunge = Math.sin(t * Math.PI) * 0.28;
+      pGridX = anim.pFrom.x + anim.dir.dx * lunge;
+      pGridY = anim.pFrom.y + anim.dir.dy * lunge;
+      if (anim.boxCell) {
+        const bx = anim.boxCell.x + anim.dir.dx * (lunge * 0.75);
+        const by = anim.boxCell.y + anim.dir.dy * (lunge * 0.75);
+        drawCrate(ox + bx * tile, oy + by * tile, tile, goals.has(key(anim.boxCell.x, anim.boxCell.y)));
+      }
+    } else {
+      // Continuous glide curve: preserves non-zero boundary velocity so multi-step walks never jerk/stop on grid lines!
+      const smooth = t * t * (3 - 2 * t);
+      const eased = 0.58 * t + 0.42 * smooth;
+      pGridX = anim.pFrom.x + (anim.pTo.x - anim.pFrom.x) * eased;
+      pGridY = anim.pFrom.y + (anim.pTo.y - anim.pFrom.y) * eased;
+      if (anim.boxFrom && anim.boxTo) {
+        const bx = anim.boxFrom.x + (anim.boxTo.x - anim.boxFrom.x) * eased;
+        const by = anim.boxFrom.y + (anim.boxTo.y - anim.boxFrom.y) * eased;
+        drawCrate(ox + bx * tile, oy + by * tile, tile, goals.has(anim.hiddenBoxKey));
+      }
+    }
+    if (t >= 1) {
+      if (anim.timerId) clearTimeout(anim.timerId);
+      const finished = anim;
+      anim = null;
+      finished.onDone?.();
+    }
+  }
+
+  if (pushRipple) {
+    const rt = (now - pushRipple.start) / pushRipple.duration;
+    if (rt >= 1) {
+      pushRipple = null;
+    } else {
+      ctx.strokeStyle = `rgba(22, 163, 74, ${(1 - rt) * 0.8})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(ox + (pushRipple.x + 0.5) * tile, oy + (pushRipple.y + 0.5) * tile, tile * (0.36 + rt * 0.24), 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  drawPlayer(ox + pGridX * tile, oy + pGridY * tile, tile);
+
+  if (won) {
+    const bh = 52;
+    const by = oy + (tile * gridH - bh) * 0.5;
+    ctx.fillStyle = "rgba(21, 128, 61, 0.93)";
+    ctx.fillRect(ox, by, tile * gridW, bh);
+    ctx.fillStyle = "#FFFFFF";
+    ctx.font = "bold 19px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("🎉 恭喜过关！所有箱子都已推入目标点！", ox + (tile * gridW) * 0.5, by + 33);
+  }
+
+  requestAnimationFrame(render);
+}
+
+loadLevel(0, false);
+initPlugin(hubUrl);
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
