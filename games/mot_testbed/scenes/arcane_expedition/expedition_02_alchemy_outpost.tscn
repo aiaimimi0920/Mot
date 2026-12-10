@@ -1,0 +1,18 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/arcane_expedition/common/arcane_expedition_stage_base.gd" id="1_ae"]
+
+[node name="Expedition02AlchemyOutpost" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_ae")
+stage_id = "expedition_02_alchemy_outpost"
+stage_number = 2
+stage_title = "02 · 断货炼金哨"
+default_boss_name = "虚空织影蛛后"
+default_start_pos = 1
+default_max_ap = 10

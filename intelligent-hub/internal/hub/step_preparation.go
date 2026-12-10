@@ -5,9 +5,9 @@ import (
 	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/store"
 )
 
-// Poll read-only; reserve under a durable transaction only once ready. The
-// reservation rechecks every condition so the read-to-write gap grants nothing.
-func prepareStepInTx(d *store.HubStoreData, sessionID, queueID string, stepIndex int, reserve bool) stepPrepOutcome {
+// Poll read-only, then recheck every precondition under the reservation lock
+// before minting the execution ID. Only the store commits the reservation.
+func prepareStepInTx(d *store.HubStoreData, sessionID, queueID string, stepIndex int, buildRequest bool) stepPrepOutcome {
 	sess := d.Sessions[sessionID]
 	rec := d.Queues[store.QueueKey(sessionID, queueID)]
 	if sess == nil || rec == nil {
@@ -36,13 +36,10 @@ func prepareStepInTx(d *store.HubStoreData, sessionID, queueID string, stepIndex
 	if *ready != "ready" {
 		return stepPrepOutcome{kind: "wait"}
 	}
-	if !reserve {
+	if !buildRequest {
 		return stepPrepOutcome{kind: "ready"}
 	}
 	execID := generateID("exec")
-	rec.CurrentExecutionID = &execID
-	rec.StepReceipts[stepIndex].State = "executing"
-	sess.ConsumptionUsed++
 	methodID, actor := step.MethodID, step.Actor
 	return stepPrepOutcome{
 		kind: "ready", targetURL: slot.OriginExecuteURL,
@@ -51,4 +48,11 @@ func prepareStepInTx(d *store.HubStoreData, sessionID, queueID string, stepIndex
 			ExecutionID: execID, MethodID: &methodID, Actor: &actor, Args: step.Args,
 		},
 	}
+}
+
+func reserveStep(p *store.PersistencePort, sessionID, queueID string, stepIndex int) (stepPrepOutcome, *model.G2AError) {
+	return store.ReserveQueueStep(p, sessionID, queueID, stepIndex, func(d *store.HubStoreData) (stepPrepOutcome, string) {
+		out := prepareStepInTx(d, sessionID, queueID, stepIndex, true)
+		return out, out.execReq.ExecutionID
+	})
 }

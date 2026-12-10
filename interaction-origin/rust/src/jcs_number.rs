@@ -1,4 +1,30 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
+
+struct Scientific([u8; 32], usize);
+
+impl fmt::Write for Scientific {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.1 + text.len();
+        self.0
+            .get_mut(self.1..end)
+            .ok_or(fmt::Error)?
+            .copy_from_slice(text.as_bytes());
+        self.1 = end;
+        Ok(())
+    }
+}
+
+fn decimal_digits(mut value: u64, buf: &mut [u8; 20]) -> &str {
+    let mut start = buf.len();
+    loop {
+        start -= 1;
+        buf[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return std::str::from_utf8(&buf[start..]).expect("ASCII decimal digits");
+        }
+    }
+}
 
 // Compare the exact binary64 value with odd_decimal * 10^scale / 2.
 // Factoring powers of two and five keeps this exact without a big-integer
@@ -45,18 +71,33 @@ pub(crate) fn write_float(out: &mut String, value: f64) -> Result<(), String> {
         return Ok(());
     }
     let magnitude = value.abs();
+    let mut digits_buf = [0; 20];
+    if magnitude <= 9_007_199_254_740_991.0 && magnitude.fract() == 0.0 {
+        // Within the safe integer range, the exact decimal integer is also
+        // the shortest round-trippable fixed-point representation.
+        if value.is_sign_negative() {
+            out.push('-');
+        }
+        out.push_str(decimal_digits(magnitude as u64, &mut digits_buf));
+        return Ok(());
+    }
     // Rust supplies a shortest round-trippable significand, but can choose the
     // odd upper decimal when two shortest decimals are equally close.
-    let shortest = format!("{magnitude:e}");
+    let mut shortest = Scientific([0; 32], 0);
+    write!(shortest, "{magnitude:e}").expect("shortest binary64 notation fits in 32 bytes");
+    let shortest =
+        std::str::from_utf8(&shortest.0[..shortest.1]).expect("ASCII scientific notation");
     let (mantissa, exponent) = shortest.split_once('e').expect("LowerExp has an exponent");
-    let digits: String = mantissa.chars().filter(|&ch| ch != '.').collect();
-    let mut coefficient: u64 = digits
-        .parse()
-        .expect("Binary64 has at most 17 decimal digits");
+    let mut coefficient = 0u64;
+    let mut digit_count = 0;
+    for digit in mantissa.bytes().filter(|&byte| byte != b'.') {
+        coefficient = coefficient * 10 + u64::from(digit - b'0');
+        digit_count += 1;
+    }
     let mut scale: i32 = exponent
         .parse::<i32>()
         .expect("LowerExp exponent is an integer")
-        - digits.len() as i32
+        - digit_count
         + 1;
     if coefficient % 2 != 0 {
         if is_decimal_midpoint(magnitude, coefficient * 2 - 1, scale) {
@@ -69,7 +110,7 @@ pub(crate) fn write_float(out: &mut String, value: f64) -> Result<(), String> {
         coefficient /= 10;
         scale += 1;
     }
-    let digits = coefficient.to_string();
+    let digits = decimal_digits(coefficient, &mut digits_buf);
     let decimal_point = digits.len() as i32 + scale;
     if value.is_sign_negative() {
         out.push('-');
@@ -77,7 +118,7 @@ pub(crate) fn write_float(out: &mut String, value: f64) -> Result<(), String> {
     if decimal_point > 0 && decimal_point <= 21 {
         let point = decimal_point as usize;
         if point >= digits.len() {
-            out.push_str(&digits);
+            out.push_str(digits);
             out.extend(std::iter::repeat('0').take(point - digits.len()));
         } else {
             out.push_str(&digits[..point]);
@@ -87,7 +128,7 @@ pub(crate) fn write_float(out: &mut String, value: f64) -> Result<(), String> {
     } else if decimal_point <= 0 && decimal_point > -6 {
         out.push_str("0.");
         out.extend(std::iter::repeat('0').take((-decimal_point) as usize));
-        out.push_str(&digits);
+        out.push_str(digits);
     } else {
         out.push_str(&digits[..1]);
         if digits.len() > 1 {

@@ -1,0 +1,33 @@
+; Engine configuration file.
+; Mot G2A Multi-Scene Testbed Project (MiDot / Godot 4.x)
+
+config_version=5
+
+[application]
+
+config/name="Mot G2A 多游戏·多场景伴玩测试场 (MiDot Testbed)"
+run/main_scene="res://main.tscn"
+
+[display]
+
+window/size/viewport_width=1560
+window/size/viewport_height=960
+window/size/window_width_override=1760
+window/size/window_height_override=1080
+window/dpi/allow_hidpi=true
+window/subwindows/embed_subwindows=true
+window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/g2a_origin/plugin.cfg")
+
+[gui]
+
+timers/tooltip_delay_sec=0.35
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+environment/defaults/default_clear_color=Color(0.0666667, 0.0941176, 0.152941, 1)

@@ -1,0 +1,19 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/connect_four/common/connect_four_stage_base.gd" id="1_c4"]
+
+[node name="C401Dojo" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_c4")
+stage_id = "c4_01_dojo"
+stage_number = 1
+stage_title = "01 · 新手棋馆"
+rival_name = "学徒棋手"
+ai_level = 1
+preset_player_json = "[]"
+preset_rival_json = "[]"

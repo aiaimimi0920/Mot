@@ -1,0 +1,20 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/dungeon_extraction/common/dungeon_extraction_stage_base.gd" id="1_ext"]
+
+[node name="Extract02SwampKey" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_ext")
+stage_id = "extract_02_swamp_key"
+stage_number = 2
+stage_title = "02 · 毒沼捷径"
+initial_stamina = 9
+backpack_capacity = 2
+torch_bonus_stamina = 7
+preset_map_rows = PackedStringArray(".K#...#", ".ED...#", "..~~..#", "######.", ".......")
+preset_loot_entries = PackedStringArray("silver|秘银锭|1|4|45|loot_coin_10", "crown|王冠圣物|2|4|100|loot_coin_100", "copper|铜币袋|3|2|15|loot_coin_1")

@@ -177,6 +177,80 @@ const platformHTMLTemplate = `<!DOCTYPE html>
             </div>
           </div>
         </details>
+
+        <details id="voice-config-details" style="margin-top:12px" open>
+          <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--primary)">🎙️ 配置伴玩语音模式（方案 A · 云端 STT/TTS 可配 + 本地 Sherpa-ONNX / 系统语音零配置双兜底）</summary>
+          <div style="margin-top:10px">
+            <div id="voice-status-banner" style="padding:8px 10px;border-radius:8px;background:#F1F5F9;font-size:12px;margin-bottom:8px">正在探测本地语音引擎 <code>mot-voiced (127.0.0.1:19450)</code>…</div>
+            <div class="row">
+              <div style="flex:1">
+                <label>游戏内收音交互模式（默认两种同时支持）</label>
+                <select id="voice-interaction-mode">
+                  <option value="dual_active">双模同时支持（自由麦 VAD 自动检测 + 按住 V 说话 + 开口随时打断）</option>
+                  <option value="push_to_talk_only">仅按住说话（按住 V 键或游戏内麦克风按钮）</option>
+                  <option value="off">关闭麦克风收音</option>
+                </select>
+              </div>
+              <div style="width:180px">
+                <label>伴玩语音播报 (TTS)</label>
+                <select id="voice-tts-enabled">
+                  <option value="true">开启实时口语播报</option>
+                  <option value="false">静音（仅文字字幕）</option>
+                </select>
+              </div>
+            </div>
+            <div class="row">
+              <div style="flex:1">
+                <label>ASR 语音识别路由</label>
+                <select id="voice-asr-provider">
+                  <option value="auto">auto（优先云端配置，未配/异常自动兜底本地 Sherpa-ONNX）</option>
+                  <option value="local">local（强制本地 Sherpa-ONNX 离线流式识别）</option>
+                  <option value="cloud">cloud（强制云端 OpenAI STT 端点）</option>
+                </select>
+              </div>
+              <div style="flex:1">
+                <label>TTS 语音合成路由</label>
+                <select id="voice-tts-provider">
+                  <option value="auto">auto（优先云端配置，未配/异常自动兜底本地常驻低延迟语音）</option>
+                  <option value="local">local（强制本地常驻低延迟系统语音）</option>
+                  <option value="cloud">cloud（强制云端 OpenAI /audio/speech）</option>
+                </select>
+              </div>
+            </div>
+            <div class="row">
+              <div style="flex:1">
+                <label>可选云端 STT Base URL（留空即使用本地 Sherpa-ONNX 零配置识别）</label>
+                <input id="voice-stt-url" placeholder="例如 https://api.openai.com/v1">
+              </div>
+              <div style="width:155px">
+                <label>云端 STT Model</label>
+                <input id="voice-stt-model" placeholder="whisper-1" value="whisper-1">
+              </div>
+              <div style="width:165px">
+                <label>云端 STT API Key</label>
+                <input id="voice-stt-key" type="password" placeholder="可选 Bearer Key">
+              </div>
+            </div>
+            <div class="row">
+              <div style="flex:1">
+                <label>可选云端 TTS Base URL（留空即使用本地常驻低延迟语音）</label>
+                <input id="voice-tts-url" placeholder="例如 https://api.openai.com/v1">
+              </div>
+              <div style="width:155px">
+                <label>云端 TTS Model / 音色</label>
+                <input id="voice-tts-model" placeholder="gpt-4o-mini-tts" value="gpt-4o-mini-tts">
+              </div>
+              <div style="width:165px">
+                <label>云端 TTS API Key</label>
+                <input id="voice-tts-key" type="password" placeholder="可选 Bearer Key">
+              </div>
+            </div>
+            <div class="row" style="margin-top:10px">
+              <button onclick="saveVoiceConfig()">保存语音模式配置</button>
+              <button class="secondary" onclick="refreshVoiceStatus(true)">刷新语音引擎状态</button>
+            </div>
+          </div>
+        </details>
       </section>
     </div>
 
@@ -203,6 +277,84 @@ const platformHTMLTemplate = `<!DOCTYPE html>
 <script>
 let authToken = localStorage.getItem('mot_platform_token') || '';
 let cachedProviders = [];
+let voiceConfigHydrated = false;
+
+async function refreshVoiceStatus(forceHydrateForm) {
+  if (!authToken) return;
+  const banner = document.getElementById('voice-status-banner');
+  if (!banner) return;
+  try {
+    const headers = authToken ? { 'Authorization': 'Bearer ' + authToken } : {};
+    const resp = await fetch('/api/v1/voice/status', { headers });
+    const data = await resp.json().catch(() => ({ ok: false }));
+    if (!data || data.ok === false) {
+      banner.innerHTML = '⚠️ 本地语音引擎未就绪：' + esc((data && data.error) || '离线');
+      return;
+    }
+    const modeLabel = data.interaction_mode === 'dual_active'
+      ? '双模全开（自由麦 VAD + 按住 V 说话 + 开口打断）'
+      : (data.interaction_mode === 'push_to_talk_only' ? '仅按住说话 (V)' : '已关闭收音');
+    banner.innerHTML = '🟢 <strong>语音引擎在线</strong> ｜ 收音: <code>' + esc(modeLabel)
+      + '</code> ｜ ASR: <code>' + esc(data.active_asr_route || '-')
+      + '</code> ｜ TTS: <code>' + esc(data.active_tts_route || '-')
+      + '</code> ｜ 累计识别 ' + (data.total_utterances || 0) + ' 句 · 打断 ' + (data.total_barge_ins || 0) + ' 次';
+    if ((!voiceConfigHydrated || forceHydrateForm) && data.config) {
+      voiceConfigHydrated = true;
+      document.getElementById('voice-interaction-mode').value = data.interaction_mode || 'dual_active';
+      document.getElementById('voice-tts-enabled').value = String(data.tts_enabled !== false);
+      if (data.config.asr) {
+        document.getElementById('voice-asr-provider').value = data.config.asr.provider || 'auto';
+        document.getElementById('voice-stt-url').value = data.config.asr.cloud_base_url || '';
+        document.getElementById('voice-stt-model').value = data.config.asr.cloud_model || 'whisper-1';
+      }
+      if (data.config.tts) {
+        document.getElementById('voice-tts-provider').value = data.config.tts.provider || 'auto';
+        document.getElementById('voice-tts-url').value = data.config.tts.cloud_base_url || '';
+        document.getElementById('voice-tts-model').value = data.config.tts.cloud_model || 'gpt-4o-mini-tts';
+      }
+    }
+  } catch (e) {
+    banner.textContent = '⚠️ 语音引擎状态获取异常: ' + e.message;
+  }
+}
+
+async function saveVoiceConfig() {
+  try {
+    const mode = document.getElementById('voice-interaction-mode').value;
+    const ttsEnabled = document.getElementById('voice-tts-enabled').value === 'true';
+    const sttKey = document.getElementById('voice-stt-key').value;
+    const ttsKey = document.getElementById('voice-tts-key').value;
+    await api('/api/v1/voice/config', {
+      method: 'POST',
+      body: JSON.stringify({
+        asr: {
+          provider: document.getElementById('voice-asr-provider').value,
+          cloud_base_url: document.getElementById('voice-stt-url').value.trim(),
+          cloud_model: document.getElementById('voice-stt-model').value.trim(),
+          cloud_api_key: sttKey === '' ? '__KEEP__' : sttKey
+        },
+        tts: {
+          provider: document.getElementById('voice-tts-provider').value,
+          enabled: ttsEnabled,
+          cloud_base_url: document.getElementById('voice-tts-url').value.trim(),
+          cloud_model: document.getElementById('voice-tts-model').value.trim(),
+          cloud_api_key: ttsKey === '' ? '__KEEP__' : ttsKey
+        },
+        vad: {
+          voice_input_enabled: mode !== 'off',
+          hands_free_enabled: mode === 'dual_active',
+          barge_in_enabled: true
+        }
+      })
+    });
+    document.getElementById('voice-stt-key').value = '';
+    document.getElementById('voice-tts-key').value = '';
+    showMsg('伴玩语音模式配置已保存并热生效', false);
+    await refreshVoiceStatus(true);
+  } catch (e) {
+    showMsg('保存语音配置失败：' + e.message, true);
+  }
+}
 
 function showMsg(text, isErr) {
   const el = document.getElementById('global-msg');
@@ -408,16 +560,43 @@ function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+document.getElementById('pending-queues').addEventListener('click', event => {
+  const btn = event.target.closest('button[data-decision]');
+  if (!btn) return;
+  const {sessionId, queueId, queueDigest, fingerprint} = btn.closest('[data-queue-id]').dataset;
+  decideQueue(sessionId, queueId, queueDigest, fingerprint, btn.dataset.decision === 'approve');
+});
+const slotsContainer = document.getElementById('slots-container');
+slotsContainer.addEventListener('click', event => {
+  const btn = event.target.closest('button[data-action]');
+  if (!btn) return;
+  const slot = btn.closest('[data-slot-id]').dataset.slotId;
+  if (btn.dataset.action === 'bind') bindSlot(slot);
+  if (btn.dataset.action === 'unbind') unbindSlot(slot);
+  if (btn.dataset.action === 'invoke') invokeSlot(slot);
+});
+slotsContainer.addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.isComposing && event.target.matches('input[data-slot-command]')) {
+    event.preventDefault();
+    invokeSlot(event.target.closest('[data-slot-id]').dataset.slotId);
+  }
+});
+
+let refreshGeneration = 0;
 async function refreshAll() {
   if (!authToken) return;
+  const tokenAtStart = authToken;
+  const generation = ++refreshGeneration;
   try {
     const [provRes, gameRes, billRes] = await Promise.all([
       api('/api/v1/providers'),
       api('/api/v1/games/summary'),
       api('/api/v1/billing/ledger')
     ]);
+    if (generation !== refreshGeneration || authToken !== tokenAtStart) return;
     cachedProviders = provRes.providers || [];
     updateHeaderUser(billRes.user);
+    refreshVoiceStatus(false);
 
     // Providers table
     if (cachedProviders.length === 0) {
@@ -448,15 +627,18 @@ async function refreshAll() {
     if (qPrompts.length > 0) {
       pCard.style.display = 'block';
       document.getElementById('pending-queues').innerHTML = qPrompts.map(q =>
-        '<div class="slot-box"><strong>队列 ' + esc(q.queue_id) + '</strong>：' + esc(q.intent_summary)
+        '<div class="slot-box" data-session-id="' + esc(q.session_id) + '" data-queue-id="' + esc(q.queue_id)
+        + '" data-queue-digest="' + esc(q.queue_digest) + '" data-fingerprint="' + esc(q.fingerprint)
+        + '"><strong>队列 ' + esc(q.queue_id) + '</strong>：' + esc(q.intent_summary)
         + '<pre>' + esc(JSON.stringify(q.steps, null, 2)) + '</pre>'
         + '<div class="row">'
-        + '<button class="ok" onclick="decideQueue(\'' + esc(q.session_id) + '\',\'' + esc(q.queue_id) + '\',\'' + esc(q.queue_digest) + '\',\'' + esc(q.fingerprint) + '\',true)">批准执行</button>'
-        + '<button class="danger" onclick="decideQueue(\'' + esc(q.session_id) + '\',\'' + esc(q.queue_id) + '\',\'' + esc(q.queue_digest) + '\',\'' + esc(q.fingerprint) + '\',false)">拒绝</button>'
+        + '<button class="ok" data-decision="approve">批准执行</button>'
+        + '<button class="danger" data-decision="reject">拒绝</button>'
         + '</div></div>'
       ).join('');
     } else {
       pCard.style.display = 'none';
+      document.getElementById('pending-queues').replaceChildren();
     }
 
     // Game slots (preserve typed command inputs & focus across live polling!)
@@ -472,7 +654,7 @@ async function refreshAll() {
       savedProviderSelects[el.id] = el.value;
     }
 
-    const bindingsBySlot = {};
+    const bindingsBySlot = Object.create(null);
     for (const b of (gameRes.bindings || [])) bindingsBySlot[b.slot_id] = b;
     const slots = gameRes.slots || [];
     if (slots.length === 0) {
@@ -482,7 +664,7 @@ async function refreshAll() {
         const b = bindingsBySlot[sl.slot_id];
         const chosenProv = savedProviderSelects['sel-' + sl.slot_id] || (b && b.provider_id) || '';
         const opts = cachedProviders.map(p => '<option value="' + esc(p.provider_id) + '"' + (p.provider_id === chosenProv ? ' selected' : '') + '>' + esc(p.name) + ' (' + p.base_credits_per_call + '点/次)</option>').join('');
-        return '<div class="slot-box">'
+        return '<div class="slot-box" data-slot-id="' + esc(sl.slot_id) + '">'
           + '<div class="row" style="justify-content:space-between">'
           + '<div><strong>槽位 <code>' + esc(sl.slot_id) + '</code></strong> · Epoch ' + sl.epoch + ' / Rev ' + sl.rev + ' · 能力数 ' + sl.capabilities.length + '</div>'
           + '<span class="pill">' + (b ? ('已绑定: ' + esc(b.provider_id) + ' [' + esc(b.state) + ']') : '未绑定服务商') + '</span>'
@@ -490,12 +672,12 @@ async function refreshAll() {
           + '<pre>' + esc(JSON.stringify({ state_brief: sl.state_brief, active_methods: sl.active_methods }, null, 2)) + '</pre>'
           + '<div class="row">'
           + '<select id="sel-' + esc(sl.slot_id) + '" style="max-width:240px">' + opts + '</select>'
-          + '<button onclick="bindSlot(\'' + esc(sl.slot_id) + '\')">' + (b ? '切换/重绑伴玩' : '开启伴玩绑定') + '</button>'
-          + (b ? '<button class="secondary" onclick="unbindSlot(\'' + esc(sl.slot_id) + '\')">断开</button>' : '')
+          + '<button data-action="bind">' + (b ? '切换/重绑伴玩' : '开启伴玩绑定') + '</button>'
+          + (b ? '<button class="secondary" data-action="unbind">断开</button>' : '')
           + '</div>'
           + (b ? ('<div class="row" style="margin-top:10px">'
-            + '<input id="cmd-' + esc(sl.slot_id) + '" onkeydown="if(event.key===\'Enter\')invokeSlot(\'' + esc(sl.slot_id) + '\')" placeholder="向伴玩智能体发送指令（如：将所有箱子推到目标位置 / 往上推箱子）" style="flex:1">'
-            + '<button class="ok" onclick="invokeSlot(\'' + esc(sl.slot_id) + '\')">请求伴玩服务</button>'
+            + '<input id="cmd-' + esc(sl.slot_id) + '" data-slot-command placeholder="向伴玩智能体发送指令（如：将所有箱子推到目标位置 / 往上推箱子）" style="flex:1">'
+            + '<button class="ok" data-action="invoke">请求伴玩服务</button>'
             + '</div>') : '')
           + '</div>';
       }).join('');
@@ -534,7 +716,7 @@ async function refreshAll() {
       document.getElementById('ledger-table').innerHTML = lhtml;
     }
   } catch (e) {
-    if (String(e.message).includes('登录')) logout();
+    if (generation === refreshGeneration && authToken === tokenAtStart && String(e.message).includes('登录')) logout();
   }
 }
 

@@ -1,9 +1,10 @@
 //! Strict RFC 8259 JSON parser and RFC 8785 (JCS) canonical serializer with UTF-16 key ordering.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 use crate::sha256::domain_sha256_hex;
+
+mod write;
 
 pub type JsonObject = BTreeMap<String, JsonValue>;
 pub type JsonArray = Vec<JsonValue>;
@@ -413,75 +414,8 @@ pub fn parse_strict_json(src: &str) -> Result<JsonValue, String> {
     Ok(val)
 }
 
-fn write_jcs_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x09' => out.push_str("\\t"),
-            '\x0a' => out.push_str("\\n"),
-            '\x0c' => out.push_str("\\f"),
-            '\x0d' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-fn write_jcs_float(out: &mut String, f: f64) -> Result<(), String> {
-    crate::jcs_number::write_float(out, f)
-}
-
-fn write_jcs_value(out: &mut String, val: &JsonValue, depth: usize) -> Result<(), String> {
-    if depth > MAX_JSON_DEPTH {
-        return Err("JSON nesting depth exceeds 64".to_owned());
-    }
-    match val {
-        JsonValue::Null => out.push_str("null"),
-        JsonValue::Bool(true) => out.push_str("true"),
-        JsonValue::Bool(false) => out.push_str("false"),
-        // JCS numbers use IEEE-754 binary64 even when the host stores an i64.
-        JsonValue::Int(i) => write_jcs_float(out, *i as f64)?,
-        JsonValue::Float(f) => write_jcs_float(out, *f)?,
-        JsonValue::Str(s) => write_jcs_string(out, s),
-        JsonValue::Array(items) => {
-            out.push('[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_jcs_value(out, item, depth + 1)?;
-            }
-            out.push(']');
-        }
-        JsonValue::Object(map) => {
-            out.push('{');
-            let mut entries: Vec<(&String, &JsonValue)> = map.iter().collect();
-            // RFC 8785 §3.2.3 lexicographic sort by UTF-16 code units
-            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
-            for (idx, (k, v)) in entries.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_jcs_string(out, k);
-                out.push(':');
-                write_jcs_value(out, v, depth + 1)?;
-            }
-            out.push('}');
-        }
-    }
-    Ok(())
-}
-
 pub fn canonicalize_utf8(val: &JsonValue) -> Result<String, String> {
-    let mut out = String::new();
-    write_jcs_value(&mut out, val, 0)?;
-    Ok(out)
+    write::canonicalize(val)
 }
 
 pub fn digest_sha256(domain_tag: &str, val: &JsonValue) -> Result<String, String> {

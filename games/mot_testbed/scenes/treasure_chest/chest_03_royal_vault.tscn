@@ -1,0 +1,16 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/treasure_chest/common/treasure_chest_stage_base.gd" id="1_chest"]
+
+[node name="Chest03RoyalVault" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_chest")
+stage_id = "chest_03_royal_vault"
+stage_number = 3
+stage_title = "03 · 王座密室"
+preset_rewards = PackedInt32Array(100, 1, 10)

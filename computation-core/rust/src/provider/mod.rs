@@ -1,8 +1,12 @@
 pub mod http;
 pub mod llm;
+mod memory_observation;
+mod memory_remote;
 pub mod session;
 pub mod store;
 pub mod transport;
+
+pub use memory_remote::MemorySearchConfig;
 
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +38,44 @@ pub struct ProviderConfig {
     pub db_path: String,
     pub pricing: PricingConfig,
     pub heartbeat_interval_sec: u64,
+    pub idle_evict_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextQuerySpec {
+    pub slice_keys: Vec<String>,
+    pub keywords: Vec<String>,
+    pub entry_ids: Vec<String>,
+    pub limit_per_slice: usize,
+}
+
+impl ContextQuerySpec {
+    pub fn to_wire_json(&self) -> Value {
+        json!({
+            "slice_keys": self.slice_keys,
+            "keywords": self.keywords,
+            "entry_ids": self.entry_ids,
+            "limit_per_slice": if self.limit_per_slice == 0 { 10 } else { self.limit_per_slice.min(32) },
+        })
+    }
+
+    pub fn dedup_signature(&self) -> String {
+        let mut sk = self.slice_keys.clone();
+        sk.sort();
+        sk.dedup();
+        let mut kw = self.keywords.clone();
+        kw.sort();
+        kw.dedup();
+        let mut ids = self.entry_ids.clone();
+        ids.sort();
+        ids.dedup();
+        let limit = if self.limit_per_slice == 0 {
+            10
+        } else {
+            self.limit_per_slice.min(32)
+        };
+        format!("s={sk:?}|k={kw:?}|id={ids:?}|limit={limit}")
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,7 +101,7 @@ impl UsageMetrics {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlannedStep {
     pub method_id: String,
     pub actor: String,
@@ -77,6 +119,11 @@ impl PlannedStep {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpeningHandoff {
+    Deliberate,
+}
+
 #[derive(Clone, Debug)]
 pub struct PlanOutput {
     pub intent_summary: String,
@@ -86,6 +133,8 @@ pub struct PlanOutput {
     pub audience: String,
     pub memory_note: Option<String>,
     pub steps: Vec<PlannedStep>,
+    pub context_queries: Vec<ContextQuerySpec>,
+    pub handoff: Option<OpeningHandoff>,
     pub usage: UsageMetrics,
 }
 
@@ -126,3 +175,5 @@ pub fn now_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
+#[cfg(test)]
+mod perf;

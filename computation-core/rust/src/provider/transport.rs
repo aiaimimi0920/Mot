@@ -2,9 +2,9 @@ use crate::id;
 use crate::provider::now_ms;
 use g2a_origin::{jcs, G2A_WIRE_VERSION};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -29,12 +29,21 @@ fn direct_agent(fast: bool) -> &'static ureq::Agent {
 }
 
 pub type HubEventCallback = Arc<dyn Fn(String, Value) + Send + Sync>;
+type EventKey = (String, String, String);
+type RelayReply = Result<(u16, Value), String>;
+const SEEN_EVENT_CAPACITY: usize = 512;
 
 struct RelayState {
     downlinks: HashMap<String, Vec<SyncSender<String>>>,
-    pending_replies: HashMap<String, SyncSender<(u16, String)>>,
-    seen_events: VecDeque<(String, String, String)>,
+    pending_replies: HashMap<String, PendingReply>,
+    seen_events: VecDeque<EventKey>,
+    seen_events_set: HashSet<EventKey>,
     event_callback: Option<HubEventCallback>,
+}
+
+struct PendingReply {
+    hub_id: String,
+    sender: SyncSender<RelayReply>,
 }
 
 pub struct RelayBridge {
@@ -54,6 +63,7 @@ impl RelayBridge {
                 downlinks: HashMap::new(),
                 pending_replies: HashMap::new(),
                 seen_events: VecDeque::new(),
+                seen_events_set: HashSet::new(),
                 event_callback: None,
             }),
         }
@@ -88,7 +98,7 @@ impl RelayBridge {
         rx
     }
 
-    pub fn handle_uplink(&self, hub_id: &str, frame: Value) -> Result<(), String> {
+    pub fn handle_uplink(&self, hub_id: &str, mut frame: Value) -> Result<(), String> {
         let kind = frame["kind"].as_str().unwrap_or("");
         match kind {
             "reply" => {
@@ -96,18 +106,24 @@ impl RelayBridge {
                     .as_str()
                     .ok_or_else(|| "missing_tunnel_req_id".to_string())?;
                 let status = frame["http_status"].as_u64().unwrap_or(200) as u16;
-                let reply_raw = if frame["reply"].is_string() {
-                    frame["reply"].as_str().unwrap_or("{}").to_string()
-                } else {
-                    frame["reply"].to_string()
-                };
-                let tx = self
-                    .inner
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.pending_replies.remove(req_id));
-                if let Some(sender) = tx {
-                    let _ = sender.send((status, reply_raw));
+                let tx = self.inner.lock().ok().and_then(|mut g| {
+                    if g.pending_replies.get(req_id)?.hub_id != hub_id {
+                        return None;
+                    }
+                    g.pending_replies.remove(req_id)
+                });
+                if let Some(pending) = tx {
+                    let reply = frame
+                        .get_mut("reply")
+                        .map(Value::take)
+                        .unwrap_or(Value::Null);
+                    let reply = match reply {
+                        Value::String(raw) => {
+                            serde_json::from_str(&raw).map_err(|e| format!("core_bad_json: {e}"))
+                        }
+                        value => Ok(value),
+                    };
+                    let _ = pending.sender.send(reply.map(|value| (status, value)));
                 }
                 Ok(())
             }
@@ -125,21 +141,20 @@ impl RelayBridge {
                         .map_err(|_| "relay_poisoned".to_string())?;
                     if !event_id.is_empty() {
                         let key = (hub_id.to_string(), session_id, event_id);
-                        if guard.seen_events.contains(&key) {
+                        if !guard.seen_events_set.insert(key.clone()) {
                             return Ok(());
                         }
                         guard.seen_events.push_back(key);
-                        while guard.seen_events.len() > 512 {
-                            guard.seen_events.pop_front();
+                        if guard.seen_events.len() > SEEN_EVENT_CAPACITY {
+                            if let Some(oldest) = guard.seen_events.pop_front() {
+                                guard.seen_events_set.remove(&oldest);
+                            }
                         }
                     }
                     guard.event_callback.clone()
                 };
                 if let Some(callback) = cb {
-                    let hid = hub_id.to_string();
-                    std::thread::spawn(move || {
-                        callback(hid, ev);
-                    });
+                    callback(hub_id.to_string(), ev);
                 }
                 Ok(())
             }
@@ -151,18 +166,21 @@ impl RelayBridge {
         &self,
         hub_id: &str,
         core_bearer: &str,
-        envelope_raw: &str,
+        envelope: Value,
         timeout: Duration,
-    ) -> Result<(u16, String), String> {
+    ) -> RelayReply {
+        // A Value already guarantees valid JSON strings, unique keys and finite
+        // numbers in this crate. Preserve the strict request depth limit.
+        if !relay_envelope_depth_is_valid(&envelope, 0) {
+            return Err("invalid_request_json".to_string());
+        }
         let tunnel_req_id = format!("treq-{}", id().map_err(|e| e.to_string())?);
-        let body_val: Value =
-            serde_json::from_str(envelope_raw).map_err(|e| format!("bad_envelope: {e}"))?;
-        let downlink_frame = json!({
+        let mut frame = json!({
             "tunnel_req_id": tunnel_req_id,
             "core_bearer": core_bearer,
-            "body": body_val,
-        })
-        .to_string();
+        });
+        frame["body"] = envelope;
+        let downlink_frame = frame.to_string();
 
         let (reply_tx, reply_rx) = sync_channel(1);
         {
@@ -174,28 +192,40 @@ impl RelayBridge {
                 return Err(format!("hub_not_connected_to_relay: {hub_id}"));
             };
             let mut delivered = false;
+            let mut backpressured = false;
             senders.retain(|tx| {
-                if !delivered {
-                    if tx.try_send(downlink_frame.clone()).is_ok() {
+                if delivered {
+                    return true;
+                }
+                match tx.try_send(downlink_frame.clone()) {
+                    Ok(()) => {
                         delivered = true;
                         true
-                    } else {
-                        false
                     }
-                } else {
-                    true
+                    Err(TrySendError::Full(_)) => {
+                        backpressured = true;
+                        true
+                    }
+                    Err(TrySendError::Disconnected(_)) => false,
                 }
             });
             if !delivered {
+                if backpressured {
+                    return Err(format!("hub_downlink_backpressured: {hub_id}"));
+                }
                 return Err(format!("hub_downlink_disconnected: {hub_id}"));
             }
-            guard
-                .pending_replies
-                .insert(tunnel_req_id.clone(), reply_tx);
+            guard.pending_replies.insert(
+                tunnel_req_id.clone(),
+                PendingReply {
+                    hub_id: hub_id.to_string(),
+                    sender: reply_tx,
+                },
+            );
         }
 
         match reply_rx.recv_timeout(timeout) {
-            Ok(pair) => Ok(pair),
+            Ok(reply) => reply,
             Err(_) => {
                 if let Ok(mut guard) = self.inner.lock() {
                     guard.pending_replies.remove(&tunnel_req_id);
@@ -203,6 +233,151 @@ impl RelayBridge {
                 Err("relay_reply_timeout".to_string())
             }
         }
+    }
+}
+
+fn relay_envelope_depth_is_valid(value: &Value, depth: usize) -> bool {
+    depth <= 64
+        && match value {
+            Value::Array(values) => values
+                .iter()
+                .all(|v| relay_envelope_depth_is_valid(v, depth + 1)),
+            Value::Object(fields) => fields
+                .values()
+                .all(|v| relay_envelope_depth_is_valid(v, depth + 1)),
+            _ => true,
+        }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn relay_passes_native_values_and_decodes_legacy_string_replies() {
+        let relay = RelayBridge::new();
+        let down = relay.subscribe_downlink("hub-a");
+        let envelope = json!({"payload": {"nested": ["text", null, {"count": 42}]}});
+        let result = json!({"result": {"present": true}});
+        for reply in [result.clone(), json!(result.to_string()), json!("{invalid")] {
+            std::thread::scope(|scope| {
+                let expected_error = reply == "{invalid";
+                let call = scope.spawn(|| {
+                    relay.call_via_relay(
+                        "hub-a",
+                        "test-token",
+                        envelope.clone(),
+                        Duration::from_secs(2),
+                    )
+                });
+                let raw = down.recv_timeout(Duration::from_secs(2)).unwrap();
+                let frame: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(frame["body"], envelope);
+                assert_eq!(frame["core_bearer"], "test-token");
+                relay
+                    .handle_uplink(
+                        "hub-a",
+                        json!({
+                            "kind": "reply", "tunnel_req_id": frame["tunnel_req_id"],
+                            "http_status": 202, "reply": reply,
+                        }),
+                    )
+                    .unwrap();
+                let received = call.join().unwrap();
+                if expected_error {
+                    assert!(received.unwrap_err().starts_with("core_bad_json:"));
+                } else {
+                    assert_eq!(received.unwrap(), (202, result.clone()));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn relay_deduplicates_events_in_a_bounded_fifo() {
+        let relay = RelayBridge::new();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&delivered);
+        relay.set_event_callback(Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        let send = |hub: &str, session: &str, id: &str| {
+            relay
+                .handle_uplink(
+                    hub,
+                    json!({
+                        "kind": "event", "event": {"session_id": session, "event_id": id}
+                    }),
+                )
+                .unwrap();
+        };
+        send("hub-b", "s1", "same-id");
+        send("hub-a", "s2", "same-id");
+        send("hub-a", "s1", "same-id");
+        send("hub-a", "s1", "same-id");
+        send("hub-a", "s1", "");
+        send("hub-a", "s1", "");
+        assert_eq!(delivered.load(Ordering::Relaxed), 5);
+
+        for i in 0..509 {
+            send("hub-a", "s1", &i.to_string());
+        }
+        send("hub-b", "s1", "same-id"); // Still present; duplicate does not move it to the back.
+        assert_eq!(delivered.load(Ordering::Relaxed), 514);
+        send("hub-a", "s1", "new");
+        send("hub-b", "s1", "same-id"); // The 513th unique event evicted this key.
+        send("hub-a", "s1", "same-id"); // Still present, scoped to this hub and session.
+        assert_eq!(delivered.load(Ordering::Relaxed), 516);
+        let state = relay.inner.lock().unwrap();
+        assert_eq!(state.seen_events.len(), 512);
+        assert_eq!(state.seen_events_set.len(), 512);
+        assert!(state
+            .seen_events
+            .iter()
+            .all(|key| state.seen_events_set.contains(key)));
+    }
+
+    #[test]
+    fn full_downlink_can_deliver_after_draining() {
+        let relay = RelayBridge::new();
+        let rx = relay.subscribe_downlink("hub-a");
+        let tx = relay.inner.lock().unwrap().downlinks["hub-a"][0].clone();
+        for _ in 0..64 {
+            tx.try_send(String::new()).unwrap();
+        }
+        assert_eq!(
+            relay
+                .call_via_relay("hub-a", "", json!({}), Duration::ZERO)
+                .unwrap_err(),
+            "hub_downlink_backpressured: hub-a"
+        );
+        rx.try_recv().unwrap();
+        assert_eq!(
+            relay
+                .call_via_relay("hub-a", "", json!({}), Duration::ZERO)
+                .unwrap_err(),
+            "relay_reply_timeout"
+        );
+        assert_eq!(relay.connected_hubs_count(), 1);
+    }
+
+    #[test]
+    fn unrelated_hub_cannot_consume_pending_reply() {
+        let relay = RelayBridge::new();
+        let (sender, rx) = sync_channel(1);
+        relay.inner.lock().unwrap().pending_replies.insert(
+            "test".into(),
+            PendingReply {
+                hub_id: "hub-a".into(),
+                sender,
+            },
+        );
+        let reply = json!({"kind": "reply", "tunnel_req_id": "test", "reply": {"ok": true}});
+        relay.handle_uplink("hub-b", reply.clone()).unwrap();
+        assert!(rx.try_recv().is_err());
+        relay.handle_uplink("hub-a", reply).unwrap();
+        assert_eq!(rx.try_recv().unwrap().unwrap().0, 200);
     }
 }
 
@@ -251,27 +426,28 @@ impl CoreEndpoint {
         if let Some(sid) = session {
             env["session_id"] = json!(sid);
         }
-        let canonical = jcs::canonicalize_utf8(
-            &jcs::parse_strict_json(&env.to_string()).map_err(|_| "invalid_request_json")?,
-        )
-        .map_err(|_| "jcs_canonicalize_failed")?;
-
-        let is_fast = matches!(op, "session.heartbeat" | "context.pull" | "session.close");
+        let is_fast = matches!(
+            op,
+            "session.heartbeat" | "context.pull" | "context.query" | "session.close"
+        );
         let timeout = if is_fast {
             Duration::from_secs(6)
         } else {
             Duration::from_secs(35)
         };
 
-        let (status, raw_reply) = match self {
+        let (status, v) = match self {
             Self::Direct {
                 core_url,
                 core_token,
             } => {
+                let canonical = jcs::canonicalize_utf8(
+                    &jcs::parse_strict_json(&env.to_string())
+                        .map_err(|_| "invalid_request_json")?,
+                )
+                .map_err(|_| "jcs_canonicalize_failed")?;
                 let agent = direct_agent(is_fast);
-                let mut req = agent
-                    .post(core_url)
-                    .set("Content-Type", "application/json");
+                let mut req = agent.post(core_url).set("Content-Type", "application/json");
                 if !core_token.trim().is_empty() {
                     req = req.set("Authorization", &format!("Bearer {}", core_token.trim()));
                 }
@@ -285,17 +461,17 @@ impl CoreEndpoint {
                     .take(1 << 20)
                     .read_to_string(&mut buf)
                     .map_err(|e| format!("core_read_failed: {e}"))?;
-                (code, buf)
+                let reply =
+                    serde_json::from_str(&buf).map_err(|e| format!("core_bad_json: {e}"))?;
+                (code, reply)
             }
             Self::Relay {
                 hub_id,
                 core_token,
                 relay,
-            } => relay.call_via_relay(hub_id, core_token, &canonical, timeout)?,
+            } => relay.call_via_relay(hub_id, core_token, env, timeout)?,
         };
 
-        let v: Value =
-            serde_json::from_str(&raw_reply).map_err(|e| format!("core_bad_json: {e}"))?;
         if v["request_id"].as_str() != Some(req_id.as_str())
             || v["g2a_version"].as_str() != Some(G2A_WIRE_VERSION)
         {
@@ -335,9 +511,9 @@ impl CoreEndpoint {
             && v["result"].is_object()
             && v["error"].is_null()
         {
-            Ok(v["result"].clone())
+            Ok(v["result"].take())
         } else if v["error"].is_object() {
-            Err(v["error"].clone())
+            Err(v["error"].take())
         } else {
             Err(json!({"code": "hub_rejected", "message": "Core call not accepted"}))
         }

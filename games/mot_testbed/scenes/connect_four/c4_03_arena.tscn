@@ -1,0 +1,19 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/connect_four/common/connect_four_stage_base.gd" id="1_c4"]
+
+[node name="C403Arena" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_c4")
+stage_id = "c4_03_arena"
+stage_number = 3
+stage_title = "03 · 冠军擂台"
+rival_name = "擂台高手"
+ai_level = 2
+preset_player_json = "[]"
+preset_rival_json = "[]"

@@ -1,0 +1,18 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/lights_out/common/lights_out_stage_base.gd" id="1_lo"]
+
+[node name="Lights01Triad" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_lo")
+stage_id = "lights_01_triad"
+stage_number = 1
+stage_title = "01 · 三阶星阵"
+default_grid_size = 3
+default_max_flips = 6
+initial_lit_json = "[[1,1],[1,2],[2,1],[2,3],[3,2],[3,3]]"

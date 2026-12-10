@@ -253,13 +253,9 @@ pub(super) fn read_http_response(
     stream: &mut TcpStream,
 ) -> Result<(u16, String, bool), std::io::Error> {
     let mut reader = BufReader::new(stream);
+    let mut head = reader.by_ref().take(64 * 1024);
     let mut status_line = String::new();
-    if reader.read_line(&mut status_line)? == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "EOF reading status",
-        ));
-    }
+    read_bounded_response_line(&mut head, &mut status_line)?;
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -269,22 +265,9 @@ pub(super) fn read_http_response(
         })?;
     let mut content_len = None;
     let mut close_conn = false;
-    let mut header_bytes = status_line.len();
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "EOF reading headers",
-            ));
-        }
-        header_bytes += line.len();
-        if header_bytes > 64 * 1024 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "HTTP headers too large",
-            ));
-        }
+        read_bounded_response_line(&mut head, &mut line)?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -319,4 +302,39 @@ pub(super) fn read_http_response(
     let s = String::from_utf8(body)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok((status, s, close_conn))
+}
+
+fn read_bounded_response_line(
+    reader: &mut std::io::Take<impl BufRead>,
+    line: &mut String,
+) -> std::io::Result<()> {
+    reader.read_line(line)?;
+    if line.ends_with('\n') {
+        return Ok(());
+    }
+    if reader.limit() == 0 {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "HTTP headers too large",
+        ))
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "EOF reading HTTP headers",
+        ))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn response_head_stops_before_unterminated_line_grows() {
+    let mut input = std::io::Cursor::new(b"123456789").take(6);
+    let mut line = String::new();
+    assert_eq!(
+        read_bounded_response_line(&mut input, &mut line)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(line, "123456");
 }

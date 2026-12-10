@@ -1,0 +1,19 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/connect_four/common/connect_four_stage_base.gd" id="1_c4"]
+
+[node name="C402Tactics" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_c4")
+stage_id = "c4_02_tactics"
+stage_number = 2
+stage_title = "02 · 重力残局"
+rival_name = "战术教官"
+ai_level = 2
+preset_player_json = "[[1,1],[1,2],[1,4],[2,3],[2,4],[3,1]]"
+preset_rival_json = "[[1,3],[1,5],[2,1],[2,2],[3,2],[3,3],[3,4]]"

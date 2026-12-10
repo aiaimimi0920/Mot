@@ -144,41 +144,51 @@ func runServe(args []string) error {
 
 	// Auto-attach incoming game slots when --provider-url is specified
 	if strings.TrimSpace(*providerURL) != "" {
+		lifecycleWake, unsubLifecycle := engine.SubscribeLifecycleWake()
+		activityWake, unsubActivity := bridge.SubscribeActivityWake()
 		go func() {
-			ticker := time.NewTicker(400 * time.Millisecond)
+			defer unsubLifecycle()
+			defer unsubActivity()
+			ticker := time.NewTicker(1200 * time.Millisecond)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-stopCh:
 					return
-				case <-ticker.C:
-					slots := providerbridge.InspectStandardizedSlots(engine)
-					for _, sl := range slots {
-						if !sl.PlayerOnline {
-							continue
+				default:
+				}
+				for _, sl := range providerbridge.InspectOnlineSlots(engine) {
+					if !sl.PlayerOnline {
+						continue
+					}
+					if !bridge.HasLiveBinding(sl.SlotID) {
+						b, errAttach := bridge.AttachSlot(providerbridge.AttachRequest{
+							SlotID:            sl.SlotID,
+							TenantID:          "cli-local",
+							ProviderID:        *providerID,
+							ProviderURL:       *providerURL,
+							ProviderAPIKey:    *providerKey,
+							AllowInsecureHTTP: *allowInsecure,
+							HubID:             *hubID,
+							CoreID:            *providerID,
+							CoreToken:         *providerID,
+							PlannerMode:       *plannerMode,
+						})
+						if errAttach == nil {
+							log.Printf("[mot-hub-cli] Auto-attached slot %s <-> provider %s (session=%s)", sl.SlotID, b.ProviderURL, b.ProviderSessionID)
 						}
-						if _, bound := bridge.GetBinding(sl.SlotID); !bound {
-							b, errAttach := bridge.AttachSlot(providerbridge.AttachRequest{
-								SlotID:            sl.SlotID,
-								TenantID:          "cli-local",
-								ProviderID:        *providerID,
-								ProviderURL:       *providerURL,
-								ProviderAPIKey:    *providerKey,
-								AllowInsecureHTTP: *allowInsecure,
-								HubID:             *hubID,
-								CoreID:            *providerID,
-								CoreToken:         *providerID,
-								PlannerMode:       *plannerMode,
-							})
-							if errAttach == nil {
-								log.Printf("[mot-hub-cli] Auto-attached slot %s <-> provider %s (session=%s)", sl.SlotID, b.ProviderURL, b.ProviderSessionID)
-							}
-						} else if acts, _, errAct := bridge.DrainNewActivities(sl.SlotID); errAct == nil {
-							for _, a := range acts {
-								log.Printf("[mot-hub-cli] Slot %s bidirectional turn #%d: intent=%q queue=%v tokens=%d", sl.SlotID, a.Seq, a.IntentSummary, a.QueueState, a.Usage.TotalTokens)
-							}
+					} else if acts, _, errAct := bridge.DrainNewActivities(sl.SlotID); errAct == nil {
+						for _, a := range acts {
+							log.Printf("[mot-hub-cli] Slot %s bidirectional turn #%d: intent=%q queue=%v tokens=%d", sl.SlotID, a.Seq, a.IntentSummary, a.QueueState, a.Usage.TotalTokens)
 						}
 					}
+				}
+				select {
+				case <-stopCh:
+					return
+				case <-lifecycleWake:
+				case <-activityWake:
+				case <-ticker.C:
 				}
 			}
 		}()

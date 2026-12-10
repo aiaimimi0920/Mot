@@ -1,0 +1,20 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/pixel_merchant/common/pixel_merchant_stage_base.gd" id="1_mer"]
+
+[node name="Merchant03Shortage" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_mer")
+stage_id = "merchant_03_shortage"
+stage_number = 3
+stage_title = "03 · 限购商路"
+start_town_id = 2
+initial_gold = 400
+wagon_capacity = 5
+max_days = 2
+town3_tribute_stock = 2

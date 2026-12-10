@@ -57,6 +57,10 @@ computation-core/**/[Bb]in/
 computation-core/**/[Oo]bj/
 computation-core/typescript/dist/
 computation-core/typescript/node_modules/
+/computation-core/rust/target-live/
+/computation-core/rust/target-test/
+/computation-core/rust/target-voice-build/
+/voice-engine/rust/target/
 intelligent-hub/bin/
 release-artifacts/
 computation-core/*.db

@@ -1,0 +1,20 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/water_jugs/common/water_jugs_stage_base.gd" id="1_wj"]
+
+[node name="Jugs03BezoutTrap" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_wj")
+stage_id = "jugs_03_bezout_trap"
+stage_number = 3
+stage_title = "03 · 偶壶死局"
+default_cap_a = 6
+default_cap_b = 4
+default_target_liters = 3
+default_target_mode = "either"
+default_max_ops = 10

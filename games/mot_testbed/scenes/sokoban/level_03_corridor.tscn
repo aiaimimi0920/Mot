@@ -1,0 +1,17 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/sokoban/common/sokoban_stage_base.gd" id="1_stage"]
+
+[node name="SokobanLevel03Corridor" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_stage")
+stage_id = "sokoban_03_corridor"
+stage_number = 3
+stage_title = "03 · 回旋走廊"
+stage_description = "中央带隔墙走廊，测试绕开障碍物调整推箱方位的空间几何推理。"
+board_rows = PackedStringArray("#########", "# .   . #", "#  $ $  #", "#  # #  #", "#   @   #", "#       #", "#########")

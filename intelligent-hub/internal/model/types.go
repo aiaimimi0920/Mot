@@ -158,8 +158,56 @@ type OriginSyncFrame struct {
 	SettledExecutions   []OriginExecuteReply      `json:"settled_executions"`
 	VisualRef           map[string]any            `json:"visual_ref,omitempty"`
 	AudioRef            map[string]any            `json:"audio_ref,omitempty"`
-	AllowedTimelineTags []string                  `json:"allowed_timeline_tags,omitempty"`
-	ExtensionsData      map[string]map[string]any `json:"extensions_data,omitempty"`
+	AllowedTimelineTags []string                    `json:"allowed_timeline_tags,omitempty"`
+	ExtensionsData      map[string]map[string]any   `json:"extensions_data,omitempty"`
+	ColdSlices          map[string]ColdCatalogSlice `json:"cold_slices,omitempty"`
+}
+
+type ColdCatalogSlice struct {
+	SliceKey    string           `json:"slice_key"`
+	Title       string           `json:"title"`
+	Description string           `json:"description,omitempty"`
+	Tags        []string         `json:"tags,omitempty"`
+	Entries     []map[string]any `json:"entries"`
+}
+
+type OriginColdSyncPayload struct {
+	SlotID string                      `json:"slot_id"`
+	Epoch  int64                       `json:"epoch"`
+	Mode   string                      `json:"mode"` // "full" | "upsert"
+	Slices map[string]ColdCatalogSlice `json:"slices"`
+}
+
+type ColdSliceDescriptor struct {
+	SliceKey    string   `json:"slice_key"`
+	Title       string   `json:"title"`
+	Description string   `json:"description,omitempty"`
+	Tags        []string `json:"tags,omitempty"`
+	EntryCount  int      `json:"entry_count"`
+}
+
+type ContextQueryRequest struct {
+	SliceKeys     []string `json:"slice_keys,omitempty"`
+	Keywords      []string `json:"keywords,omitempty"`
+	EntryIDs      []string `json:"entry_ids,omitempty"`
+	LimitPerSlice int      `json:"limit_per_slice,omitempty"`
+}
+
+type ContextQuerySliceHit struct {
+	SliceKey     string           `json:"slice_key"`
+	Title        string           `json:"title"`
+	TotalEntries int              `json:"total_entries"`
+	Truncated    bool             `json:"truncated,omitempty"`
+	Entries      []map[string]any `json:"entries"`
+}
+
+type ContextQueryReply struct {
+	SlotID               string                          `json:"slot_id"`
+	Epoch                int64                           `json:"epoch"`
+	Rev                  int64                           `json:"rev"`
+	Slices               map[string]ContextQuerySliceHit `json:"slices"`
+	TotalMatched         int                             `json:"total_matched"`
+	ServedFromLocalCache bool                            `json:"served_from_local_cache"`
 }
 
 type OriginPlayerEvent struct {
@@ -186,8 +234,10 @@ type ProjectedContext struct {
 	ActiveMethods         []ActiveMethodGrant       `json:"active_methods"`
 	VisualRef             map[string]any            `json:"visual_ref,omitempty"`
 	AudioRef              map[string]any            `json:"audio_ref,omitempty"`
-	AllowedTimelineTags   []string                  `json:"allowed_timeline_tags,omitempty"`
-	ExtensionsData        map[string]map[string]any `json:"extensions_data,omitempty"`
+	AllowedTimelineTags   []string                        `json:"allowed_timeline_tags,omitempty"`
+	ExtensionsData        map[string]map[string]any       `json:"extensions_data,omitempty"`
+	ColdCatalogIndex      []ColdSliceDescriptor           `json:"cold_catalog_index,omitempty"`
+	MatchedColdSlices     map[string]ContextQuerySliceHit `json:"matched_cold_slices,omitempty"`
 }
 
 type QueueStep struct {

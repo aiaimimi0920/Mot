@@ -1,0 +1,24 @@
+[package]
+name = "mot-voice-engine"
+version = "0.1.0"
+edition = "2021"
+default-run = "mot-voiced"
+license = "Apache-2.0"
+
+[lib]
+name = "mot_voice_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mot-voiced"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+cpal = "0.17.3"
+crossbeam-queue = "0.3"
+hound = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = { version = "=0.27.0", default-features = false, features = ["handshake"] }
+ureq = { version = "=2.12.1", default-features = false, features = ["native-tls"] }

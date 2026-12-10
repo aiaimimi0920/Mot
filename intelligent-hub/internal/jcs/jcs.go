@@ -9,10 +9,9 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
-	"strings"
-	"unicode/utf16"
+	"sync"
 	"unicode/utf8"
 	"unsafe"
 )
@@ -439,42 +438,55 @@ func isPureJSONAST(v any) bool {
 
 // CanonicalizeUTF8 converts any JSON-serializable Go value into RFC 8785 (JCS) canonical UTF-8 bytes.
 func CanonicalizeUTF8(value any) ([]byte, error) {
-	if isPureJSONAST(value) {
-		var buf bytes.Buffer
-		if err := writeCanonical(&buf, value); err != nil {
-			return nil, err
-		}
-		return buf.Bytes(), nil
-	}
-	if err := ValidateStrictValue(value); err != nil {
-		return nil, err
-	}
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return nil, err
-	}
-	normalized, err := ParseStrictJSON(raw)
-	if err != nil {
-		return nil, err
-	}
 	var buf bytes.Buffer
-	if err := writeCanonical(&buf, normalized); err != nil {
+	if err := canonicalizeInto(&buf, value); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
 }
 
+func canonicalizeInto(buf *bytes.Buffer, value any) error {
+	if isPureJSONAST(value) {
+		return writeCanonical(buf, value)
+	}
+	if err := ValidateStrictValue(value); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	normalized, err := ParseStrictJSON(raw)
+	if err != nil {
+		return err
+	}
+	return writeCanonical(buf, normalized)
+}
+
+var digestBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
 // DigestSHA256 computes jcs_sha256(domainTag, value) -> "sha256:<hex>".
 func DigestSHA256(domainTag string, value any) (string, error) {
-	canon, err := CanonicalizeUTF8(value)
+	buf := digestBuffers.Get().(*bytes.Buffer)
+	buf.WriteString(domainTag)
+	buf.WriteByte(0)
+	err := canonicalizeInto(buf, value)
+	var sum [sha256.Size]byte
+	if err == nil {
+		sum = sha256.Sum256(buf.Bytes())
+	}
+	if buf.Cap() <= 64<<10 {
+		buf.Reset()
+		digestBuffers.Put(buf)
+	}
 	if err != nil {
 		return "", err
 	}
-	h := sha256.New()
-	h.Write([]byte(domainTag))
-	h.Write([]byte{0})
-	h.Write(canon)
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+	const prefix = "sha256:"
+	var encoded [len(prefix) + 2*sha256.Size]byte
+	copy(encoded[:], prefix)
+	hex.Encode(encoded[len(prefix):], sum[:])
+	return string(encoded[:]), nil
 }
 
 func writeCanonical(buf *bytes.Buffer, v any) error {
@@ -497,11 +509,12 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 	case int64:
 		return writeCanonical(buf, float64(val))
 	case float64:
-		s, err := formatRFC8785Float(val)
+		var scratch [32]byte
+		s, err := appendRFC8785Float(scratch[:0], val)
 		if err != nil {
 			return err
 		}
-		buf.WriteString(s)
+		buf.Write(s)
 	case []any:
 		buf.WriteByte('[')
 		for i, item := range val {
@@ -514,16 +527,18 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 		}
 		buf.WriteByte(']')
 	case map[string]any:
-		keys := make([]string, 0, len(val))
+		var small [12]string
+		keys := small[:0]
+		if len(val) > len(small) {
+			keys = make([]string, 0, len(val))
+		}
 		for k := range val {
 			if !utf8.ValidString(k) {
 				return ErrInvalidJSON
 			}
 			keys = append(keys, k)
 		}
-		sort.Slice(keys, func(i, j int) bool {
-			return lessUTF16(keys[i], keys[j])
-		})
+		slices.SortFunc(keys, compareUTF16)
 		buf.WriteByte('{')
 		for i, k := range keys {
 			if i > 0 {
@@ -542,37 +557,43 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 	return nil
 }
 
-func isASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			return false
+func compareUTF16(a, b string) int {
+	for len(a) > 0 && len(b) > 0 {
+		if a[0] < utf8.RuneSelf || b[0] < utf8.RuneSelf {
+			if a[0] != b[0] {
+				return int(a[0]) - int(b[0])
+			}
+			a, b = a[1:], b[1:]
+			continue
 		}
-	}
-	return true
-}
-
-func lessUTF16(a, b string) bool {
-	if isASCII(a) && isASCII(b) {
-		return a < b
-	}
-	ua := utf16.Encode([]rune(a))
-	ub := utf16.Encode([]rune(b))
-	n := len(ua)
-	if len(ub) < n {
-		n = len(ub)
-	}
-	for i := 0; i < n; i++ {
-		if ua[i] != ub[i] {
-			return ua[i] < ub[i]
+		ra, na := utf8.DecodeRuneInString(a)
+		rb, nb := utf8.DecodeRuneInString(b)
+		if ra != rb {
+			// Valid keys cannot contain surrogate code points. A supplementary
+			// rune compares as its surrogate pair, before BMP U+E000..U+FFFF.
+			if ra >= 0x10000 && rb >= 0xe000 && rb < 0x10000 {
+				return -1
+			}
+			if rb >= 0x10000 && ra >= 0xe000 && ra < 0x10000 {
+				return 1
+			}
+			return int(ra) - int(rb)
 		}
+		a, b = a[na:], b[nb:]
 	}
-	return len(ua) < len(ub)
+	return len(a) - len(b)
 }
 
 func writeCanonicalString(buf *bytes.Buffer, s string) {
 	buf.WriteByte('"')
-	for _, r := range s {
-		switch r {
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= ' ' && c != '"' && c != '\\' {
+			continue
+		}
+		buf.WriteString(s[start:i])
+		switch c {
 		case '"':
 			buf.WriteString(`\"`)
 		case '\\':
@@ -588,46 +609,37 @@ func writeCanonicalString(buf *bytes.Buffer, s string) {
 		case '\t':
 			buf.WriteString(`\t`)
 		default:
-			if r >= 0 && r <= 0x1F {
-				buf.WriteString(fmt.Sprintf(`\u%04x`, r))
-			} else {
-				buf.WriteRune(r)
-			}
+			const digits = "0123456789abcdef"
+			buf.WriteString(`\u00`)
+			buf.WriteByte(digits[c>>4])
+			buf.WriteByte(digits[c&15])
 		}
+		start = i + 1
 	}
+	buf.WriteString(s[start:])
 	buf.WriteByte('"')
 }
 
-func formatRFC8785Float(f float64) (string, error) {
+func appendRFC8785Float(dst []byte, f float64) ([]byte, error) {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return "", ErrNonFiniteFloat
+		return dst, ErrNonFiniteFloat
 	}
 	if f == 0 {
-		return "0", nil
+		return append(dst, '0'), nil
 	}
 	abs := math.Abs(f)
 	if abs >= 1e-6 && abs < 1e21 {
 		if math.Trunc(f) == f && abs <= 9007199254740991 {
-			return strconv.FormatInt(int64(f), 10), nil
+			return strconv.AppendInt(dst, int64(f), 10), nil
 		}
-		s := strconv.FormatFloat(f, 'f', -1, 64)
-		if strings.Contains(s, ".") {
-			s = strings.TrimRight(s, "0")
-			s = strings.TrimRight(s, ".")
-		}
-		return s, nil
+		return strconv.AppendFloat(dst, f, 'f', -1, 64), nil
 	}
-	// Scientific notation per ECMAScript / RFC 8785: lowercase 'e', explicit '+' or '-' without leading zero in exponent.
-	s := strconv.FormatFloat(f, 'e', -1, 64)
-	parts := strings.SplitN(s, "e", 2)
-	mant := parts[0]
-	if strings.Contains(mant, ".") {
-		mant = strings.TrimRight(mant, "0")
-		mant = strings.TrimRight(mant, ".")
+	out := strconv.AppendFloat(dst, f, 'e', -1, 64)
+	// 'e' format pads one-digit exponents; RFC 8785 does not.
+	n := len(out)
+	if out[n-4] == 'e' && out[n-2] == '0' {
+		out[n-2] = out[n-1]
+		out = out[:n-1]
 	}
-	expInt, _ := strconv.Atoi(parts[1])
-	if expInt >= 0 {
-		return fmt.Sprintf("%se+%d", mant, expInt), nil
-	}
-	return fmt.Sprintf("%se%d", mant, expInt), nil
+	return out, nil
 }

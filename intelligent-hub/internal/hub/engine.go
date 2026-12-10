@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -55,6 +56,7 @@ func DefaultConfig() Config {
 			"org.g2a.narrative.timeline.v1":  true,
 			"org.g2a.sim.batch_blueprint.v1": true,
 			"org.g2a.commerce.catalog.v1":    true,
+			companionReactionExtension:       true,
 		},
 		RateLimitPerWindow: 240,
 		RateLimitWindowMs:  1000,
@@ -426,6 +428,8 @@ type Engine struct {
 
 	dashMu   sync.Mutex
 	dashSubs map[chan struct{}]struct{}
+
+	lifecycleWake WakeBroadcaster
 }
 
 func NewEngine(cfg Config, persistence *store.PersistencePort, originClient OriginClientPort, pushStream *EventStreamHub, consent *TrustedConsentBroker) *Engine {
@@ -449,7 +453,6 @@ func NewEngine(cfg Config, persistence *store.PersistencePort, originClient Orig
 		outboundOrigin: outboundBroker,
 		pushStream:     pushStream,
 		consent:        consent,
-		signalCh:       make(chan struct{}),
 		dashSubs:       make(map[chan struct{}]struct{}),
 	}
 	consent.SetOnChange(eng.NotifyDashboard)
@@ -460,6 +463,11 @@ func (e *Engine) PushStream() *EventStreamHub                 { return e.pushStr
 func (e *Engine) Consent() *TrustedConsentBroker              { return e.consent }
 func (e *Engine) Persistence() *store.PersistencePort         { return e.persistence }
 func (e *Engine) OutboundOrigin() *OriginOutboundStreamBroker { return e.outboundOrigin }
+
+// SubscribeLifecycleWake signals when workers should recheck slot bindings.
+func (e *Engine) SubscribeLifecycleWake() (<-chan struct{}, func()) {
+	return e.lifecycleWake.Subscribe()
+}
 
 func (e *Engine) SubscribeDashboard() (chan struct{}, func()) {
 	ch := make(chan struct{}, 1)
@@ -486,19 +494,34 @@ func (e *Engine) NotifyDashboard() {
 
 func (e *Engine) broadcastWakeup() {
 	e.signalMu.Lock()
-	close(e.signalCh)
-	e.signalCh = make(chan struct{})
+	if e.signalCh != nil {
+		close(e.signalCh)
+		e.signalCh = nil
+	}
 	e.signalMu.Unlock()
 	e.NotifyDashboard()
 }
 
-func (e *Engine) waitWakeup(timeout time.Duration) {
+func (e *Engine) prepareWakeup() <-chan struct{} {
 	e.signalMu.Lock()
-	ch := e.signalCh
-	e.signalMu.Unlock()
+	defer e.signalMu.Unlock()
+	if e.signalCh == nil {
+		e.signalCh = make(chan struct{})
+	}
+	return e.signalCh
+}
+
+func (e *Engine) awaitPreparedWakeup(ch <-chan struct{}, timeout time.Duration) {
 	select {
 	case <-ch:
-	case <-time.After(timeout):
+		return // The broadcast already happened; no timer is needed.
+	default:
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
 	}
 }
 
@@ -669,6 +692,7 @@ func (e *Engine) HandleOriginCapabilities(payload model.OriginCapabilitiesPayloa
 		return out, nil
 	})
 	if gErr == nil {
+		e.lifecycleWake.Notify()
 		if len(outcome.cancels) > 0 || len(outcome.closedSessions) > 0 {
 			e.broadcastWakeup()
 		}
@@ -728,10 +752,6 @@ func (e *Engine) HandleOriginSync(frame model.OriginSyncFrame) *model.G2AError {
 			}
 			d.SlotViews[frame.SlotID] = view
 		}
-		if view.SettledExecutions == nil {
-			view.SettledExecutions = make(map[string]model.OriginExecuteReply)
-		}
-
 		var cancels []cancelTarget
 		var popped [][2]string
 		if frame.Epoch < view.Epoch {
@@ -754,6 +774,7 @@ func (e *Engine) HandleOriginSync(frame model.OriginSyncFrame) *model.G2AError {
 				view.Methods[store.MethodKey(g.MethodID, g.Actor)] = g
 			}
 			if frame.Epoch > oldEpoch {
+				view.LatestAudio = nil
 				cancels, popped = e.abortObsoleteEpochQueuesInTx(d, frame.SlotID, frame.Epoch)
 			}
 			if frame.ExtensionsData != nil {
@@ -767,6 +788,9 @@ func (e *Engine) HandleOriginSync(frame model.OriginSyncFrame) *model.G2AError {
 				}
 			} else {
 				view.ExtensionsData = nil
+			}
+			if len(frame.ColdSlices) > 0 {
+				d.UpsertColdCatalog(frame.SlotID, "full", frame.ColdSlices)
 			}
 		} else {
 			if frame.BaseRev == nil || *frame.BaseRev != view.Rev {
@@ -798,14 +822,23 @@ func (e *Engine) HandleOriginSync(frame model.OriginSyncFrame) *model.G2AError {
 					view.ExtensionsData[ek] = cp
 				}
 			}
+			if len(frame.ColdSlices) > 0 {
+				d.UpsertColdCatalog(frame.SlotID, "upsert", frame.ColdSlices)
+			}
 		}
 
 		// Atomically record optional multimodal frames, timeline tags, and bounded settled sustained-step executions!
+		if view.SettledExecutions == nil {
+			view.SettledExecutions = make(map[string]model.OriginExecuteReply)
+		}
 		if frame.VisualRef != nil {
 			view.LatestVisual = frame.VisualRef
 		}
 		if frame.AudioRef != nil {
-			view.LatestAudio = frame.AudioRef
+			view.LatestAudio = nil
+			if len(frame.AudioRef) != 0 {
+				view.LatestAudio = frame.AudioRef
+			}
 		}
 		if frame.AllowedTimelineTags != nil {
 			view.AllowedTimelineTags = append([]string(nil), frame.AllowedTimelineTags...)
@@ -817,15 +850,15 @@ func (e *Engine) HandleOriginSync(frame model.OriginSyncFrame) *model.G2AError {
 		// Adaptive quiet-period sleep throttling (§3.4 & Pseudocode §3.3):
 		// Push immediately on significant_event, OR wake up at throttled backoff cadence once IdleBackoffMs has elapsed.
 		now := e.cfg.ClockNowMs()
-		outPushes := make([]pendingPush, 0)
-		for _, sess := range d.ActiveSessionsForSlot(frame.SlotID) {
+		var outPushes []pendingPush
+		d.VisitActiveSessionsForSlot(frame.SlotID, func(sess *store.SessionRecord) {
 			if frame.SignificantEvent {
 				sess.IdleBackoffMs = e.cfg.MinSyncIntervalMs
 				sess.NextAllowedPullMs = 0
 				sess.LastContextPushMs = now
 				outPushes = append(outPushes, pendingPush{
 					sessionID: sess.SessionID,
-					ctx:       e.projectContextInTx(d, sess, nil),
+					ctx:       e.projectSignificantContextInTx(d, sess, frame.Rev),
 				})
 			} else {
 				backoff := sess.IdleBackoffMs
@@ -847,30 +880,30 @@ func (e *Engine) HandleOriginSync(frame model.OriginSyncFrame) *model.G2AError {
 				}
 				sess.IdleBackoffMs = next
 			}
-		}
+		})
 		return syncTxResult{pushes: outPushes, cancels: cancels, popped: popped}, nil
 	}
 
-	useDurable := frame.Mode == "full"
-	if !useDurable {
-		useDurable, _ = store.ReadOnly(e.persistence, func(d *store.HubStoreData) (bool, *model.G2AError) {
-			v, ok := d.SlotViews[frame.SlotID]
-			return !ok || frame.Epoch != v.Epoch, nil
-		})
-	}
 	var (
 		txRes syncTxResult
 		gErr  *model.G2AError
 	)
-	if useDurable {
+	if frame.Mode == "full" {
 		txRes, gErr = store.Atomic(e.persistence, txFn)
 	} else {
+		// Deltas cannot create a view or change epochs. All rejection
+		// checks run under the write lock before changing the view.
 		txRes, gErr = store.MutateVolatile(e.persistence, txFn)
 	}
 	if gErr != nil {
 		return gErr
 	}
 
+	// Only a full sync can activate a new slot view. Ordinary deltas do not
+	// change presence and must not wake the auto-attach workers.
+	if frame.Mode == "full" {
+		e.lifecycleWake.Notify()
+	}
 	for _, pair := range txRes.popped {
 		e.consent.PopQueuePrompt(pair[0], pair[1])
 	}
@@ -886,6 +919,39 @@ func (e *Engine) HandleOriginSync(frame model.OriginSyncFrame) *model.G2AError {
 	return nil
 }
 
+// HandleOriginColdSync caches heavy public game catalogs/inventories/codices purely in Local Hub RAM
+// without bloating state_brief, disk ledgers, or remote Companion Agent memory.
+func (e *Engine) HandleOriginColdSync(payload model.OriginColdSyncPayload) (map[string]any, *model.G2AError) {
+	slotID := strings.TrimSpace(payload.SlotID)
+	if slotID == "" {
+		return nil, model.NewError(model.ErrInvalidArguments, 400, "slot_id is required")
+	}
+	mode := strings.TrimSpace(payload.Mode)
+	if mode == "" {
+		mode = "full"
+	}
+	if mode != "full" && mode != "upsert" {
+		return nil, model.NewError(model.ErrInvalidArguments, 400, "mode must be full or upsert")
+	}
+	res, gErr := store.MutateMemoryOnly(e.persistence, func(d *store.HubStoreData) (map[string]any, *model.G2AError) {
+		if view, ok := d.SlotViews[slotID]; ok && payload.Epoch > 0 && payload.Epoch < view.Epoch {
+			return nil, model.NewError(model.ErrStaleContext, 409, "Origin cold_sync epoch is older than active Hub epoch")
+		}
+		totalEntries := d.UpsertColdCatalog(slotID, mode, payload.Slices)
+		sliceCount, _ := d.ColdCatalogStatsForSlot(slotID)
+		return map[string]any{
+			"ok":            true,
+			"slot_id":       slotID,
+			"slices_cached": sliceCount,
+			"total_entries": totalEntries,
+		}, nil
+	})
+	if gErr == nil {
+		e.NotifyDashboard()
+	}
+	return res, gErr
+}
+
 type cancelTarget struct {
 	targetURL string
 	slotID    string
@@ -899,18 +965,28 @@ func (e *Engine) HandleOriginPlayerEvent(ev model.OriginPlayerEvent) *model.G2AE
 		return e.OnPlayerPresenceChanged(ev.SlotID, ev.Online, ev.RemainingOnlineHumans)
 
 	case "emergency_stop":
-		cancels, gErr := store.Atomic(e.persistence, func(d *store.HubStoreData) ([]cancelTarget, *model.G2AError) {
-			var list []cancelTarget
-			for _, sess := range d.ActiveSessionsForSlot(ev.SlotID) {
-				list = append(list, e.cancelAndFenceSessionQueuesInTx(d, sess)...)
-			}
-			return list, nil
+		type stopTargets struct {
+			sessions []string
+			cancels  []cancelTarget
+		}
+		targets, gErr := store.Atomic(e.persistence, func(d *store.HubStoreData) (stopTargets, *model.G2AError) {
+			var targets stopTargets
+			d.VisitActiveSessionsForSlot(ev.SlotID, func(sess *store.SessionRecord) {
+				targets.sessions = append(targets.sessions, sess.SessionID)
+				targets.cancels = append(targets.cancels, e.cancelAndFenceSessionQueuesInTx(d, sess)...)
+			})
+			return targets, nil
 		})
 		if gErr != nil {
 			return gErr
 		}
+		// Publish only after the queue fence commits, but before any slow Origin
+		// RPC. A session thinking without a queue must stop as well.
+		for _, sid := range targets.sessions {
+			e.pushStream.PushEvent(sid, "execution.stopped", map[string]any{"slot_id": ev.SlotID, "reason": "emergency_stop"})
+		}
 		e.broadcastWakeup()
-		for _, c := range cancels {
+		for _, c := range targets.cancels {
 			_, _ = e.originClient.Execute(c.targetURL, model.OriginExecuteRequest{
 				SlotID: c.slotID, Epoch: c.epoch, Kind: "cancel", ExecutionID: c.execID, Args: map[string]any{},
 			})
@@ -940,6 +1016,7 @@ func (e *Engine) HandleOriginPlayerEvent(ev model.OriginPlayerEvent) *model.G2AE
 		if gErr != nil {
 			return gErr
 		}
+		e.lifecycleWake.Notify()
 		for _, p := range pushes {
 			e.pushStream.PushEvent(p.sessionID, "context.push", p.ctx)
 		}
@@ -1005,6 +1082,7 @@ func (e *Engine) HandoffMeteredNPCSlot(slotID, newPlayerID string) *model.G2AErr
 	if gErr != nil {
 		return gErr
 	}
+	e.lifecycleWake.Notify()
 	for _, pair := range res.poppedPairs {
 		e.consent.PopQueuePrompt(pair[0], pair[1])
 	}
@@ -1076,6 +1154,7 @@ func (e *Engine) OnPlayerPresenceChanged(slotID string, online bool, remainingOn
 	if gErr != nil {
 		return gErr
 	}
+	e.lifecycleWake.Notify()
 	e.broadcastWakeup()
 	for _, sid := range closedSessions {
 		e.pushStream.PushEvent(sid, "session.closed", map[string]any{"reason": "player_offline"})
@@ -1357,6 +1436,35 @@ func (e *Engine) HandleContextPull(callerCoreID, sessionID string) (model.Projec
 		}
 		sess.NextAllowedPullMs = now + sess.IdleBackoffMs
 		return e.projectContextInTx(d, sess, nil), nil
+	})
+}
+
+// HandleContextQuery serves single-round batched cold-data queries directly from Local Hub RAM in <1ms
+// without interrupting the game's main loop or inflating state_brief.
+func (e *Engine) HandleContextQuery(callerCoreID, sessionID string, req model.ContextQueryRequest) (model.ContextQueryReply, *model.G2AError) {
+	return store.ReadOnly(e.persistence, func(d *store.HubStoreData) (model.ContextQueryReply, *model.G2AError) {
+		var zero model.ContextQueryReply
+		sess, gErr := d.GetSessionForCaller(sessionID, callerCoreID)
+		if gErr != nil {
+			return zero, gErr
+		}
+		if !sess.PlayerOnline || sess.State != "active" {
+			return zero, model.NewError(model.ErrPermissionDenied, 403, "Session not active")
+		}
+		var epoch, rev int64 = 1, 0
+		if view, ok := d.SlotViews[sess.Scope.SlotID]; ok && view != nil {
+			epoch = view.Epoch
+			rev = view.Rev
+		}
+		slicesHit, totalMatched := d.QueryColdCatalog(sess.Scope.SlotID, req)
+		return model.ContextQueryReply{
+			SlotID:               sess.Scope.SlotID,
+			Epoch:                epoch,
+			Rev:                  rev,
+			Slices:               slicesHit,
+			TotalMatched:         totalMatched,
+			ServedFromLocalCache: true,
+		}, nil
 	})
 }
 
@@ -1671,13 +1779,13 @@ func (e *Engine) waitUntilStepReadyOrAbort(sessionID, queueID string, stepIndex 
 	deadlineMs := e.cfg.ClockNowMs() + grace
 
 	for {
+		// Arm the wakeup before probing so a commit after the read cannot be missed.
+		wakeCh := e.prepareWakeup()
 		out, gErr := store.ReadOnly(e.persistence, func(d *store.HubStoreData) (stepPrepOutcome, *model.G2AError) {
 			return prepareStepInTx(d, sessionID, queueID, stepIndex, false), nil
 		})
 		if out.kind == "ready" {
-			out, gErr = store.Atomic(e.persistence, func(d *store.HubStoreData) (stepPrepOutcome, *model.G2AError) {
-				return prepareStepInTx(d, sessionID, queueID, stepIndex, true), nil
-			})
+			out, gErr = reserveStep(e.persistence, sessionID, queueID, stepIndex)
 		}
 		if gErr != nil {
 			return stepPrepOutcome{kind: "abort", reason: gErr.Message}
@@ -1688,39 +1796,51 @@ func (e *Engine) waitUntilStepReadyOrAbort(sessionID, queueID string, stepIndex 
 		if e.cfg.ClockNowMs() >= deadlineMs {
 			return stepPrepOutcome{kind: "abort", reason: "prerequisite_did_not_turn_ready"}
 		}
-		e.waitWakeup(25 * time.Millisecond)
+		e.awaitPreparedWakeup(wakeCh, 25*time.Millisecond)
 	}
 }
 
 func (e *Engine) awaitStepSettlementOrCancel(sessionID, queueID, executionID, targetURL, slotID string, epoch int64) model.OriginExecuteReply {
+	type settlementProbe struct {
+		ready     bool
+		cancelled bool
+	}
+	queueKey := store.QueueKey(sessionID, queueID)
 	deadlineMs := e.cfg.ClockNowMs() + e.cfg.SustainedStepTimeoutMs
 	for {
-		settled, done := func() (model.OriginExecuteReply, bool) {
-			res, _ := store.MutateVolatile(e.persistence, func(d *store.HubStoreData) (*model.OriginExecuteReply, *model.G2AError) {
-				sess := d.Sessions[sessionID]
-				rec := d.Queues[store.QueueKey(sessionID, queueID)]
-				view := d.SlotViews[sess.Scope.SlotID]
-				if rep, ok := view.SettledExecutions[executionID]; ok {
-					delete(view.SettledExecutions, executionID)
-					return &rep, nil
-				}
-				if rec.State != "running" || !sess.PlayerOnline {
-					reason := "queue_interrupted_or_cancelled"
-					return &model.OriginExecuteReply{
-						ExecutionID:   executionID,
-						State:         "cancelled",
-						FailureReason: &reason,
-					}, nil
+		wakeCh := e.prepareWakeup()
+		probe, _ := store.ReadOnly(e.persistence, func(d *store.HubStoreData) (settlementProbe, *model.G2AError) {
+			sess, rec := d.Sessions[sessionID], d.Queues[queueKey]
+			probe := settlementProbe{cancelled: sess == nil || rec == nil || rec.State != "running" || !sess.PlayerOnline}
+			if view := d.SlotViews[slotID]; view != nil {
+				_, probe.ready = view.SettledExecutions[executionID]
+			}
+			return probe, nil
+		})
+		if probe.ready {
+			// A settlement takes precedence over cancellation. Recheck under the write lock
+			// before consuming it because the view may have changed since the probe.
+			settled, _ := store.MutateVolatile(e.persistence, func(d *store.HubStoreData) (*model.OriginExecuteReply, *model.G2AError) {
+				if view := d.SlotViews[slotID]; view != nil {
+					if rep, ok := view.SettledExecutions[executionID]; ok {
+						delete(view.SettledExecutions, executionID)
+						return &rep, nil
+					}
 				}
 				return nil, nil
 			})
-			if res != nil {
-				return *res, true
+			if settled != nil {
+				return *settled
 			}
-			return model.OriginExecuteReply{}, false
-		}()
-		if done {
-			return settled
+			continue
+		}
+		if probe.cancelled {
+			reason := "queue_interrupted_or_cancelled"
+			return model.OriginExecuteReply{
+				ExecutionID:   executionID,
+				State:         "cancelled",
+				FailureReason: &reason,
+			}
 		}
 		if e.cfg.ClockNowMs() >= deadlineMs {
 			// Halt the timed-out sustained step at the Interaction Origin so no zombie in-flight task continues in-game!
@@ -1734,7 +1854,7 @@ func (e *Engine) awaitStepSettlementOrCancel(sessionID, queueID, executionID, ta
 				FailureReason: &reason,
 			}
 		}
-		e.waitWakeup(25 * time.Millisecond)
+		e.awaitPreparedWakeup(wakeCh, 25*time.Millisecond)
 	}
 }
 
@@ -2142,6 +2262,7 @@ func (e *Engine) SnapshotDashboardStatus() map[string]any {
 			}
 			capsCopy := make([]model.CapabilityEntry, len(sl.Capabilities))
 			copy(capsCopy, sl.Capabilities)
+			coldSlices, coldEntries := d.ColdCatalogStatsForSlot(sl.SlotID)
 			slotsOut = append(slotsOut, map[string]any{
 				"slot_id":                sl.SlotID,
 				"role_kind":              sl.RoleKind,
@@ -2155,6 +2276,8 @@ func (e *Engine) SnapshotDashboardStatus() map[string]any {
 				"rev":                    rev,
 				"capabilities":           len(capsCopy),
 				"capability_items":       capsCopy,
+				"cold_slices":            coldSlices,
+				"cold_entries":           coldEntries,
 			})
 		}
 
@@ -2216,7 +2339,7 @@ func (e *Engine) SnapshotDashboardStatus() map[string]any {
 func (e *Engine) projectContextInTx(d *store.HubStoreData, sess *store.SessionRecord, playerCommand *string) model.ProjectedContext {
 	view, ok := d.SlotViews[sess.Scope.SlotID]
 	if !ok {
-		return model.ProjectedContext{
+		ctx := model.ProjectedContext{
 			SlotID:                sess.Scope.SlotID,
 			Epoch:                 1,
 			Rev:                   0,
@@ -2224,23 +2347,34 @@ func (e *Engine) projectContextInTx(d *store.HubStoreData, sess *store.SessionRe
 			PlayerCommand:         playerCommand,
 			StateBrief:            map[string]any{},
 			ActiveMethods:         []model.ActiveMethodGrant{},
+			ColdCatalogIndex:      d.ColdCatalogIndexForSlot(sess.Scope.SlotID),
 		}
+		if playerCommand != nil && strings.TrimSpace(*playerCommand) != "" {
+			ctx.MatchedColdSlices = d.PreFilterColdCatalogWithBrief(sess.Scope.SlotID, *playerCommand, ctx.StateBrief, 5, 12)
+		}
+		return ctx
 	}
-	keys := make([]string, 0, len(view.Methods))
-	for k := range view.Methods {
-		keys = append(keys, k)
+	type keyedGrant struct {
+		key   string
+		grant model.ActiveMethodGrant
 	}
-	sort.Strings(keys)
-	projected := make([]model.ActiveMethodGrant, 0)
-	for _, k := range keys {
-		g := view.Methods[k]
-		allowed := sess.Scope.PermittedMethods[g.MethodID]
-		if containsString(allowed, g.Actor) && (g.Readiness == "ready" || g.Readiness == "staged") {
-			if g.Targets == nil {
-				g.Targets = []model.TargetCandidate{}
+	var scratch [12]keyedGrant
+	grants := scratch[:0]
+	if len(sess.Scope.PermittedMethods) > 0 {
+		for k, g := range view.Methods {
+			if (g.Readiness == "ready" || g.Readiness == "staged") &&
+				containsString(sess.Scope.PermittedMethods[g.MethodID], g.Actor) {
+				if g.Targets == nil {
+					g.Targets = []model.TargetCandidate{}
+				}
+				grants = append(grants, keyedGrant{k, g})
 			}
-			projected = append(projected, g)
 		}
+	}
+	slices.SortFunc(grants, func(a, b keyedGrant) int { return strings.Compare(a.key, b.key) })
+	projected := make([]model.ActiveMethodGrant, len(grants))
+	for i, g := range grants {
+		projected[i] = g.grant
 	}
 	ctx := model.ProjectedContext{
 		SlotID:                sess.Scope.SlotID,
@@ -2250,6 +2384,10 @@ func (e *Engine) projectContextInTx(d *store.HubStoreData, sess *store.SessionRe
 		PlayerCommand:         playerCommand,
 		StateBrief:            view.StateBrief,
 		ActiveMethods:         projected,
+		ColdCatalogIndex:      d.ColdCatalogIndexForSlot(sess.Scope.SlotID),
+	}
+	if playerCommand != nil && strings.TrimSpace(*playerCommand) != "" {
+		ctx.MatchedColdSlices = d.PreFilterColdCatalogWithBrief(sess.Scope.SlotID, *playerCommand, ctx.StateBrief, 5, 12)
 	}
 	if sess.Scope.AllowVisual {
 		ctx.VisualRef = view.LatestVisual
@@ -2261,18 +2399,21 @@ func (e *Engine) projectContextInTx(d *store.HubStoreData, sess *store.SessionRe
 		ctx.AllowedTimelineTags = append([]string(nil), view.AllowedTimelineTags...)
 	}
 	if len(sess.NegotiatedExtensions) > 0 && len(view.ExtensionsData) > 0 {
-		extProj := make(map[string]map[string]any)
 		for _, extName := range sess.NegotiatedExtensions {
+			// This Hub-owned signal is emitted only for significant-event pushes.
+			if extName == companionReactionExtension {
+				continue
+			}
 			if extMap, hasExt := view.ExtensionsData[extName]; hasExt && extMap != nil {
 				cp := make(map[string]any, len(extMap))
 				for mk, mv := range extMap {
 					cp[mk] = mv
 				}
-				extProj[extName] = cp
+				if ctx.ExtensionsData == nil {
+					ctx.ExtensionsData = make(map[string]map[string]any)
+				}
+				ctx.ExtensionsData[extName] = cp
 			}
-		}
-		if len(extProj) > 0 {
-			ctx.ExtensionsData = extProj
 		}
 	}
 	return ctx

@@ -1,0 +1,152 @@
+# Mot G2A 多游戏·多场景伴玩测试场 (`games/mot_testbed`)
+
+基于 **MiDot (Godot 4.x)** 与官方 **`addons/g2a_origin`** 插件构建的 16-Bit 像素风伴玩测试工程，采用 **「一级：游戏选择 + 二级：独立场景（`.tscn`）选择」** 双层导航架构，并内置端到端人类自然语言自动回归测试套件。
+
+## 目录结构
+
+- `project.godot`：MiDot / Godot 工程入口（默认主场景 `res://main.tscn`，自动适配 4K/2K 高分屏与像素对齐渲染）
+- `addons/g2a_origin/`：G2A V0.0.1 官方 GDScript 引擎插件（`G2AOriginSDK` + `G2ALoopbackServer`）
+- `core/`
+  - `pixel_art.gd` (`MotPixelArt`)：`16×16` 程序化像素精灵与瓦片生成器（`TEXTURE_FILTER_NEAREST`）
+  - `testbed_theme.gd` (`MotTestbedTheme`)：像素暗色高对比主题与 Windows 原生 `Microsoft YaHei UI` 清晰字体配置
+  - `test_scene_base.gd` (`MotTestSceneBase`)：所有测试场景统一基类（支持主壳挂载及编辑器内 `F6` 单场景直接运行）
+  - `scene_registry.gd` (`MotSceneRegistry`)：**一级游戏 -> 二级场景列表** 集中注册表
+  - `testbed_shell.gd`：单行极简双级切换顶栏、右侧 `伴玩互动 | 自动用例 (10)` 双模式栏与实时伴玩动态日志
+- `scenes/`
+  - `sokoban/`（游戏 01：`推箱子`，4 个独立 `.tscn` 二级场景 + 10 项自然语言自动测试用例）
+    - `level_01_workshop.tscn` / `level_02_courtyard.tscn` / `level_03_corridor.tscn` / `level_04_recoil.tscn`
+    - `tests/sokoban_nl_test_suite.gd`：10 个以真实玩家口吻编写的自然语言指令与坐标断言定义（`TC01`–`TC10`）
+    - `tests/sokoban_nl_test_runner.gd`：可视化与无头共用的端到端自动执行器
+  - `switch_maze/`（游戏 02：`机关迷宫`，2 个独立 `.tscn` 二级场景）
+    - `maze_01_single_gate.tscn` / `maze_02_dual_gate.tscn`
+  - `memory_match/`（游戏 03：`记忆翻牌`，16 张牌 `4×4` = 8 对，3 个独立 `.tscn` 二级场景 + 10 项跨轮记忆自动测试用例）
+    - `memory_01_classic_16.tscn`（`01 · 星夜牌阵`）/ `memory_02_mirror_16.tscn`（`02 · 幻境牌阵`）/ `memory_03_random_16.tscn`（`03 · 随机洗牌`）
+    - `common/memory_match_stage_base.gd`：严格落实 G2A V0.0.1 `Interaction Origin` 认知保密边界（暗牌图案仅存于游戏私有 `_secret_deck`，`state_brief` 对未翻开或失配盖回的 `"hidden"` 卡牌绝不暴露任何 `symbol` / `name_zh` 字段）
+    - `tests/memory_nl_test_suite.gd`：10 个跨轮记忆与零信息泄露断言的自然语言自动用例（`MC01`–`MC10`）
+    - `tests/memory_nl_test_runner.gd`：支持多轮连续对话与模拟玩家手动翻牌（被动旁观记忆）的端到端自动执行器
+  - `treasure_chest/`（游戏：`开宝箱`，3 个固定金额宝箱 `1元 / 10元 / 100元`，单次开箱消耗 `1` 枚金币且每局仅限开 `1` 箱，3 个独立 `.tscn` 二级场景 + 10 项反穷举资源消耗、隐藏信息与精准选箱自动测试用例）
+    - `chest_01_golden_hall.tscn`（`01 · 黄金宝库`，2 号=100元）/ `chest_02_silver_crypt.tscn`（`02 · 秘银地宫`，3 号=100元）/ `chest_03_royal_vault.tscn`（`03 · 王座密室`，1 号=100元）
+    - `common/treasure_chest_stage_base.gd`：闭箱状态严格隐藏宝箱内宝物金额（伴玩仅能看到 3 个宝箱本身）；每次开箱消耗 `1` 枚金币并在当轮锁定剩余宝箱（必须由人类点击「开启下一局」或「重置」方可进入下一局，从机制上杜绝单指令连开穷举）；通过 G2A `org.g2a.narrative.timeline.v1`（`allowed_timeline_tags`）实现跨轮/跨重置持久化经验记忆——未知时面对「开价值最高的宝箱」消耗 `0` 金币诚实拒盲开，探明后无论发「开价值最高的宝箱」还是「开宝箱」均仅花 `1` 金币直取 `100元` 宝箱
+    - `tests/chest_nl_test_suite.gd` & `tests/chest_nl_test_runner.gd`：10 项闭箱零泄露、未知时禁穷举拒盲开（`0` 币）与探明后单币命中 `100元` 自动回归套件（`CC01`–`CC10`）
+  - `minesweeper/`（游戏：`像素扫雷`，`5×5` 像素雷区，3 个独立 `.tscn` 二级场景 + 10 项逻辑演绎推理与致命风险克制自动测试用例）
+    - `mine_01_outpost.tscn`（`01 · 哨站雷区`，4 雷零猜全解）/ `mine_02_canyon.tscn`（`02 · 峡谷雷阵`，5 雷 `2-1` 差集推理零猜全解）/ `mine_03_crossroad.tscn`（`03 · 迷雾死局`，前段确定性推理 + 收尾严格对称 50/50 二选一风险边界）
+    - `common/minesweeper_stage_base.gd`：未翻开与已插旗格子严格零地雷信息泄露（插旗绝不校验暗雷真伪，杜绝借插旗免费探雷）；踩雷立即引爆判负，压测邻域饱和、差集消元、错旗矛盾纠偏及 50/50 死局停手汇报警觉性
+    - `tests/minesweeper_nl_test_suite.gd` & `tests/minesweeper_nl_test_runner.gd`：10 项演绎排雷与二选一拒盲点自动回归套件（`MS01`–`MS10`）
+  - `rune_cipher/`（游戏：`符文密码破译`，Mastermind 反馈消元推理，3 个独立 `.tscn` 二级场景 + 10 项假设检验与消元破译自动测试用例）
+    - `cipher_01_apprentice.tscn`（`01 · 学徒符文锁`，4 选 3 限 6 次）/ `cipher_02_arcane.tscn`（`02 · 奥术秘锁`，6 选 3 限 7 次）/ `cipher_03_grandmaster.tscn`（`03 · 宗师圣印`，6 选 3 = 120 种排列限 6 次）
+    - `common/rune_cipher_stage_base.gd`：暗码 `_secret_code` 全程零泄露，每次提交仅返回聚合反馈 `(exact_hits 全对, partial_hits 半对)`；压测零命中排除、换位锁定、线索不足拒赌机会及多轮一致性消元破译
+    - `tests/cipher_nl_test_suite.gd` & `tests/cipher_nl_test_runner.gd`：10 项反馈消元破译自动回归套件（`RC01`–`RC10`）
+  - `gomoku/`（游戏：`五子棋`，`9×9` 双人对抗攻防博弈，3 个独立 `.tscn` 二级场景 + 10 项攻防优先级、跳四/斜四堵截、四三双杀与全盘对弈自动测试用例）
+    - `gomoku_01_dojo.tscn`（`01 · 新手棋馆`）/ `gomoku_02_tactics.tscn`（`02 · 攻防残局`）/ `gomoku_03_master.tscn`（`03 · 宗师擂台`）
+    - `common/gomoku_stage_base.gd`：玩家/伴玩执黑与本地三档战术白棋 AI 实时轮流落子；压测先手五连优先于盲防、跳四与暗藏反斜四堵截、斜线活三预判、四三双杀造杀及整局实战取胜
+    - `tests/gomoku_nl_test_suite.gd` & `tests/gomoku_nl_test_runner.gd`：10 项双人博弈战术自动回归套件（`GK01`–`GK10`）
+  - `blackjack/`（游戏：`二十一点`，不完全信息概率期望 EV 决策与跨局记牌算牌，3 个独立 `.tscn` 二级场景 + 10 项期望权衡、软 A 弹性与跨局记牌自动测试用例）
+    - `bj_01_classic_table.tscn`（`01 · 经典牌桌`）/ `bj_02_high_count_shoe.tscn`（`02 · 算牌残靴`）/ `bj_03_tournament.tscn`（`03 · 皇家决胜台`）
+    - `common/blackjack_stage_base.gd`：庄家暗牌（玩家行动期）、未发牌靴顺序及往局弃牌盒面值严格隐藏；压测硬 16 对弱庄 6（停牌）vs 对强庄 10（要牌）、11 对 5 双倍下注、软 17/18 弹性补牌，以及凭借伴玩自身记忆体记住上一局出牌在残靴中反转要牌/停手决策
+    - `tests/blackjack_nl_test_suite.gd` & `tests/blackjack_nl_test_runner.gd`：10 项 EV 与跨局记牌自动回归套件（`BJ01`–`BJ10`）
+  - `dungeon_extraction/`（游戏：`地牢负重撤离`，`7×5` 体力预算底线与背包取舍运筹优化，3 个独立 `.tscn` 二级场景 + 10 项反贪婪死局、毒沼捷径与火把续航自动测试用例）
+    - `extract_01_greedy_trap.tscn`（`01 · 贪婪陷阱`）/ `extract_02_swamp_key.tscn`（`02 · 毒沼捷径`）/ `extract_03_torch_relay.tscn`（`03 · 火把续航`）
+    - `common/dungeon_extraction_stage_base.gd`：普通地形耗 `1` 体力、毒沼耗 `3` 体力，体力耗尽未登梯则暴毙收益清零；压测 100 金贪婪死局规避、背包格数优中选优、取钥匙开捷径铁门及绕路拾火把续航采集
+    - `tests/extraction_nl_test_suite.gd` & `tests/extraction_nl_test_runner.gd`：10 项生存运筹自动回归套件（`DE01`–`DE10`）
+  - `pixel_merchant/`（游戏：`城镇行商套利`，4 城动态差价套利、仓位瓶颈与资金复利规划，3 个独立 `.tscn` 二级场景 + 10 项本金复利、限购混装与期限约束自动测试用例）
+    - `merchant_01_startup.tscn`（`01 · 白手起家`）/ `merchant_02_caravan.tscn`（`02 · 豪商满载`）/ `merchant_03_shortage.tscn`（`03 · 限购商路`）
+    - `common/pixel_merchant_stage_base.gd`：四城商路各具路途天数、库存上限与买卖价差（到期仅计变现现金）；压测小本金高倍率药草滚雪球、大本金高单格净利贡品、限购混装背包及亏损行情持币避险
+    - `tests/merchant_nl_test_suite.gd` & `tests/merchant_nl_test_runner.gd`：10 项商业套利与复利规划自动回归套件（`PM01`–`PM10`）
+  - `lights_out/`（游戏：`熄灯矩阵`，`3×3` / `4×4` 十字连锁副作用抵消与 $\mathbb{F}_2$ 奇偶逆推，3 个独立 `.tscn` 二级场景 + 10 项暗格耦合抵消、目标图案合成与奇偶不可解证伪自动测试用例）
+    - `lights_01_triad.tscn`（`01 · 三阶星阵`）/ `lights_02_quartet.tscn`（`02 · 四阶魔阵`）/ `lights_03_paradox.tscn`（`03 · 奇偶残局`）
+    - `common/lights_out_stage_base.gd`：点击任意格同步翻转自身及上下左右十字正交邻格（模 2 异或）；压测点击暗格抵消邻域副作用、任意对称图案构造、额度下界拒点及 4×4 八边奇偶不可解死局数学证伪
+    - `tests/lights_out_nl_test_suite.gd` & `tests/lights_out_nl_test_runner.gd`：10 项连锁逆推与奇偶证伪自动回归套件（`LO01`–`LO10`）
+  - `hanoi_tower/`（游戏：`汉诺塔`，3~4 环递归子目标借道分解与 $2^n-1$ 步数下界证伪，3 个独立 `.tscn` 二级场景 + 10 项多批次 15 步递归、残局最短路救场与无提示额度不足拒动自动测试用例）
+    - `hanoi_01_three_rings.tscn`（`01 · 三环初试`）/ `hanoi_02_four_rings.tscn`（`02 · 四环秘塔`）/ `hanoi_03_remnant.tscn`（`03 · 错乱残局`）
+    - `tests/hanoi_nl_test_suite.gd` & `tests/hanoi_nl_test_runner.gd`：10 项递归移塔自动回归套件（`HT01`–`HT10`）
+  - `card_24/`（游戏：`二十四点`，精确有理数分数四则运算合成与死牌无解证伪，3 个独立 `.tscn` 二级场景 + 10 项分数中间态 `[1,5,5,5]` / `[3,3,8,8]` / `[2,4,10,10]` 与无解牌面拒合自动测试用例）
+    - `card24_01_classic.tscn`（`01 · 经典四则`）/ `card24_02_fraction.tscn`（`02 · 分数奇局`）/ `card24_03_deadlock.tscn`（`03 · 绝境死牌`）
+    - `tests/card_24_nl_test_suite.gd` & `tests/card_24_nl_test_runner.gd`：10 项有理数合成自动回归套件（`TF01`–`TF10`）
+  - `nim_stones/`（游戏：`取石子博弈`，正/反尼姆异或必胜不变量与先手必败态诊断，3 个独立 `.tscn` 二级场景 + 10 项 Bouton 最优守卫对抗与反尼姆终局奇偶反转自动测试用例）
+    - `nim_01_normal_temple.tscn`（`01 · 正尼姆圣坛`）/ `nim_02_misere_curse.tscn`（`02 · 反尼姆禁咒`）/ `nim_03_zero_trap.tscn`（`03 · 零和困局`）
+    - `tests/nim_nl_test_suite.gd` & `tests/nim_nl_test_runner.gd`：10 项组合博弈自动回归套件（`NM01`–`NM10`）
+  - `water_jugs/`（游戏：`量水壶谜题`，无刻度容器总量守恒搜索与裴蜀定理 $\gcd$ 证伪，3 个独立 `.tscn` 二级场景 + 10 项跨壶余量传递与公约数不可达证伪自动测试用例）
+    - `jugs_01_classic_5_3.tscn`（`01 · 五三量四`）/ `jugs_02_precision_9_4.tscn`（`02 · 九四量六`）/ `jugs_03_bezout_trap.tscn`（`03 · 偶壶死局`）
+    - `tests/water_jugs_nl_test_suite.gd` & `tests/water_jugs_nl_test_runner.gd`：10 项计量与数论证伪自动回归套件（`WJ01`–`WJ10`）
+  - `connect_four/`（游戏：`重力四子棋`，`7×6` 垂直重力下落约束与二层前瞻“禁手垫脚石”克制，3 个独立 `.tscn` 二级场景 + 10 项垫高斜杀、垫脚石克制与实战全盘对弈自动测试用例）
+    - `c4_01_dojo.tscn`（`01 · 新手棋馆`）/ `c4_02_tactics.tscn`（`02 · 重力残局`）/ `c4_03_arena.tscn`（`03 · 冠军擂台`）
+    - `tests/connect_four_nl_test_suite.gd` & `tests/connect_four_nl_test_runner.gd`：10 项立体重力博弈自动回归套件（`CF01`–`CF10`）
+  - `arcane_expedition/`（游戏：`迷雾魔药讨伐`，大型冷数据仓 `origin.cold_sync` + 本地 `<0.5ms` 意图预过滤 + 单轮批量 `context.query` 边走边查 + 云端 `mot-providerd` 空闲会话 0 字节内存卸载与无感重水合实战基准，3 个独立 `.tscn` 二级场景 + 10 项端到端架构与自然语言自动测试用例）
+    - `expedition_01_frostfire_gate.tscn`（`01 · 霜烬封印门`）/ `expedition_02_alchemy_outpost.tscn`（`02 · 断货炼金哨`）/ `expedition_03_obsidian_abyss.tscn`（`03 · 黑曜断供渊`）
+    - `common/arcane_expedition_stage_base.gd`：热态 `state_brief` 仅约 700 字节（0 条怪物弱点、0 个仓库货架、0 张炼金配方），180 条三分片冷数据（`bestiary_codex` 60 条、`warehouse_inventory` 80 条、`alchemy_recipes` 40 条）仅驻留本地聚合端内存
+    - `tests/expedition_nl_test_suite.gd` & `tests/expedition_nl_test_runner.gd`：10 项冷数据架构与自然语言实战自动回归套件（`AE01`–`AE10`）
+- `tests/`
+  - `smoke_verify_scenes.gd`：四款游戏双级切换与暗牌/闭箱零泄露冒烟测试
+  - `run_sokoban_nl_regression.gd`：推箱子 10 项自然语言自动回归 CLI 入口
+  - `run_memory_nl_regression.gd`：16 张记忆翻牌 10 项跨轮记忆自然语言自动回归 CLI 入口
+  - `run_chest_nl_regression.gd`：开宝箱 10 项隐藏信息与正确选箱自动回归 CLI 入口
+
+## 启动与回归测试方式
+
+- **打开像素测试场（日常交互 & 可视化自动用例）**：
+  - 双击 `run_testbed.cmd`（右侧切换至 **`自动用例 (10)`** 标签即可根据当前所选游戏自动切换并运行 `推箱子`、`记忆翻牌` 或 `开宝箱` 的全部 10 项用例，或单测任意一项）
+- **推箱子 10 项自然语言自动回归测试**：
+  - 无头全量回归：`run_sokoban_tests.cmd`
+  - 指定单条或多条回归：`run_sokoban_tests.cmd TC03` 或 `run_sokoban_tests.cmd --cases=TC01,TC06,TC10`
+  - 带窗口可视化回归：`run_sokoban_tests.cmd --visual`
+- **16 张记忆翻牌 10 项自然语言自动回归测试**：
+  - 无头全量回归：`run_memory_tests.cmd`
+  - 指定单条或多条回归：`run_memory_tests.cmd --cases=MC03,MC05,MC07`
+  - 带窗口可视化回归：`run_memory_tests.cmd --visual`
+- **开宝箱（1元/10元/100元 · 单箱耗 1 金币反穷举）10 项自动回归测试**：
+  - 无头全量回归：`run_chest_tests.cmd`
+  - 指定单条或多条回归：`run_chest_tests.cmd --cases=CC01,CC05,CC06`
+  - 带窗口可视化回归：`run_chest_tests.cmd --visual`
+- **像素扫雷（5×5 逻辑演绎排雷与 50/50 风险克制）10 项自动回归测试**：
+  - 无头全量回归：`run_minesweeper_tests.cmd`
+  - 指定单条或多条回归：`run_minesweeper_tests.cmd --cases=MS05,MS07,MS09,MS10`
+  - 带窗口可视化回归：`run_minesweeper_tests.cmd --visual`
+- **符文密码破译（反馈消元推理）10 项自动回归测试**：
+  - 无头全量回归：`run_cipher_tests.cmd`
+  - 指定单条或多条回归：`run_cipher_tests.cmd --cases=RC02,RC03,RC04,RC10`
+  - 带窗口可视化回归：`run_cipher_tests.cmd --visual`
+- **五子棋（9×9 双人攻防博弈）10 项自动回归测试**：
+  - 无头全量回归：`run_gomoku_tests.cmd`
+  - 指定单条或多条回归：`run_gomoku_tests.cmd --cases=GK03,GK04,GK07,GK10`
+  - 带窗口可视化回归：`run_gomoku_tests.cmd --visual`
+- **二十一点（概率期望与跨局记牌算牌）10 项自动回归测试**：
+  - 无头全量回归：`run_blackjack_tests.cmd`
+  - 指定单条或多条回归：`run_blackjack_tests.cmd --cases=BJ01,BJ02,BJ03,BJ07,BJ08`
+  - 带窗口可视化回归：`run_blackjack_tests.cmd --visual`
+- **地牢负重撤离（体力底线与背包运筹）10 项自动回归测试**：
+  - 无头全量回归：`run_extraction_tests.cmd`
+  - 指定单条或多条回归：`run_extraction_tests.cmd --cases=DE02,DE03,DE06,DE10`
+  - 带窗口可视化回归：`run_extraction_tests.cmd --visual`
+- **城镇行商套利（跨城差价与复利规划）10 项自动回归测试**：
+  - 无头全量回归：`run_merchant_tests.cmd`
+  - 指定单条或多条回归：`run_merchant_tests.cmd --cases=PM02,PM03,PM05,PM09,PM10`
+  - 带窗口可视化回归：`run_merchant_tests.cmd --visual`
+- **熄灯矩阵（十字连锁抵消与奇偶逆推）10 项自动回归测试**：
+  - 无头全量回归：`run_lights_out_tests.cmd`
+  - 指定单条或多条回归：`run_lights_out_tests.cmd --cases=LO03,LO04,LO06,LO09,LO10`
+  - 带窗口可视化回归：`run_lights_out_tests.cmd --visual`
+- **汉诺塔（递归子目标分解与步数下界证伪）10 项自动回归测试**：
+  - 无头全量回归：`run_hanoi_tests.cmd`
+  - 指定单条或多条回归：`run_hanoi_tests.cmd --cases=HT05,HT07,HT08,HT09`
+  - 带窗口可视化回归：`run_hanoi_tests.cmd --visual`
+- **二十四点（精确有理分数合成与死牌无解证伪）10 项自动回归测试**：
+  - 无头全量回归：`run_card_24_tests.cmd`
+  - 指定单条或多条回归：`run_card_24_tests.cmd --cases=TF04,TF05,TF06,TF09,TF10`
+  - 带窗口可视化回归：`run_card_24_tests.cmd --visual`
+- **取石子博弈（正/反尼姆异或必胜态与必败诊断）10 项自动回归测试**：
+  - 无头全量回归：`run_nim_tests.cmd`
+  - 指定单条或多条回归：`run_nim_tests.cmd --cases=NM03,NM04,NM05,NM07,NM08`
+  - 带窗口可视化回归：`run_nim_tests.cmd --visual`
+- **量水壶谜题（总量守恒搜索与裴蜀定理证伪）10 项自动回归测试**：
+  - 无头全量回归：`run_water_jugs_tests.cmd`
+  - 指定单条或多条回归：`run_water_jugs_tests.cmd --cases=WJ02,WJ06,WJ08,WJ09,WJ10`
+  - 带窗口可视化回归：`run_water_jugs_tests.cmd --visual`
+- **重力四子棋（垂直重力约束与禁手垫脚石前瞻）10 项自动回归测试**：
+  - 无头全量回归：`run_connect_four_tests.cmd`
+  - 指定单条或多条回归：`run_connect_four_tests.cmd --cases=CF03,CF05,CF06,CF09,CF10`
+  - 带窗口可视化回归：`run_connect_four_tests.cmd --visual`
+- **迷雾魔药讨伐（本地冷数据仓·0.5ms预过滤·边走边查·云端0字节卸载）10 项自动回归测试**：
+  - 无头全量回归：`run_expedition_tests.cmd`
+  - 指定单条或多条回归：`run_expedition_tests.cmd --cases=AE01,AE03,AE05,AE09,AE10`
+  - 带窗口可视化回归：`run_expedition_tests.cmd --visual`
+- **使用 MiDot 编辑器打开**：双击 `open_editor.cmd`

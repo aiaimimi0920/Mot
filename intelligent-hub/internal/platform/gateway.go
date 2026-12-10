@@ -1,24 +1,34 @@
 package platform
 
 import (
+	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/hub"
 	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/providerbridge"
+	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/transportpolicy"
 )
 
 type Gateway struct {
-	engine     *hub.Engine
-	bridge     *providerbridge.Manager
-	store      *Store
-	originAddr string
-	coreAddr   string
-	hubID      string
+	engine         *hub.Engine
+	bridge         *providerbridge.Manager
+	store          *Store
+	originAddr     string
+	coreAddr       string
+	hubID          string
+	voiceDaemonURL string
+	voiceClient    *http.Client
 
 	unbindMu        sync.Mutex
 	manuallyUnbound map[string]bool
@@ -28,13 +38,29 @@ func NewGateway(engine *hub.Engine, bridge *providerbridge.Manager, store *Store
 	if hubID == "" {
 		hubID = "mot-commercial-gateway"
 	}
+	voiceURL := strings.TrimRight(strings.TrimSpace(os.Getenv("MOT_VOICE_DAEMON_URL")), "/")
+	if voiceURL == "" {
+		voiceURL = "http://127.0.0.1:19450"
+	}
 	return &Gateway{
-		engine:          engine,
-		bridge:          bridge,
-		store:           store,
-		originAddr:      originAddr,
-		coreAddr:        coreAddr,
-		hubID:           hubID,
+		engine:         engine,
+		bridge:         bridge,
+		store:          store,
+		originAddr:     originAddr,
+		coreAddr:       coreAddr,
+		hubID:          hubID,
+		voiceDaemonURL: voiceURL,
+		voiceClient: &http.Client{
+			Timeout: 10 * time.Second,
+			Transport: &http.Transport{
+				Proxy:               nil,
+				TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS13},
+				MaxIdleConns:        32,
+				MaxIdleConnsPerHost: 16,
+				IdleConnTimeout:     90 * time.Second,
+			},
+			CheckRedirect: transportpolicy.RejectRedirect,
+		},
 		manuallyUnbound: make(map[string]bool),
 	}
 }
@@ -56,66 +82,81 @@ func (g *Gateway) setManuallyUnbound(slotID string, val bool) {
 }
 
 func (g *Gateway) StartMeteringWorker(stopCh <-chan struct{}) {
+	lifecycleWake, unsubLifecycle := g.engine.SubscribeLifecycleWake()
+	activityWake, unsubActivity := g.bridge.SubscribeActivityWake()
 	go func() {
-		ticker := time.NewTicker(400 * time.Millisecond)
+		defer unsubLifecycle()
+		defer unsubActivity()
+		ticker := time.NewTicker(1200 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-stopCh:
 				return
+			default:
+			}
+			g.runMeteringPass()
+			select {
+			case <-stopCh:
+				return
+			case <-lifecycleWake:
+			case <-activityWake:
 			case <-ticker.C:
-				// Auto-bind incoming online slots for the active logged-in user unless explicitly unbound
-				if user, prov, ok := g.store.DefaultActiveUserAndProvider(); ok {
-					slots := providerbridge.InspectStandardizedSlots(g.engine)
-					for _, sl := range slots {
-						if !sl.PlayerOnline || g.isManuallyUnbound(sl.SlotID) {
-							continue
-						}
-						if _, bound := g.bridge.GetBinding(sl.SlotID); !bound {
-							_, _ = g.bridge.AttachSlot(providerbridge.AttachRequest{
-								SlotID:            sl.SlotID,
-								TenantID:          user.UserID,
-								UserID:            user.UserID,
-								ProviderID:        prov.ProviderID,
-								ProviderURL:       prov.BaseURL,
-								ProviderAPIKey:    prov.APIKey,
-								AllowInsecureHTTP: prov.AllowInsecureHTTP,
-								HubID:             g.hubID,
-								CoreID:            prov.ProviderID,
-								CoreToken:         prov.ProviderID,
-								PlannerMode:       prov.PlannerMode,
-							})
-						}
-					}
-				}
-
-				bindings := g.bridge.ListBindings()
-				for _, b := range bindings {
-					if b.UserID == "" {
-						continue
-					}
-					acts, liveB, err := g.bridge.DrainNewActivities(b.SlotID)
-					if err != nil || liveB == nil || len(acts) == 0 {
-						continue
-					}
-					for _, act := range acts {
-						_, _, exhausted, errCharge := g.store.ChargeUsage(
-							liveB.UserID,
-							liveB.ProviderID,
-							liveB.SlotID,
-							liveB.ProviderSessionID,
-							act.Seq,
-							act.Usage,
-							act.IntentSummary,
-						)
-						if errCharge == nil && exhausted {
-							_ = g.bridge.SetSlotState(liveB.SlotID, "suspended")
-						}
-					}
-				}
 			}
 		}
 	}()
+}
+
+func (g *Gateway) runMeteringPass() {
+	// Auto-bind incoming online slots unless the active user explicitly unbound them.
+	if user, prov, ok := g.store.DefaultActiveUserAndProvider(); ok {
+		for _, sl := range providerbridge.InspectOnlineSlots(g.engine) {
+			if !sl.PlayerOnline || g.isManuallyUnbound(sl.SlotID) || g.bridge.HasLiveBinding(sl.SlotID) {
+				continue
+			}
+			_, _ = g.bridge.AttachSlot(providerbridge.AttachRequest{
+				SlotID:            sl.SlotID,
+				TenantID:          user.UserID,
+				UserID:            user.UserID,
+				ProviderID:        prov.ProviderID,
+				ProviderURL:       prov.BaseURL,
+				ProviderAPIKey:    prov.APIKey,
+				AllowInsecureHTTP: prov.AllowInsecureHTTP,
+				HubID:             g.hubID,
+				CoreID:            prov.ProviderID,
+				CoreToken:         prov.ProviderID,
+				PlannerMode:       prov.PlannerMode,
+			})
+		}
+	}
+
+	for _, b := range g.bridge.ListBindings() {
+		if b.UserID == "" {
+			continue
+		}
+		acts, liveB, err := g.bridge.ReadNewActivities(b.SlotID)
+		if err != nil || liveB == nil || len(acts) == 0 {
+			continue
+		}
+		for _, act := range acts {
+			_, _, exhausted, errCharge := g.store.ChargeUsage(
+				liveB.UserID,
+				liveB.ProviderID,
+				liveB.SlotID,
+				liveB.ProviderSessionID,
+				act.Seq,
+				act.Usage,
+				act.IntentSummary,
+			)
+			if errCharge != nil {
+				break // Preserve the cursor so the same activity is retried.
+			}
+			g.bridge.AcknowledgeActivity(liveB.SlotID, liveB.ProviderSessionID, act.Seq)
+			if exhausted {
+				_ = g.bridge.SetSlotState(liveB.SlotID, "suspended")
+			}
+		}
+	}
 }
 
 func (g *Gateway) Handler() http.Handler {
@@ -570,7 +611,7 @@ func (g *Gateway) Handler() http.Handler {
 			return
 		}
 
-		billEntry, updatedUser, exhausted, _ := g.store.ChargeUsage(
+		billEntry, updatedUser, exhausted, billErr := g.store.ChargeUsage(
 			user.UserID,
 			binding.ProviderID,
 			binding.SlotID,
@@ -579,6 +620,14 @@ func (g *Gateway) Handler() http.Handler {
 			res.Usage,
 			res.IntentSummary,
 		)
+		if billErr != nil {
+			// Execution already happened. Return its receipt and do not invite re-invocation.
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "result": res, "billing_pending": true,
+				"billing_error": "计费尚未确认，请勿重复提交同一指令",
+			})
+			return
+		}
 		if exhausted {
 			_ = g.bridge.SetSlotState(req.SlotID, "suspended")
 		}
@@ -617,7 +666,105 @@ func (g *Gateway) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
+	mux.HandleFunc("/api/v1/voice/status", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := g.requireUser(w, r); !ok {
+			return
+		}
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "GET required")
+			return
+		}
+		g.proxyVoiceDaemon(r.Context(), w, http.MethodGet, "/voice/v1/status?since_seq=18446744073709551615", nil)
+	})
+
+	mux.HandleFunc("/api/v1/voice/config", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := g.requireUser(w, r); !ok {
+			return
+		}
+		if r.Method == http.MethodGet {
+			g.proxyVoiceDaemon(r.Context(), w, http.MethodGet, "/voice/v1/config", nil)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "GET or POST required")
+			return
+		}
+		if raw, ok := readVoiceRequestBody(w, r); ok {
+			g.proxyVoiceDaemon(r.Context(), w, http.MethodPost, "/voice/v1/config", raw)
+		}
+	})
+
+	mux.HandleFunc("/api/v1/voice/mode", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := g.requireUser(w, r); !ok {
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		if raw, ok := readVoiceRequestBody(w, r); ok {
+			g.proxyVoiceDaemon(r.Context(), w, http.MethodPost, "/voice/v1/mode", raw)
+		}
+	})
+
 	return mux
+}
+
+func readVoiceRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		writeErr(w, http.StatusRequestEntityTooLarge, "voice request too large")
+	case err != nil:
+		writeErr(w, http.StatusBadRequest, "failed reading request body")
+	case !json.Valid(raw) || !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")):
+		writeErr(w, http.StatusBadRequest, "voice request must be a JSON object")
+	default:
+		return raw, true
+	}
+	return nil, false
+}
+
+func (g *Gateway) proxyVoiceDaemon(ctx context.Context, w http.ResponseWriter, method, targetPath string, body []byte) {
+	base, err := url.Parse(g.voiceDaemonURL)
+	if err != nil || base.User != nil || !transportpolicy.IsLoopbackHost(base.Hostname()) ||
+		(base.Scheme != "http" && base.Scheme != "https") || base.Path != "" || base.RawQuery != "" ||
+		base.ForceQuery || base.Fragment != "" {
+		writeErr(w, http.StatusBadGateway, "invalid local voice daemon origin")
+		return
+	}
+	var reader io.Reader
+	if len(body) > 0 {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, g.voiceDaemonURL+targetPath, reader)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := g.voiceClient.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           false,
+			"voice_online": false,
+			"error":        "本地语音引擎 mot-voiced (" + g.voiceDaemonURL + ") 未在线: " + err.Error(),
+		})
+		return
+	}
+	defer resp.Body.Close()
+	const maxVoiceResponse = 2 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxVoiceResponse+1))
+	if err != nil || len(raw) > maxVoiceResponse || !json.Valid(raw) {
+		writeErr(w, http.StatusBadGateway, "invalid voice daemon response")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(raw)
 }
 
 func (g *Gateway) requireUser(w http.ResponseWriter, r *http.Request) (PublicUser, bool) {

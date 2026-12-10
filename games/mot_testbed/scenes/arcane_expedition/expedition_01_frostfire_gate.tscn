@@ -1,0 +1,18 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/arcane_expedition/common/arcane_expedition_stage_base.gd" id="1_ae"]
+
+[node name="Expedition01FrostfireGate" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_ae")
+stage_id = "expedition_01_frostfire_gate"
+stage_number = 1
+stage_title = "01 · 霜烬封印门"
+default_boss_name = "霜烬奇美拉"
+default_start_pos = 1
+default_max_ap = 8

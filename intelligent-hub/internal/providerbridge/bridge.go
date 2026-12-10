@@ -89,17 +89,17 @@ type ActivityRecord struct {
 }
 
 type StandardizedSlotSummary struct {
-	SlotID           string                    `json:"slot_id"`
-	RoleKind         string                    `json:"role_kind"`
-	BillingMode      string                    `json:"billing_mode"`
-	PlayerID         string                    `json:"player_id"`
-	GameInstanceID   string                    `json:"game_instance_id"`
-	PlayerOnline     bool                      `json:"player_online"`
-	Epoch            int64                     `json:"epoch"`
-	Rev              int64                     `json:"rev"`
-	StateBrief       map[string]any            `json:"state_brief"`
-	ActiveMethods    []model.ActiveMethodGrant `json:"active_methods"`
-	Capabilities     []model.CapabilityEntry   `json:"capabilities"`
+	SlotID           string                     `json:"slot_id"`
+	RoleKind         string                     `json:"role_kind"`
+	BillingMode      string                     `json:"billing_mode"`
+	PlayerID         string                     `json:"player_id"`
+	GameInstanceID   string                     `json:"game_instance_id"`
+	PlayerOnline     bool                       `json:"player_online"`
+	Epoch            int64                      `json:"epoch"`
+	Rev              int64                      `json:"rev"`
+	StateBrief       map[string]any             `json:"state_brief"`
+	ActiveMethods    []model.ActiveMethodGrant  `json:"active_methods"`
+	Capabilities     []model.CapabilityEntry    `json:"capabilities"`
 	RecentExecutions []model.OriginExecuteReply `json:"recent_executions"`
 }
 
@@ -148,9 +148,10 @@ type activeTunnel struct {
 }
 
 type Manager struct {
-	engine      *hub.Engine
-	coreHandler http.Handler
-	httpClient  *http.Client
+	engine       *hub.Engine
+	coreHandler  http.Handler
+	httpClient   *http.Client
+	activityWake hub.WakeBroadcaster
 
 	mu       sync.Mutex
 	tunnels  map[string]*activeTunnel
@@ -198,6 +199,11 @@ func (m *Manager) Close() {
 	for _, t := range tunnels {
 		t.cancel()
 	}
+}
+
+// SubscribeActivityWake signals after a relayed queue or chat operation settles.
+func (m *Manager) SubscribeActivityWake() (<-chan struct{}, func()) {
+	return m.activityWake.Subscribe()
 }
 
 func validateProviderURL(rawURL, token string, allowInsecureHTTP bool) (string, error) {
@@ -281,6 +287,25 @@ func (m *Manager) ConfigureProviderAI(baseURL, apiKey string, allowInsecureHTTP 
 		return info, err
 	}
 	return info, nil
+}
+
+type OnlineSlotStatus struct {
+	SlotID       string
+	PlayerOnline bool
+}
+
+// InspectOnlineSlots reads only presence scalars, without touching slot views.
+func InspectOnlineSlots(engine *hub.Engine) []OnlineSlotStatus {
+	out, _ := store.ReadOnly(engine.Persistence(), func(d *store.HubStoreData) ([]OnlineSlotStatus, *model.G2AError) {
+		slots := make([]OnlineSlotStatus, 0, len(d.Slots))
+		for _, slot := range d.Slots {
+			slots = append(slots, OnlineSlotStatus{SlotID: slot.SlotID, PlayerOnline: slot.PlayerOnline})
+		}
+		return slots, nil
+	})
+	// Preserve the existing traversal order without holding the store lock.
+	sort.Slice(out, func(i, j int) bool { return out[i].SlotID < out[j].SlotID })
+	return out
 }
 
 func InspectStandardizedSlots(engine *hub.Engine) []StandardizedSlotSummary {
@@ -368,27 +393,29 @@ func PreApproveFullSlotScope(engine *hub.Engine, slotID, coreID string) error {
 				permitted[capDef.MethodID] = actors
 			}
 		}
-		frozen := model.FrozenScope{
-			PlayerID:              slot.PlayerID,
-			CoreID:                coreID,
-			GameInstanceID:        slot.GameInstanceID,
-			SlotID:                slot.SlotID,
-			RoleKind:              slot.RoleKind,
-			BillingMode:           slot.BillingMode,
-			PermittedMethods:      permitted,
-			CapabilityTableDigest: slot.CapabilityTableDigest,
-			AllowVisual:           false,
-			AllowAudio:            false,
-			AllowChat:             true,
+		for _, allowAudio := range []bool{false, true} {
+			frozen := model.FrozenScope{
+				PlayerID:              slot.PlayerID,
+				CoreID:                coreID,
+				GameInstanceID:        slot.GameInstanceID,
+				SlotID:                slot.SlotID,
+				RoleKind:              slot.RoleKind,
+				BillingMode:           slot.BillingMode,
+				PermittedMethods:      permitted,
+				CapabilityTableDigest: slot.CapabilityTableDigest,
+				AllowVisual:           false,
+				AllowAudio:            allowAudio,
+				AllowChat:             true,
+			}
+			digest, err := jcs.DigestSHA256("g2a.scope.v1", frozen)
+			if err != nil {
+				return false, model.NewError(model.ErrInvalidRequest, 400, err.Error())
+			}
+			if d.ApprovedScopes == nil {
+				d.ApprovedScopes = make(map[string]bool)
+			}
+			d.ApprovedScopes[digest] = true
 		}
-		digest, err := jcs.DigestSHA256("g2a.scope.v1", frozen)
-		if err != nil {
-			return false, model.NewError(model.ErrInvalidRequest, 400, err.Error())
-		}
-		if d.ApprovedScopes == nil {
-			d.ApprovedScopes = make(map[string]bool)
-		}
-		d.ApprovedScopes[digest] = true
 		return true, nil
 	})
 	if gErr != nil {
@@ -437,11 +464,14 @@ func (m *Manager) ensureTunnel(baseURL, relayToken, hubID string, allowInsecure 
 func (m *Manager) runBidirectionalTunnel(ctx context.Context, t *activeTunnel, relayToken string) {
 	streamClient := &http.Client{
 		Transport: &http.Transport{
-			Proxy:           nil,
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13},
+			Proxy:                 nil,
+			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS13},
+			TLSHandshakeTimeout:   4 * time.Second,
+			ResponseHeaderTimeout: 4 * time.Second,
 		},
 		CheckRedirect: transportpolicy.RejectRedirect,
 	}
+	defer streamClient.CloseIdleConnections()
 	sem := make(chan struct{}, 64)
 	var subMu sync.Mutex
 	subs := make(map[string]context.CancelFunc)
@@ -456,7 +486,9 @@ func (m *Manager) runBidirectionalTunnel(ctx context.Context, t *activeTunnel, r
 		subMu.Unlock()
 	}()
 
-	postUplink := func(up relay.UplinkFrame) error {
+	postUplink := func(parent context.Context, up relay.UplinkFrame) error {
+		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+		defer cancel()
 		raw, err := json.Marshal(up)
 		if err != nil {
 			return err
@@ -475,7 +507,9 @@ func (m *Manager) runBidirectionalTunnel(ctx context.Context, t *activeTunnel, r
 			return err
 		}
 		defer resp.Body.Close()
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); err != nil {
+			return err
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return fmt.Errorf("uplink HTTP %d", resp.StatusCode)
 		}
@@ -502,7 +536,7 @@ func (m *Manager) runBidirectionalTunnel(ctx context.Context, t *activeTunnel, r
 					return
 				}
 				evCopy := ev
-				for postUplink(relay.UplinkFrame{Kind: "event", Event: &evCopy}) != nil {
+				for postUplink(subCtx, relay.UplinkFrame{Kind: "event", Event: &evCopy}) != nil {
 					select {
 					case <-subCtx.Done():
 						return
@@ -556,13 +590,22 @@ func (m *Manager) runBidirectionalTunnel(ctx context.Context, t *activeTunnel, r
 				subMu.Unlock()
 			}
 		}
-		_ = postUplink(relay.UplinkFrame{
+		_ = postUplink(ctx, relay.UplinkFrame{
 			Kind:        "reply",
 			TunnelReqID: frame.TunnelReqID,
 			HTTPStatus:  rec.Code,
 			RetryAfter:  rec.Header().Get("Retry-After"),
 			Reply:       json.RawMessage(respBytes),
 		})
+		var request struct {
+			Operation string `json:"operation"`
+		}
+		if json.Unmarshal(frame.Body, &request) == nil {
+			switch request.Operation {
+			case "queue.submit", "chat.send":
+				m.activityWake.Notify()
+			}
+		}
 	}
 
 	downURL := fmt.Sprintf("%s/g2a/v1/relay/down?hub_id=%s", t.baseURL, url.QueryEscape(t.hubID))
@@ -587,47 +630,62 @@ func (m *Manager) runBidirectionalTunnel(ctx context.Context, t *activeTunnel, r
 				continue
 			}
 		}
-		if resp.StatusCode != http.StatusOK {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(400 * time.Millisecond):
-				continue
-			}
-		}
-		t.readyOnce.Do(func() { close(t.readyCh) })
-
-		reader := bufio.NewReader(resp.Body)
-		var dataLines []string
-		for {
-			line, rErr := reader.ReadString('\n')
-			if rErr != nil {
-				_ = resp.Body.Close()
-				break
-			}
-			line = strings.TrimRight(line, "\r\n")
-			if line == "" {
-				if len(dataLines) > 0 {
-					joined := strings.Join(dataLines, "\n")
-					dataLines = dataLines[:0]
-					select {
-					case sem <- struct{}{}:
-					case <-ctx.Done():
-						_ = resp.Body.Close()
-						return
-					}
-					go func(p string) {
-						defer func() { <-sem }()
-						handleDownlink(p)
-					}(joined)
+		if resp.StatusCode == http.StatusOK && isRelayEventStream(resp.Header.Get("Content-Type")) {
+			t.readyOnce.Do(func() { close(t.readyCh) })
+			_ = scanDownlink(resp.Body, func(frame string) bool {
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					return false
 				}
-			} else if strings.HasPrefix(line, "data:") {
-				dataLines = append(dataLines, strings.TrimLeft(line[5:], " "))
-			}
+				go func() {
+					defer func() { <-sem }()
+					handleDownlink(frame)
+				}()
+				return true
+			})
+		}
+		// A rejected streaming response may never end; close it without blocking on drain.
+		_ = resp.Body.Close()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(400 * time.Millisecond):
 		}
 	}
+}
+
+func isRelayEventStream(contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	return strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream")
+}
+
+func scanDownlink(body io.Reader, dispatch func(string) bool) error {
+	const maxRelayFrameBytes = 8 << 20 // A core JSON request is nested in an SSE envelope.
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 4096), maxRelayFrameBytes)
+	var frame strings.Builder
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if frame.Len() > 0 {
+				if !dispatch(strings.TrimSuffix(frame.String(), "\n")) {
+					return nil
+				}
+				frame.Reset()
+			}
+			continue
+		}
+		if data, ok := strings.CutPrefix(line, "data:"); ok {
+			data = strings.TrimPrefix(data, " ")
+			if len(data) >= maxRelayFrameBytes-frame.Len() {
+				return fmt.Errorf("provider SSE frame exceeds size limit")
+			}
+			frame.WriteString(data)
+			frame.WriteByte('\n')
+		}
+	}
+	return scanner.Err()
 }
 
 func (m *Manager) AttachSlot(req AttachRequest) (*SlotBinding, error) {
@@ -677,6 +735,11 @@ func (m *Manager) AttachSlot(req AttachRequest) (*SlotBinding, error) {
 		"core_token":   coreToken,
 		"auto_submit":  true,
 		"planner_mode": req.PlannerMode,
+		"requested_scope": map[string]any{
+			"allow_chat":   true,
+			"allow_visual": false,
+			"allow_audio":  true,
+		},
 	}
 	if req.PlannerMode == "" {
 		delete(payload, "planner_mode")
@@ -773,6 +836,26 @@ func (m *Manager) GetBinding(slotID string) (*SlotBinding, bool) {
 	return &cp, true
 }
 
+func (m *Manager) HasLiveBinding(slotID string) bool {
+	b, ok := m.GetBinding(slotID)
+	if !ok || b == nil {
+		return false
+	}
+	alive, _ := store.ReadOnly(m.engine.Persistence(), func(d *store.HubStoreData) (bool, *model.G2AError) {
+		sess, exists := d.Sessions[b.G2ASessionID]
+		if !exists || sess == nil || sess.State == "closed" {
+			return false, nil
+		}
+		if slot, sok := d.Slots[slotID]; sok && slot != nil {
+			if slot.CapabilityTableDigest != "" && sess.Scope.CapabilityTableDigest != slot.CapabilityTableDigest {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	return alive
+}
+
 func (m *Manager) DetachSlot(slotID string) error {
 	m.mu.Lock()
 	b, ok := m.bindings[slotID]
@@ -853,13 +936,8 @@ func (m *Manager) InvokeSlot(slotID, command, trigger string) (InvokeResult, err
 		return zero, fmt.Errorf("provider invoke failed: %s", errMsg)
 	}
 
-	m.mu.Lock()
-	if live, exists := m.bindings[slotID]; exists && live.ProviderSessionID == cp.ProviderSessionID {
-		if parsed.Result.ActivitySeq > live.LastMeteredSeq {
-			live.LastMeteredSeq = parsed.Result.ActivitySeq
-		}
-	}
-	m.mu.Unlock()
+	// The receipt is not a billing acknowledgement. Keep the ordered cursor so
+	// the meter can retry this activity and any still-unsettled earlier ones.
 	return parsed.Result, nil
 }
 
@@ -900,7 +978,7 @@ func (m *Manager) SetSlotState(slotID, state string) error {
 	return nil
 }
 
-func (m *Manager) DrainNewActivities(slotID string) ([]ActivityRecord, *SlotBinding, error) {
+func (m *Manager) ReadNewActivities(slotID string) ([]ActivityRecord, *SlotBinding, error) {
 	m.mu.Lock()
 	b, ok := m.bindings[slotID]
 	if !ok {
@@ -923,10 +1001,22 @@ func (m *Manager) DrainNewActivities(slotID string) ([]ActivityRecord, *SlotBind
 		return nil, &cp, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		m.mu.Lock()
+		if live, exists := m.bindings[slotID]; exists && live.ProviderSessionID == cp.ProviderSessionID {
+			delete(m.bindings, slotID)
+		}
+		m.mu.Unlock()
+		return nil, nil, nil
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &cp, fmt.Errorf("activity HTTP %d", resp.StatusCode)
 	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	const maxActivityBody = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxActivityBody+1))
+	if err != nil || len(raw) > maxActivityBody {
+		return nil, &cp, fmt.Errorf("invalid activity response body")
+	}
 	var parsed struct {
 		OK     bool `json:"ok"`
 		Result struct {
@@ -938,21 +1028,37 @@ func (m *Manager) DrainNewActivities(slotID string) ([]ActivityRecord, *SlotBind
 		return nil, &cp, fmt.Errorf("malformed activity payload")
 	}
 
-	if len(parsed.Result.Activities) > 0 {
-		maxSeq := cp.LastMeteredSeq
-		for _, a := range parsed.Result.Activities {
-			if a.Seq > maxSeq {
-				maxSeq = a.Seq
-			}
-		}
-		m.mu.Lock()
-		if live, exists := m.bindings[slotID]; exists && live.ProviderSessionID == cp.ProviderSessionID {
-			if maxSeq > live.LastMeteredSeq {
-				live.LastMeteredSeq = maxSeq
-			}
-			cp = *live
-		}
-		m.mu.Unlock()
+	sort.SliceStable(parsed.Result.Activities, func(i, j int) bool {
+		return parsed.Result.Activities[i].Seq < parsed.Result.Activities[j].Seq
+	})
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	live, exists := m.bindings[slotID]
+	if !exists || live.ProviderSessionID != cp.ProviderSessionID {
+		return nil, nil, nil
 	}
-	return parsed.Result.Activities, &cp, nil
+	cp = *live
+	first := sort.Search(len(parsed.Result.Activities), func(i int) bool {
+		return parsed.Result.Activities[i].Seq > cp.LastMeteredSeq
+	})
+	return parsed.Result.Activities[first:], &cp, nil
+}
+
+func (m *Manager) AcknowledgeActivity(slotID, providerSessionID string, seq uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if live := m.bindings[slotID]; live != nil && live.ProviderSessionID == providerSessionID && seq > live.LastMeteredSeq {
+		live.LastMeteredSeq = seq
+	}
+}
+
+// DrainNewActivities is the display-only cursor used by mot-hub-cli.
+func (m *Manager) DrainNewActivities(slotID string) ([]ActivityRecord, *SlotBinding, error) {
+	activities, binding, err := m.ReadNewActivities(slotID)
+	if err == nil && binding != nil && len(activities) > 0 {
+		seq := activities[len(activities)-1].Seq
+		m.AcknowledgeActivity(slotID, binding.ProviderSessionID, seq)
+		binding.LastMeteredSeq = seq
+	}
+	return activities, binding, err
 }

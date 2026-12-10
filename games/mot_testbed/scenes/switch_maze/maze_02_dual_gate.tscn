@@ -1,0 +1,17 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/switch_maze/common/switch_maze_stage_base.gd" id="1_maze"]
+
+[node name="SwitchMaze02DualGate" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_maze")
+stage_id = "maze_02_dual_gate"
+stage_number = 2
+stage_title = "02 · 双门回廊"
+stage_description = "红/橙双道激光门串联：需先开拉杆 A 穿过门 A，再触发拉杆 B 解锁门 B 进入终点 E。"
+board_rows = PackedStringArray("##########", "#A  #1  B#", "# #   ####", "# @    2E#", "##########")

@@ -1,0 +1,18 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/card_24/common/card_24_stage_base.gd" id="1_c24"]
+
+[node name="Card2401Classic" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_c24")
+stage_id = "card24_01_classic"
+stage_number = 1
+stage_title = "01 · 经典四则"
+default_target_value = 24
+default_max_energy = 3
+initial_cards_json = "[3, 4, 5, 6]"

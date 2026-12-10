@@ -1,0 +1,16 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/memory_match/common/memory_match_stage_base.gd" id="1_mem"]
+
+[node name="MemoryMatch03Random16" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_mem")
+stage_id = "memory_03_random_16"
+stage_number = 3
+stage_title = "03 · 随机洗牌"
+randomize_deck = true

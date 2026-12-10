@@ -1,0 +1,17 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/sokoban/common/sokoban_stage_base.gd" id="1_stage"]
+
+[node name="SokobanLevel04Recoil" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_stage")
+stage_id = "sokoban_04_recoil"
+stage_number = 4
+stage_title = "04 · 贴墙纠偏"
+stage_description = "箱子紧邻中柱，直接上推会顶墙回弹，需从侧面绕行推入目标点，验证物理受阻反馈与实时纠偏。"
+board_rows = PackedStringArray("#########", "#     . #", "#   #   #", "#   $   #", "#   @   #", "#       #", "#########")

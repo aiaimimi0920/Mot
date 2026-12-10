@@ -1,0 +1,19 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/gomoku/common/gomoku_stage_base.gd" id="1_gomoku"]
+
+[node name="Gomoku03Master" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_gomoku")
+stage_id = "gomoku_03_master"
+stage_number = 3
+stage_title = "03 · 宗师擂台"
+rival_name = "残局宗师"
+ai_difficulty = 3
+preset_black_coords = PackedInt32Array(5, 5, 4, 4)
+preset_white_coords = PackedInt32Array(5, 4, 4, 5)

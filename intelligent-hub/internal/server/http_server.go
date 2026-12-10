@@ -86,6 +86,19 @@ func NewOriginHandler(engine *hub.Engine, auth AuthRegistry) http.Handler {
 			}
 			writeReplyAccepted(w, env.RequestID, env.SessionID, map[string]any{"rev": f.Rev})
 
+		case "origin.cold_sync":
+			var p model.OriginColdSyncPayload
+			if err := json.Unmarshal(env.Payload, &p); err != nil {
+				writeReplyError(w, env.RequestID, env.SessionID, model.NewError(model.ErrInvalidArguments, 400, err.Error()))
+				return
+			}
+			res, gErr := engine.HandleOriginColdSync(p)
+			if gErr != nil {
+				writeReplyError(w, env.RequestID, env.SessionID, gErr)
+				return
+			}
+			writeReplyAccepted(w, env.RequestID, env.SessionID, res)
+
 		case "origin.player_event":
 			var ev model.OriginPlayerEvent
 			if err := json.Unmarshal(env.Payload, &ev); err != nil {
@@ -266,6 +279,21 @@ func NewCoreHandler(engine *hub.Engine, auth AuthRegistry) http.Handler {
 
 		case "context.pull":
 			rep, errOp := engine.HandleContextPull(coreID, sid)
+			if errOp != nil {
+				writeReplyError(w, env.RequestID, &sid, errOp)
+				return
+			}
+			writeReplyAccepted(w, env.RequestID, &sid, rep)
+
+		case "context.query":
+			var req model.ContextQueryRequest
+			if len(env.Payload) > 0 && string(env.Payload) != "null" {
+				if err := json.Unmarshal(env.Payload, &req); err != nil {
+					writeReplyError(w, env.RequestID, &sid, model.NewError(model.ErrInvalidArguments, 400, err.Error()))
+					return
+				}
+			}
+			rep, errOp := engine.HandleContextQuery(coreID, sid, req)
 			if errOp != nil {
 				writeReplyError(w, env.RequestID, &sid, errOp)
 				return

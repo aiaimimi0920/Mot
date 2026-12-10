@@ -1,0 +1,17 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/sokoban/common/sokoban_stage_base.gd" id="1_stage"]
+
+[node name="SokobanLevel02Courtyard" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_stage")
+stage_id = "sokoban_02_courtyard"
+stage_number = 2
+stage_title = "02 · 双箱庭院"
+stage_description = "紧凑庭院双箱直推，测试短路径首动作响应速度与顺滑连续移动。"
+board_rows = PackedStringArray("########", "#  . . #", "#  $ $ #", "#      #", "#  @   #", "########")

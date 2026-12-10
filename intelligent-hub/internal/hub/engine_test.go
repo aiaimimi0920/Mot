@@ -139,12 +139,13 @@ func TestWalkthrough1SustainedStepAndAtomicSettledSync(t *testing.T) {
 	}
 
 	// Configure fakeOrigin: #01 returns executing and triggers atomic rev=19 delta frame settling execID and turning chest_R ready!
+	syncResult := make(chan *model.G2AError, 1)
 	fo.handler = func(req model.OriginExecuteRequest) model.OriginExecuteReply {
 		if req.MethodID != nil && *req.MethodID == "#01" {
 			go func(execID string) {
 				time.Sleep(20 * time.Millisecond)
 				base := int64(18)
-				_ = eng.HandleOriginSync(model.OriginSyncFrame{
+				syncResult <- eng.HandleOriginSync(model.OriginSyncFrame{
 					SlotID: "slot-comp", Epoch: 1, Rev: 19, BaseRev: &base, Mode: "delta",
 					StateBrief: map[string]any{"hp": 100},
 					UpsertedMethods: []model.ActiveMethodGrant{
@@ -178,8 +179,23 @@ func TestWalkthrough1SustainedStepAndAtomicSettledSync(t *testing.T) {
 	if gErr != nil {
 		t.Fatalf("Q-101 submit failed: %v", gErr)
 	}
-	if receipt.QueueState != "completed" || len(receipt.StepReceipts) != 2 || receipt.StepReceipts[1].State != "succeeded" {
+	if receipt.QueueState != "completed" || len(receipt.StepReceipts) != 2 ||
+		receipt.StepReceipts[0].State != "succeeded" || receipt.StepReceipts[1].State != "succeeded" {
 		t.Fatalf("unexpected receipt: %+v", receipt)
+	}
+	select {
+	case gErr := <-syncResult:
+		if gErr != nil {
+			t.Fatalf("settlement sync failed: %v", gErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("settlement sync did not finish")
+	}
+	remaining, _ := store.ReadOnly(p, func(d *store.HubStoreData) (int, *model.G2AError) {
+		return len(d.SlotViews["slot-comp"].SettledExecutions), nil
+	})
+	if remaining != 0 {
+		t.Fatalf("expected settlement to be consumed, got %d pending", remaining)
 	}
 }
 

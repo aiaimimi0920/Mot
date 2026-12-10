@@ -1,0 +1,17 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/sokoban/common/sokoban_stage_base.gd" id="1_stage"]
+
+[node name="SokobanLevel01Workshop" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_stage")
+stage_id = "sokoban_01_workshop"
+stage_number = 1
+stage_title = "01 · 自由工坊"
+stage_description = "中心四周分布 3 个箱子与 3 个目标点，测试多目标连续推箱规划与零等待起步。"
+board_rows = PackedStringArray("#########", "#   .   #", "# .   . #", "#  $ $  #", "#   @   #", "#   $   #", "#       #", "#########")

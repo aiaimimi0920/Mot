@@ -24,6 +24,13 @@ func TestCompletionCommitHTTP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() {
+				// Stop the background flusher before TempDir removes the ledger.
+				// In the persistent fault case the staging-path blocker remains.
+				if err := p.Close(); err != nil && mode != "persistent" {
+					t.Errorf("close fixture ledger: %v", err)
+				}
+			})
 			cfg := hub.DefaultConfig()
 			cfg.AutoApproveScope = true
 			origin := &fakeOrigin{handler: func(r model.OriginExecuteRequest) model.OriginExecuteReply {

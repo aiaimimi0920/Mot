@@ -1,0 +1,18 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/arcane_expedition/common/arcane_expedition_stage_base.gd" id="1_ae"]
+
+[node name="Expedition03ObsidianAbyss" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_ae")
+stage_id = "expedition_03_obsidian_abyss"
+stage_number = 3
+stage_title = "03 · 黑曜断供渊"
+default_boss_name = "星陨黑曜泰坦"
+default_start_pos = 1
+default_max_ap = 10

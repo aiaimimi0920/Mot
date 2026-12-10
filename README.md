@@ -50,6 +50,7 @@ Godot 插件 zip、可玩项目、对应源码及摘要。先启动 Hub，再运
 ## 从哪里开始
 
 - [架构、职责与迁移历史](docs/ARCHITECTURE.md)
+- [伴玩主动反应：触发、权限边界与验证](docs/COMPANION_REACTION.md)
 - [G2A 实验规范](G2A/docs/SPECIFICATION.md)：现有 `0.1.0-dev` 契约。
 - [下一版协议设计](G2A/docs/protocol/README.md)：工作草案及设计模型，不是旧 SDK 可直接使用的新 wire 版本。
 - [SDK、示例与验证入口](G2A/README.md)：按对应版本和实际依赖运行，不将本地模型检查称为生产或第三方互通认证。

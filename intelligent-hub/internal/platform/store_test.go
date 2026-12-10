@@ -73,3 +73,47 @@ func TestStoreAuthAndBillingLifecycle(t *testing.T) {
 		t.Fatalf("expected insufficient_credits error")
 	}
 }
+
+func TestBillingPersistenceFailureCanRetryWithoutDoubleDebit(t *testing.T) {
+	root := t.TempDir()
+	st, err := OpenStore(filepath.Join(root, "store.json"), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, _, err := st.Register("retry-user", "secret123", "Retry User")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodPath := st.filePath
+	st.filePath = filepath.Join(goodPath, "cannot-create-under-file")
+	charge := func(seq uint64) (PublicUser, error) {
+		_, u, _, err := st.ChargeUsage(user.UserID, "provider", "slot", "session", seq,
+			providerbridge.UsageMetrics{BillableCalls: 1}, "")
+		return u, err
+	}
+	if _, err := charge(0); err == nil {
+		t.Fatal("unidentified usage must not be charged")
+	}
+	if current, err := charge(1); err == nil || current.CreditBalance != 20 {
+		t.Fatalf("failed save must roll back debit: %+v %v", current, err)
+	}
+	st.filePath = goodPath
+	for i := 0; i < 2; i++ {
+		if current, err := charge(1); err != nil || current.CreditBalance != 18 {
+			t.Fatalf("retry must debit once: %+v %v", current, err)
+		}
+	}
+	reopened, err := OpenStore(goodPath, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	debits := 0
+	for _, entry := range reopened.ListUserLedger(user.UserID, 10) {
+		if entry.Kind == "companion_usage" {
+			debits++
+		}
+	}
+	if debits != 1 {
+		t.Fatalf("wanted one committed debit, got %d", debits)
+	}
+}

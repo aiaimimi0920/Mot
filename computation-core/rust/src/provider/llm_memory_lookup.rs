@@ -1,0 +1,264 @@
+//! Query bindings over the already-authorized historical entity index.
+use crate::provider::memory_observation::entity_key;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+
+const MAX_BYTES: usize = 2 * 1024;
+const MAX_GROUPS: usize = 8;
+
+pub(super) const GUIDANCE: &str = "\nFor a historical answer, `query_observed_matches` maps a literal question term to earlier identifiers. Use original observations for evidence that is not indexed.";
+pub(super) const LIST_GUIDANCE: &str = "\nFor an ordered list, bind each requested item separately and answer in the player's requested order and format. An approximate mention is only a candidate, not an observed alias. When asked for comma-separated numbers only, put only those numbers separated by commas in reply_text (or the requested unknown response).";
+pub(super) const INCOMPLETE_LIST_GUIDANCE: &str = "\nAn ordered history answer requires separate observed support for EVERY requested item. `unmatched_list_terms` identifies terms without an index hit; check the original observations for an equivalent. If even one item lacks evidence, put only the requested unknown response in reply_text. Do not substitute identifiers from other items.";
+
+fn mentions_list_order(normalized: &str) -> bool {
+    ["分别", "依次", "in order", "in that order", "respectively"]
+        .iter()
+        .any(|v| normalized.contains(v))
+}
+
+pub(super) fn requires_complete_list(query: &str) -> bool {
+    let prefix: String = query
+        .chars()
+        .take(2048)
+        .flat_map(char::to_lowercase)
+        .collect();
+    mentions_list_order(&prefix)
+        && [
+            "少一",
+            "缺证据",
+            "任何一项",
+            "if either",
+            "if any",
+            "only if both",
+            "only if all",
+        ]
+        .iter()
+        .any(|v| prefix.contains(v))
+}
+
+pub(super) fn unmatched_list_terms(
+    index: &[Value],
+    matches: &[Value],
+    command: &str,
+) -> Vec<String> {
+    let prefix: String = command.chars().take(2048).collect();
+    prefix
+        .split('、')
+        .skip(1)
+        .take(4)
+        .filter_map(|segment| {
+            let term = segment
+                .split(['，', '。', '；', '？', ',', ';', '?'])
+                .next()?
+                .trim();
+            let len = term.chars().count();
+            if !(2..=8).contains(&len)
+                || !term.chars().all(|c| matches!(c, '\u{3400}'..='\u{9fff}'))
+                || matches.iter().any(|row| {
+                    row["approximate_mention"]
+                        .as_str()
+                        .is_some_and(|mention| term.starts_with(mention))
+                })
+            {
+                return None;
+            }
+            let indexed = index.iter().any(|row| {
+                row["entity"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .any(|(_, v)| {
+                        v.as_str()
+                            .is_some_and(|text| text.chars().count() >= 2 && term.starts_with(text))
+                    })
+            });
+            (!indexed).then(|| term.to_owned())
+        })
+        .collect()
+}
+
+pub(super) fn query_observed_matches(index: &[Value], query: &str) -> Vec<Value> {
+    let query: String = query
+        .chars()
+        .take(2048)
+        .flat_map(char::to_lowercase)
+        .collect();
+    let words: HashSet<_> = query
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .collect();
+    let ordered = mentions_list_order(&query);
+    let mut terms = BTreeMap::<(&str, &str, &str), Vec<Value>>::new();
+    for row in index {
+        let fields = row["entity"]
+            .as_object()
+            .expect("index entity is an object");
+        let Some((id_field, id)) = entity_key(fields) else {
+            continue; // An ambiguous identity is not a literal identifier hit.
+        };
+        let part = row["part"].as_str().expect("index part is a string");
+        for (field, value) in fields {
+            let Some(text) = value
+                .as_str()
+                .filter(|v| v.chars().count() >= 2 && v.len() <= 96)
+            else {
+                continue;
+            };
+            let ids = terms.entry((part, field, text)).or_default();
+            let identity = json!({"timeline":row["timeline"],"id_field":id_field,"id":id});
+            if !ids.contains(&identity) {
+                ids.push(identity);
+            }
+        }
+    }
+    let exact_offset = |value: &str| {
+        let value = value.to_lowercase();
+        if !value.is_ascii() {
+            return query.find(&value);
+        }
+        if !ordered && !words.contains(value.as_str()) {
+            return None;
+        }
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        query.match_indices(&value).find_map(|(start, hit)| {
+            let end = start + hit.len();
+            (!query[..start].ends_with(word) && !query[end..].starts_with(word)).then_some(start)
+        })
+    };
+    let exact_fields: HashSet<_> = terms
+        .keys()
+        .filter_map(|&(part, field, value)| exact_offset(value).map(|_| (part, field)))
+        .collect();
+    let mut matched = Vec::new();
+    for (&(part, field, value), ids) in &terms {
+        let exact = exact_offset(value);
+        let mut related = None;
+        if ordered && exact.is_none() && exact_fields.contains(&(part, field)) {
+            if let Some(head) = value
+                .chars()
+                .next()
+                .filter(|c| matches!(*c, '\u{3400}'..='\u{9fff}'))
+            {
+                // A reduplicated term is a weak lexical cue only. Keep the
+                // actual observed spelling, and never choose between labels.
+                let mention = format!("{head}{head}");
+                if let Some(offset) = query.find(&mention).filter(|_| {
+                    !terms.keys().any(|(domain, attribute, other)| {
+                        *domain == part
+                            && *attribute == field
+                            && *other != value
+                            && other.starts_with(head)
+                    })
+                }) {
+                    related = Some((offset, mention));
+                }
+            }
+        }
+        if let Some(offset) = exact.or_else(|| related.as_ref().map(|(offset, _)| *offset)) {
+            let mut row = json!({"part":part,"field":field,"value":value,"identities":ids});
+            if let Some((_, mention)) = related {
+                row["approximate_mention"] = json!(mention);
+            }
+            matched.push((offset, row));
+        }
+    }
+    if ordered {
+        matched.sort_by_key(|(offset, _)| *offset);
+    }
+    let mut remaining = MAX_BYTES - 1;
+    matched
+        .into_iter()
+        .filter_map(|(_, row)| {
+            let bytes = row.to_string().len() + 1;
+            remaining = remaining.checked_sub(bytes)?;
+            Some(row)
+        })
+        .take(MAX_GROUPS)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_lookup_preserves_exact_values_and_all_scoped_identities() {
+        let row = |part, timeline, entity| json!({"part":part,"timeline":timeline,"entity":entity});
+        let index = [
+            row(
+                "machine",
+                "here",
+                json!({"cog_id":1,"label":"月亮","color":"red"}),
+            ),
+            row("machine", "archive", json!({"cog_id":1,"label":"月亮"})),
+            row("machine", "here", json!({"cog_id":2,"label":"月亮"})),
+            row(
+                "machine",
+                "here",
+                json!({"cog_id":3,"label":"日光","color":"green"}),
+            ),
+            row(
+                "machine",
+                "here",
+                json!({"cog_id":4,"station_id":5,"label":"月亮"}),
+            ),
+        ];
+        let matches = query_observed_matches(&index, "unused infrared model; 月亮 与 GREEN");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0]["value"], "green");
+        assert_eq!(matches[0]["identities"][0]["id"], 3);
+        assert_eq!(matches[1]["value"], "月亮");
+        assert_eq!(
+            matches[1]["identities"],
+            json!([
+                {"timeline":"here","id_field":"cog_id","id":1},
+                {"timeline":"archive","id_field":"cog_id","id":1},
+                {"timeline":"here","id_field":"cog_id","id":2},
+            ]),
+        );
+    }
+
+    #[test]
+    fn ordered_lookup_refuses_a_competing_spelling_and_keeps_real_labels() {
+        let row =
+            |id, label| json!({"part":"garden","timeline":null,"entity":{"id":id,"label":label}});
+        let mut sightings = vec![row(2, "松树"), row(5, "银杏")];
+        let matches = query_observed_matches(&sightings, "松松和银杏分别是几号？");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0]["value"], "松树");
+        assert_eq!(matches[0]["approximate_mention"], "松松");
+        assert_eq!(matches[1]["value"], "银杏");
+        assert!(query_observed_matches(&sightings, "松松和梅梅分别是几号？").is_empty());
+        sightings.push(row(3, "松果"));
+        let matches = query_observed_matches(&sightings, "松松和银杏分别是几号？");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["value"], "银杏");
+    }
+
+    #[test]
+    fn ordered_lookup_ranks_whole_phrases_and_not_an_earlier_substring() {
+        let sightings = [
+            json!({"part":"garden","entity":{"id":2,"label":"red"}}),
+            json!({"part":"garden","entity":{"id":5,"label":"white pine"}}),
+        ];
+        let matches = query_observed_matches(
+            &sightings,
+            "Not infrared. White Pine and red, respectively.",
+        );
+        assert_eq!(matches[0]["value"], "white pine");
+        assert_eq!(matches[1]["value"], "red");
+    }
+
+    #[test]
+    fn explicit_missing_terms_do_not_treat_an_observed_spelling_as_absent() {
+        let index = [json!({"part":"garden","entity":{"id":2,"label":"松树"}})];
+        let query = "依次找银杏、松树、月桂；少一项都答未知。";
+        assert!(requires_complete_list(query));
+        assert_eq!(
+            unmatched_list_terms(&index, &query_observed_matches(&index, query), query),
+            ["月桂"]
+        );
+        assert!(!requires_complete_list(
+            "分别找银杏、松树，缺哪个就跳过哪个。"
+        ));
+    }
+}

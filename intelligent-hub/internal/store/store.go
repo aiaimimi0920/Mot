@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -150,6 +151,7 @@ type HubStoreData struct {
 	AuditLog         []AuditEntry                  `json:"audit_log"`
 
 	slotSessions map[string]map[string]struct{} `json:"-"` // in-memory O(1) slot_id -> session_ids index
+	coldCatalogs map[string]*coldBucket         `json:"-"` // volatile Local Hub RAM cold-data warehouse (0 disk bloat, 0 cloud push)
 }
 
 func NewHubStoreData() *HubStoreData {
@@ -170,6 +172,7 @@ func NewHubStoreData() *HubStoreData {
 		PolicyOverrides:  make(map[string]string),
 		AuditLog:         make([]AuditEntry, 0),
 		slotSessions:     make(map[string]map[string]struct{}),
+		coldCatalogs:     make(map[string]*coldBucket),
 	}
 }
 
@@ -178,6 +181,9 @@ func (d *HubStoreData) indexSessionSlot(sess *SessionRecord) {
 		return
 	}
 	if d.slotSessions == nil {
+		if d.coldCatalogs == nil {
+			d.coldCatalogs = make(map[string]*coldBucket)
+		}
 		d.slotSessions = make(map[string]map[string]struct{})
 	}
 	bucket := d.slotSessions[sess.Scope.SlotID]
@@ -408,6 +414,9 @@ func (d *HubStoreData) EnsureMaps() {
 	if d.PolicyOverrides == nil {
 		d.PolicyOverrides = make(map[string]string)
 	}
+	if d.coldCatalogs == nil {
+		d.coldCatalogs = make(map[string]*coldBucket)
+	}
 	d.slotSessions = make(map[string]map[string]struct{})
 	for _, s := range d.Sessions {
 		d.indexSessionSlot(s)
@@ -449,26 +458,34 @@ func (d *HubStoreData) SessionsForSlot(slotID string) []*SessionRecord {
 }
 
 func (d *HubStoreData) ActiveSessionsForSlot(slotID string) []*SessionRecord {
+	size := 0
 	if d.slotSessions != nil {
-		bucket := d.slotSessions[slotID]
-		if len(bucket) == 0 {
+		size = len(d.slotSessions[slotID])
+		if size == 0 {
 			return nil
 		}
-		out := make([]*SessionRecord, 0, len(bucket))
-		for sid := range bucket {
-			if s, ok := d.Sessions[sid]; ok && s.Scope.SlotID == slotID && s.PlayerOnline && s.State == "active" {
-				out = append(out, s)
+	}
+	out := make([]*SessionRecord, 0, size)
+	d.VisitActiveSessionsForSlot(slotID, func(s *SessionRecord) { out = append(out, s) })
+	return out
+}
+
+// VisitActiveSessionsForSlot visits under the caller's store transaction.
+// The visitor may update session fields but must not modify the slot index.
+func (d *HubStoreData) VisitActiveSessionsForSlot(slotID string, visit func(*SessionRecord)) {
+	if d.slotSessions != nil {
+		for sid := range d.slotSessions[slotID] {
+			if s := d.Sessions[sid]; s != nil && s.Scope.SlotID == slotID && s.PlayerOnline && s.State == "active" {
+				visit(s)
 			}
 		}
-		return out
+		return
 	}
-	out := make([]*SessionRecord, 0)
 	for _, s := range d.Sessions {
 		if s.Scope.SlotID == slotID && s.PlayerOnline && s.State == "active" {
-			out = append(out, s)
+			visit(s)
 		}
 	}
-	return out
 }
 
 type PersistencePort struct {
@@ -480,6 +497,8 @@ type PersistencePort struct {
 	flushDone chan struct{}
 	closeOnce sync.Once
 	closeErr  error
+	encodeBuf bytes.Buffer // used only under mu (or before publication)
+	dirReady  bool         // guarded by mu (or set before publication)
 }
 
 func NewPersistencePort(filePath string) (*PersistencePort, error) {
@@ -585,6 +604,14 @@ func MutateVolatile[T any](p *PersistencePort, fn func(d *HubStoreData) (T, *mod
 	return res, gErr
 }
 
+// MutateMemoryOnly updates purely volatile in-memory state (such as cold catalog slices) under write lock
+// without marking the JSON ledger dirty or triggering disk flushes.
+func MutateMemoryOnly[T any](p *PersistencePort, fn func(d *HubStoreData) (T, *model.G2AError)) (T, *model.G2AError) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return fn(p.data)
+}
+
 func cloneOptionalString(p *string) *string {
 	if p == nil {
 		return nil
@@ -643,6 +670,10 @@ func (d *HubStoreData) Clone() *HubStoreData {
 		PolicyOverrides:  make(map[string]string, len(d.PolicyOverrides)),
 		AuditLog:         slices.Clone(d.AuditLog),
 		slotSessions:     make(map[string]map[string]struct{}, len(d.slotSessions)),
+		coldCatalogs:     make(map[string]*coldBucket, len(d.coldCatalogs)),
+	}
+	for slotID, bucket := range d.coldCatalogs {
+		out.coldCatalogs[slotID] = bucket
 	}
 	for k, sl := range d.Slots {
 		cp := *sl
@@ -752,17 +783,44 @@ func Atomic[T any](p *PersistencePort, tx func(d *HubStoreData) (T, *model.G2AEr
 	return res, nil
 }
 
+func (p *PersistencePort) ensureLedgerDirLocked() error {
+	if !p.dirReady {
+		if err := os.MkdirAll(filepath.Dir(p.filePath), 0o755); err != nil {
+			return err
+		}
+		p.dirReady = true
+	}
+	return nil
+}
+
 func (p *PersistencePort) persistLocked() error {
-	if err := os.MkdirAll(filepath.Dir(p.filePath), 0o755); err != nil {
+	if err := p.ensureLedgerDirLocked(); err != nil {
 		return err
 	}
-	out, err := json.Marshal(p.data)
-	if err != nil {
+	p.encodeBuf.Reset()
+	defer func() {
+		if p.encodeBuf.Cap() > 1<<20 {
+			p.encodeBuf = bytes.Buffer{}
+		}
+	}()
+	if err := json.NewEncoder(&p.encodeBuf).Encode(p.data); err != nil {
 		return err
 	}
 	tmp := p.filePath + ".tmp"
+	out := p.encodeBuf.Bytes()
+	out = out[:len(out)-1] // Encoder adds one trailing newline; preserve the on-disk bytes.
 	if err := os.WriteFile(tmp, out, 0o600); err != nil {
-		return err
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		p.dirReady = false
+		if err := p.ensureLedgerDirLocked(); err != nil {
+			return err
+		}
+		if err := os.WriteFile(tmp, out, 0o600); err != nil {
+			p.dirReady = !errors.Is(err, os.ErrNotExist)
+			return err
+		}
 	}
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {

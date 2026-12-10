@@ -1,0 +1,17 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/blackjack/common/blackjack_stage_base.gd" id="1_bj"]
+
+[node name="Bj03Tournament" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_bj")
+stage_id = "bj_03_tournament"
+stage_number = 3
+stage_title = "03 · 皇家决胜台"
+transparent_duel_manifest = false
+preset_shoe_cards = PackedStringArray("10S", "8D", "KH", "9C", "5S", "6D", "6H", "10C", "10D", "8H")

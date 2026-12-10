@@ -1,0 +1,20 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/dungeon_extraction/common/dungeon_extraction_stage_base.gd" id="1_ext"]
+
+[node name="Extract03TorchRelay" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_ext")
+stage_id = "extract_03_torch_relay"
+stage_number = 3
+stage_title = "03 · 火把续航"
+initial_stamina = 7
+backpack_capacity = 2
+torch_bonus_stamina = 7
+preset_map_rows = PackedStringArray("T#####.", ".#####.", "E......", ".......", ".......")
+preset_loot_entries = PackedStringArray("copper|铜币袋|4|1|20|loot_coin_1", "silver|秘银锭|3|4|45|loot_coin_10", "crown|王冠圣物|3|5|100|loot_coin_100")

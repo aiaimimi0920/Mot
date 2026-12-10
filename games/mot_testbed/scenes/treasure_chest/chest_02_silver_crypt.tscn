@@ -1,0 +1,16 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/treasure_chest/common/treasure_chest_stage_base.gd" id="1_chest"]
+
+[node name="Chest02SilverCrypt" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_chest")
+stage_id = "chest_02_silver_crypt"
+stage_number = 2
+stage_title = "02 · 秘银地宫"
+preset_rewards = PackedInt32Array(1, 10, 100)

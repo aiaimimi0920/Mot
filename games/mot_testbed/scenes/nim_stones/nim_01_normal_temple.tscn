@@ -1,0 +1,17 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/nim_stones/common/nim_stones_stage_base.gd" id="1_nim"]
+
+[node name="Nim01NormalTemple" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_nim")
+stage_id = "nim_01_normal_temple"
+stage_number = 1
+stage_title = "01 · 正尼姆圣坛"
+default_rule_mode = "normal"
+initial_piles_json = "[3, 4, 5]"

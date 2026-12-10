@@ -1,0 +1,17 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/switch_maze/common/switch_maze_stage_base.gd" id="1_maze"]
+
+[node name="SwitchMaze01SingleGate" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_maze")
+stage_id = "maze_01_single_gate"
+stage_number = 1
+stage_title = "01 · 单门迷宫"
+stage_description = "测试 #30 maze_move 与 #31 pull_lever 双能力协同：先走近拉杆 A 开门，再抵达终点 E。"
+board_rows = PackedStringArray("#########", "# A   #E#", "# ### #1#", "# @     #", "#########")

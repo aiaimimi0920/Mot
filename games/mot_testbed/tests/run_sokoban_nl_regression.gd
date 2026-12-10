@@ -1,0 +1,79 @@
+extends SceneTree
+## CLI / Headless Automated Regression Entrypoint for the 10 Sokoban Natural-Language Test Cases.
+## Usage:
+##   MiDot.exe --headless --path games/mot_testbed --script res://tests/run_sokoban_nl_regression.gd
+##   MiDot.exe --headless --path games/mot_testbed --script res://tests/run_sokoban_nl_regression.gd -- --case=TC03
+
+var _shell: Control = null
+var _booted: bool = false
+var _closing: bool = false
+var _close_wait: float = 0.0
+var _exit_code: int = 0
+
+func _init() -> void:
+	print("==================================================================")
+	print(" Mot G2A · 推箱子 10 项人类自然语言端到端自动回归测试")
+	print("==================================================================")
+
+func _process(delta: float) -> bool:
+	if not _booted:
+		_booted = true
+		var packed := load("res://main.tscn") as PackedScene
+		if packed == null:
+			printerr("REGRESSION_FATAL: Failed to load res://main.tscn")
+			quit(2)
+			return true
+		_shell = packed.instantiate() as Control
+		root.add_child(_shell)
+
+		var runner: MotSokobanNLTestRunner = _shell.get("test_runner")
+		runner.suite_finished.connect(_on_suite_finished)
+
+		var selected := _parse_requested_indices()
+		if selected.is_empty():
+			runner.run_all()
+		else:
+			runner.run_indices(selected)
+		return false
+
+	if _closing:
+		_close_wait += delta
+		if _close_wait >= 0.35:
+			if _shell != null and _shell.get("listener") != null:
+				_shell.listener.stop_listener()
+			quit(_exit_code)
+			return true
+
+	return false
+
+func _parse_requested_indices() -> Array[int]:
+	var indices: Array[int] = []
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--case=") or arg.begins_with("--cases="):
+			var raw := arg.substr(arg.find("=") + 1).strip_edges()
+			for tok in raw.split(",", false):
+				var found := MotSokobanNLTestSuite.find_index_by_id(tok)
+				if found >= 0 and not indices.has(found):
+					indices.append(found)
+	return indices
+
+func _on_suite_finished(passed_count: int, total: int, results: Array) -> void:
+	print("\n================== 推箱子自然语言回归测试报告 ==================")
+	for rec in results:
+		var mark := "PASS" if bool(rec.get("passed", false)) else "FAIL"
+		print("[%s] %s | %s | %.2fs | 指令:「%s」 | %s" % [
+			mark,
+			str(rec.get("id", "")),
+			str(rec.get("title", "")),
+			float(rec.get("elapsed_sec", 0.0)),
+			str(rec.get("command", "")),
+			str(rec.get("detail", "")),
+		])
+	print("================================================================")
+	print("RESULT: %d / %d PASSED" % [passed_count, total])
+
+	_exit_code = 0 if (passed_count == total and total > 0) else 1
+	if _shell != null and _shell.get("sdk") != null:
+		_shell.sdk.report_player_presence(false, 0)
+	_closing = true
+	_close_wait = 0.0

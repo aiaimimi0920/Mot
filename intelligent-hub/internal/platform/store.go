@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -100,12 +102,12 @@ type BillingEntry struct {
 }
 
 type persistedData struct {
-	Users        map[string]*UserAccount        `json:"users"`         // user_id -> account
-	UserByName   map[string]string              `json:"user_by_name"`  // lower(username) -> user_id
-	Sessions     map[string]*AuthSession        `json:"sessions"`      // token -> session
-	Providers    map[string]*RegisteredProvider `json:"providers"`     // provider_id -> provider
-	Ledger       []BillingEntry                 `json:"ledger"`        // append-only billing log
-	BilledTurns  map[string]bool                `json:"billed_turns"`  // provider_session_id|seq -> true
+	Users       map[string]*UserAccount        `json:"users"`        // user_id -> account
+	UserByName  map[string]string              `json:"user_by_name"` // lower(username) -> user_id
+	Sessions    map[string]*AuthSession        `json:"sessions"`     // token -> session
+	Providers   map[string]*RegisteredProvider `json:"providers"`    // provider_id -> provider
+	Ledger      []BillingEntry                 `json:"ledger"`       // append-only billing log
+	BilledTurns map[string]bool                `json:"billed_turns"` // provider_session_id|seq -> true
 }
 
 type Store struct {
@@ -113,6 +115,8 @@ type Store struct {
 	filePath       string
 	initialCredits int64
 	data           persistedData
+	encodeBuf      bytes.Buffer
+	encoder        *json.Encoder // both encoder and buffer are protected by mu
 }
 
 func OpenStore(filePath string, initialCredits int64) (*Store, error) {
@@ -162,12 +166,24 @@ func (s *Store) saveLocked() error {
 	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
 		return err
 	}
-	raw, err := json.MarshalIndent(s.data, "", "  ")
-	if err != nil {
+	if s.encoder == nil {
+		s.encoder = json.NewEncoder(&s.encodeBuf)
+		s.encoder.SetIndent("", "  ")
+	}
+	s.encodeBuf.Reset()
+	defer func() {
+		if s.encodeBuf.Cap() > 256<<10 {
+			s.encodeBuf = bytes.Buffer{}
+			s.encoder = nil
+		}
+	}()
+	if err := s.encoder.Encode(&s.data); err != nil {
+		s.encoder = nil
 		return err
 	}
 	tmp := s.filePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	raw := s.encodeBuf.Bytes()
+	if err := os.WriteFile(tmp, raw[:len(raw)-1], 0o600); err != nil {
 		return err
 	}
 	for i := 0; i < 4; i++ {
@@ -183,6 +199,16 @@ func randomHex(nBytes int) string {
 	buf := make([]byte, nBytes)
 	_, _ = rand.Read(buf)
 	return hex.EncodeToString(buf)
+}
+
+func billingEntryID() string {
+	const prefix = "bill-"
+	var entropy [8]byte
+	_, _ = rand.Read(entropy[:])
+	var id [len(prefix) + 2*len(entropy)]byte
+	copy(id[:], prefix)
+	hex.Encode(id[len(prefix):], entropy[:])
+	return string(id[:])
 }
 
 func hashPassword(password, salt string) string {
@@ -410,7 +436,11 @@ func (s *Store) ChargeUsage(
 ) (BillingEntry, PublicUser, bool, error) {
 	var zeroE BillingEntry
 	var zeroU PublicUser
-	dedupKey := fmt.Sprintf("%s|%d", providerSessionID, seq)
+	if seq == 0 || providerSessionID == "" {
+		return zeroE, zeroU, false, fmt.Errorf("usage has no stable activity identity")
+	}
+	var seqBuf [20]byte
+	dedupKey := providerSessionID + "|" + string(strconv.AppendUint(seqBuf[:0], seq, 10))
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -418,7 +448,7 @@ func (s *Store) ChargeUsage(
 	if acct == nil {
 		return zeroE, zeroU, false, fmt.Errorf("user not found")
 	}
-	if seq > 0 && s.data.BilledTurns[dedupKey] {
+	if s.data.BilledTurns[dedupKey] {
 		return zeroE, acct.Public(), acct.CreditBalance <= 0, nil
 	}
 	var baseRate, tokenRate int64 = 2, 5
@@ -431,17 +461,16 @@ func (s *Store) ChargeUsage(
 	if charged > acct.CreditBalance {
 		charged = acct.CreditBalance
 	}
+	previous := *acct
 	acct.CreditBalance -= charged
 	acct.TotalConsumed += charged
-	if seq > 0 {
-		s.data.BilledTurns[dedupKey] = true
-	}
+	s.data.BilledTurns[dedupKey] = true
 	note := strings.TrimSpace(intentSummary)
 	if note == "" {
 		note = "伴玩推理与动作协同服务"
 	}
 	entry := BillingEntry{
-		EntryID:          "bill-" + randomHex(8),
+		EntryID:          billingEntryID(),
 		TimestampMs:      time.Now().UnixMilli(),
 		UserID:           userID,
 		Kind:             "companion_usage",
@@ -457,7 +486,12 @@ func (s *Store) ChargeUsage(
 		Note:             note,
 	}
 	s.data.Ledger = append(s.data.Ledger, entry)
-	_ = s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		*acct = previous
+		delete(s.data.BilledTurns, dedupKey)
+		s.data.Ledger = s.data.Ledger[:len(s.data.Ledger)-1]
+		return zeroE, acct.Public(), false, fmt.Errorf("persist usage charge: %w", err)
+	}
 	return entry, acct.Public(), acct.CreditBalance <= 0, nil
 }
 
@@ -467,11 +501,19 @@ func (s *Store) ListUserLedger(userID string, limit int) []BillingEntry {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]BillingEntry, 0)
+	var out []BillingEntry
 	for i := len(s.data.Ledger) - 1; i >= 0 && len(out) < limit; i-- {
 		if s.data.Ledger[i].UserID == userID {
+			if out == nil {
+				// Bound the initial allocation for callers requesting a huge,
+				// sparsely populated page.
+				out = make([]BillingEntry, 0, min(limit, i+1, 128))
+			}
 			out = append(out, s.data.Ledger[i])
 		}
+	}
+	if out == nil {
+		return []BillingEntry{}
 	}
 	return out
 }

@@ -1,6 +1,7 @@
 package hub_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -59,6 +60,21 @@ func TestQueueTerminalPersistenceFailureIsNotSuccess(t *testing.T) {
 			ledger := filepath.Join(t.TempDir(), "ledger.json")
 			eng, _, origin, sid, q := queueFixture(t, ledger, "allow", nil)
 			origin.handler = func(req model.OriginExecuteRequest) model.OriginExecuteReply {
+				raw, err := os.ReadFile(ledger)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var durable store.HubStoreData
+				if err := json.Unmarshal(raw, &durable); err != nil {
+					t.Fatal(err)
+				}
+				r := durable.Queues[store.QueueKey(sid, q.QueueID)]
+				sess := durable.Sessions[sid]
+				if r == nil || r.State != "running" || r.CurrentExecutionID == nil ||
+					*r.CurrentExecutionID != req.ExecutionID || r.StepReceipts[0].State != "executing" ||
+					sess == nil || sess.ConsumptionUsed != 1 {
+					t.Fatal("Origin invoked before the execution ID, receipt and consumption were durable")
+				}
 				// Block only the terminal write, after durable acceptance and dispatch.
 				if err := os.Mkdir(ledger+".tmp", 0o700); err != nil {
 					t.Fatal(err)

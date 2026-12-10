@@ -1,0 +1,17 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/minesweeper/common/minesweeper_stage_base.gd" id="1_mine"]
+
+[node name="Mine02Canyon" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_mine")
+stage_id = "mine_02_canyon"
+stage_number = 2
+stage_title = "02 · 峡谷雷阵"
+preset_mine_cells = PackedInt32Array(3, 4, 5, 9, 16)
+initial_reveal_cells = PackedInt32Array(1)
