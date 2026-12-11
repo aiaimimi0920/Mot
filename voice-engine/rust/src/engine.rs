@@ -273,6 +273,8 @@ impl VoiceEngine {
             guard.1.pop_front();
         }
         guard.1.push_back(ev.clone());
+        #[cfg(test)]
+        crate::perf::first_partial::emitted(&ev.kind, ev.trigger_mode.as_deref());
         drop(guard);
         self.event_cv.notify_all();
         ev

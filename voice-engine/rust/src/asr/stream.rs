@@ -222,6 +222,8 @@ impl SherpaStreamSession {
         loop {
             match self.ws.read() {
                 Ok(Message::Text(txt)) => {
+                    #[cfg(test)]
+                    crate::perf::first_partial::received(txt.as_str());
                     if let Ok(parsed) = serde_json::from_str::<SherpaServerMsg>(txt.as_str()) {
                         match parsed {
                             SherpaServerMsg::Partial { text } | SherpaServerMsg::Final { text } => {

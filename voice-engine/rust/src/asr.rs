@@ -397,6 +397,14 @@ fn start_sherpa_worker(
     if let Some(ref joiner) = bundle.joiner {
         cmd.arg("--joiner").arg(joiner);
     }
+    // Trace builds of the newer worker must match the installed worker's zero
+    // internal padding. This never changes the production launch or Mot's tail.
+    #[cfg(test)]
+    if let Ok(value) = std::env::var("MOT_PTT_PROBE_WORKER_TAIL_MS") {
+        let ms = value.parse::<u32>().expect("worker probe tail must be u32");
+        assert!(ms <= 2000, "worker probe tail must be in 0..=2000");
+        cmd.arg("--online-tail-padding-ms").arg(ms.to_string());
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 

@@ -1,0 +1,1449 @@
+{
+  "statistics": {
+    "1": {
+      "first_partial_ms": {
+        "n": 36,
+        "p50": 1160.4103,
+        "p90": 1640.1971
+      },
+      "receive_to_event_ms": {
+        "n": 36,
+        "p50": 0.0189,
+        "p90": 0.0263
+      },
+      "worker_stop_ms": {
+        "n": 36,
+        "p50": 39.31,
+        "p90": 53.04
+      },
+      "release_reply_ms": {
+        "n": 36,
+        "p50": 40.16,
+        "p90": 54.63
+      },
+      "release_event_ms": {
+        "n": 36,
+        "p50": 40.205,
+        "p90": 54.62
+      }
+    },
+    "2": {
+      "first_partial_ms": {
+        "n": 36,
+        "p50": 1140.51555,
+        "p90": 1620.562
+      },
+      "receive_to_event_ms": {
+        "n": 36,
+        "p50": 0.01975,
+        "p90": 0.025
+      },
+      "worker_stop_ms": {
+        "n": 36,
+        "p50": 35.205,
+        "p90": 46.06
+      },
+      "release_reply_ms": {
+        "n": 36,
+        "p50": 36.14,
+        "p90": 47.12
+      },
+      "release_event_ms": {
+        "n": 36,
+        "p50": 36.18,
+        "p90": 47.12
+      }
+    }
+  },
+  "checks": {
+    "same_final": true,
+    "same_first_text": true,
+    "same_engine": true,
+    "same_packets": true,
+    "first_p50_earlier": false,
+    "first_p90_earlier": false,
+    "release_reply_p90_not_worse": false
+  },
+  "runs": {
+    "1": [
+      {
+        "0-tail0.wav": {
+          "first_partial_ms": 1166.0242,
+          "receive_to_event_ms": 0.0469,
+          "worker_stop_ms": 52.82,
+          "release_reply_ms": 54.81,
+          "release_event_ms": 54.85,
+          "text": "向右走三",
+          "first_text": "向右",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 18,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 207897627854,
+            "feed_ticks": 207885967612,
+            "frequency": 10000000,
+            "received_ticks": 207897627385,
+            "worker": null
+          }
+        },
+        "0-tail300.wav": {
+          "first_partial_ms": 1140.3055,
+          "receive_to_event_ms": 0.0164,
+          "worker_stop_ms": 53.04,
+          "release_reply_ms": 54.2,
+          "release_event_ms": 54.27,
+          "text": "向右走三步",
+          "first_text": "向右",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 207912371210,
+            "feed_ticks": 207900968155,
+            "frequency": 10000000,
+            "received_ticks": 207912371046,
+            "worker": null
+          }
+        },
+        "0.wav": {
+          "first_partial_ms": 1640.3773,
+          "receive_to_event_ms": 0.0161,
+          "worker_stop_ms": 40.82,
+          "release_reply_ms": 41.6,
+          "release_event_ms": 41.63,
+          "text": "昨天是 Monday， today is 礼拜二， the day after tomorrow 是星期",
+          "first_text": "昨",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 126,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 207935510608,
+            "feed_ticks": 207919106835,
+            "frequency": 10000000,
+            "received_ticks": 207935510447,
+            "worker": null
+          }
+        },
+        "1-tail0.wav": {
+          "first_partial_ms": 1140.2999,
+          "receive_to_event_ms": 0.0199,
+          "worker_stop_ms": 39.06,
+          "release_reply_ms": 39.87,
+          "release_event_ms": 39.91,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 18,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208031553829,
+            "feed_ticks": 208020150830,
+            "frequency": 10000000,
+            "received_ticks": 208031553630,
+            "worker": null
+          }
+        },
+        "1-tail300.wav": {
+          "first_partial_ms": 1160.3052,
+          "receive_to_event_ms": 0.0162,
+          "worker_stop_ms": 42.41,
+          "release_reply_ms": 43.45,
+          "release_event_ms": 43.49,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208046384098,
+            "feed_ticks": 208034781046,
+            "frequency": 10000000,
+            "received_ticks": 208046383936,
+            "worker": null
+          }
+        },
+        "1.wav": {
+          "first_partial_ms": 1640.2116,
+          "receive_to_event_ms": 0.0162,
+          "worker_stop_ms": 53.3,
+          "release_reply_ms": 54.63,
+          "release_event_ms": 54.62,
+          "text": "这是第一种， 第二种叫呃与 always， always 什么意",
+          "first_text": "这是",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 64,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208068856549,
+            "feed_ticks": 208052454433,
+            "frequency": 10000000,
+            "received_ticks": 208068856387,
+            "worker": null
+          }
+        },
+        "2-tail0.wav": {
+          "first_partial_ms": 1160.4616,
+          "receive_to_event_ms": 0.0263,
+          "worker_stop_ms": 65.39,
+          "release_reply_ms": 67.65,
+          "release_event_ms": 67.69,
+          "text": "请确认密码",
+          "first_text": "请确",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 23,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208115643835,
+            "feed_ticks": 208104039219,
+            "frequency": 10000000,
+            "received_ticks": 208115643572,
+            "worker": null
+          }
+        },
+        "2-tail300.wav": {
+          "first_partial_ms": 1160.4931,
+          "receive_to_event_ms": 0.0182,
+          "worker_stop_ms": 0.57,
+          "release_reply_ms": 1.33,
+          "release_event_ms": 1.42,
+          "text": "请确认密码",
+          "first_text": "请确",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 27,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208134785898,
+            "feed_ticks": 208123180967,
+            "frequency": 10000000,
+            "received_ticks": 208134785716,
+            "worker": null
+          }
+        },
+        "2.wav": {
+          "first_partial_ms": 1140.491,
+          "receive_to_event_ms": 0.021,
+          "worker_stop_ms": 41.38,
+          "release_reply_ms": 42.27,
+          "release_event_ms": 42.31,
+          "text": "就是平凡的啊， 不认识记下来， frequently 频繁的",
+          "first_text": "就是",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 59,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208156040896,
+            "feed_ticks": 208144635986,
+            "frequency": 10000000,
+            "received_ticks": 208156040686,
+            "worker": null
+          }
+        },
+        "3.wav": {
+          "first_partial_ms": 1640.1971,
+          "receive_to_event_ms": 0.0183,
+          "worker_stop_ms": 0.59,
+          "release_reply_ms": 1.51,
+          "release_event_ms": 1.54,
+          "text": "第一句是个什么时态？ 加了 yes 是一般现代时， 对， 我们把它时态写上去",
+          "first_text": "第一句",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 111,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208208523466,
+            "feed_ticks": 208192121495,
+            "frequency": 10000000,
+            "received_ticks": 208208523283,
+            "worker": null
+          }
+        },
+        "frames-80.wav": {
+          "first_partial_ms": 1160.3934,
+          "receive_to_event_ms": 0.0164,
+          "worker_stop_ms": 21.1,
+          "release_reply_ms": 22.32,
+          "release_event_ms": 22.36,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 20,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208292171672,
+            "feed_ticks": 208280567738,
+            "frequency": 10000000,
+            "received_ticks": 208292171508,
+            "worker": null
+          }
+        },
+        "frames-81.wav": {
+          "first_partial_ms": 1160.5647,
+          "receive_to_event_ms": 0.0207,
+          "worker_stop_ms": 5.19,
+          "release_reply_ms": 5.81,
+          "release_event_ms": 5.84,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208308429440,
+            "feed_ticks": 208296823793,
+            "frequency": 10000000,
+            "received_ticks": 208308429233,
+            "worker": null
+          }
+        },
+        "frames-82.wav": {
+          "first_partial_ms": 1160.1493,
+          "receive_to_event_ms": 0.0167,
+          "worker_stop_ms": 0.49,
+          "release_reply_ms": 1.0,
+          "release_event_ms": 1.03,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208324722120,
+            "feed_ticks": 208313120627,
+            "frequency": 10000000,
+            "received_ticks": 208324721953,
+            "worker": null
+          }
+        },
+        "frames-83.wav": {
+          "first_partial_ms": 1140.6054,
+          "receive_to_event_ms": 0.0161,
+          "worker_stop_ms": 0.63,
+          "release_reply_ms": 1.13,
+          "release_event_ms": 1.15,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208340968360,
+            "feed_ticks": 208329562306,
+            "frequency": 10000000,
+            "received_ticks": 208340968199,
+            "worker": null
+          }
+        },
+        "frames-84.wav": {
+          "first_partial_ms": 1161.3572,
+          "receive_to_event_ms": 0.0226,
+          "worker_stop_ms": 0.68,
+          "release_reply_ms": 1.16,
+          "release_event_ms": 1.18,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208357822617,
+            "feed_ticks": 208346209045,
+            "frequency": 10000000,
+            "received_ticks": 208357822391,
+            "worker": null
+          }
+        },
+        "frames-85.wav": {
+          "first_partial_ms": 1140.424,
+          "receive_to_event_ms": 0.0175,
+          "worker_stop_ms": 44.27,
+          "release_reply_ms": 45.21,
+          "release_event_ms": 45.23,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208374459835,
+            "feed_ticks": 208363055595,
+            "frequency": 10000000,
+            "received_ticks": 208374459660,
+            "worker": null
+          }
+        },
+        "frames-86.wav": {
+          "first_partial_ms": 1140.441,
+          "receive_to_event_ms": 0.0212,
+          "worker_stop_ms": 47.33,
+          "release_reply_ms": 48.86,
+          "release_event_ms": 48.9,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208391941115,
+            "feed_ticks": 208380536705,
+            "frequency": 10000000,
+            "received_ticks": 208391940903,
+            "worker": null
+          }
+        },
+        "frames-87.wav": {
+          "first_partial_ms": 1160.5098,
+          "receive_to_event_ms": 0.0202,
+          "worker_stop_ms": 45.19,
+          "release_reply_ms": 46.08,
+          "release_event_ms": 46.11,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208409885704,
+            "feed_ticks": 208398280606,
+            "frequency": 10000000,
+            "received_ticks": 208409885502,
+            "worker": null
+          }
+        }
+      },
+      {
+        "0-tail0.wav": {
+          "first_partial_ms": 1160.2155,
+          "receive_to_event_ms": 0.0302,
+          "worker_stop_ms": 41.92,
+          "release_reply_ms": 42.82,
+          "release_event_ms": 42.85,
+          "text": "向右走三",
+          "first_text": "向右",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 18,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209677307986,
+            "feed_ticks": 209665705831,
+            "frequency": 10000000,
+            "received_ticks": 209677307684,
+            "worker": null
+          }
+        },
+        "0-tail300.wav": {
+          "first_partial_ms": 1160.595,
+          "receive_to_event_ms": 0.02,
+          "worker_stop_ms": 45.14,
+          "release_reply_ms": 46.1,
+          "release_event_ms": 46.14,
+          "text": "向右走三步",
+          "first_text": "向右",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209692176061,
+            "feed_ticks": 209680570111,
+            "frequency": 10000000,
+            "received_ticks": 209692175861,
+            "worker": null
+          }
+        },
+        "0.wav": {
+          "first_partial_ms": 1640.5106,
+          "receive_to_event_ms": 0.036,
+          "worker_stop_ms": 45.41,
+          "release_reply_ms": 46.22,
+          "release_event_ms": 46.25,
+          "text": "昨天是 Monday， today is 礼拜二， the day after tomorrow 是星期",
+          "first_text": "昨",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 126,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209714895876,
+            "feed_ticks": 209698490770,
+            "frequency": 10000000,
+            "received_ticks": 209714895516,
+            "worker": null
+          }
+        },
+        "1-tail0.wav": {
+          "first_partial_ms": 1160.1959,
+          "receive_to_event_ms": 0.0184,
+          "worker_stop_ms": 44.19,
+          "release_reply_ms": 45.2,
+          "release_event_ms": 45.24,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 18,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209811192714,
+            "feed_ticks": 209799590755,
+            "frequency": 10000000,
+            "received_ticks": 209811192530,
+            "worker": null
+          }
+        },
+        "1-tail300.wav": {
+          "first_partial_ms": 1160.5357,
+          "receive_to_event_ms": 0.0208,
+          "worker_stop_ms": 60.52,
+          "release_reply_ms": 61.38,
+          "release_event_ms": 61.41,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209825890930,
+            "feed_ticks": 209814285573,
+            "frequency": 10000000,
+            "received_ticks": 209825890722,
+            "worker": null
+          }
+        },
+        "1.wav": {
+          "first_partial_ms": 1620.1509,
+          "receive_to_event_ms": 0.0187,
+          "worker_stop_ms": 39.56,
+          "release_reply_ms": 40.45,
+          "release_event_ms": 40.5,
+          "text": "这是第一种， 第二种叫呃与 always， always 什么意",
+          "first_text": "这是",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 64,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209848357400,
+            "feed_ticks": 209832155891,
+            "frequency": 10000000,
+            "received_ticks": 209848357213,
+            "worker": null
+          }
+        },
+        "2-tail0.wav": {
+          "first_partial_ms": 1140.2163,
+          "receive_to_event_ms": 0.0216,
+          "worker_stop_ms": 37.01,
+          "release_reply_ms": 37.8,
+          "release_event_ms": 37.82,
+          "text": "请确认密码",
+          "first_text": "请确",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 23,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209894998608,
+            "feed_ticks": 209883596445,
+            "frequency": 10000000,
+            "received_ticks": 209894998392,
+            "worker": null
+          }
+        },
+        "2-tail300.wav": {
+          "first_partial_ms": 1160.5358,
+          "receive_to_event_ms": 0.0154,
+          "worker_stop_ms": 0.72,
+          "release_reply_ms": 1.34,
+          "release_event_ms": 1.37,
+          "text": "请确认密码",
+          "first_text": "请确",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 27,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209914020191,
+            "feed_ticks": 209902414833,
+            "frequency": 10000000,
+            "received_ticks": 209914020037,
+            "worker": null
+          }
+        },
+        "2.wav": {
+          "first_partial_ms": 1160.4272,
+          "receive_to_event_ms": 0.0197,
+          "worker_stop_ms": 39.84,
+          "release_reply_ms": 40.68,
+          "release_event_ms": 40.71,
+          "text": "就是平凡的啊， 不认识记下来， frequently 频繁的",
+          "first_text": "就是",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 59,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209935473886,
+            "feed_ticks": 209923869614,
+            "frequency": 10000000,
+            "received_ticks": 209935473689,
+            "worker": null
+          }
+        },
+        "3.wav": {
+          "first_partial_ms": 1620.3799,
+          "receive_to_event_ms": 0.0159,
+          "worker_stop_ms": 0.73,
+          "release_reply_ms": 1.68,
+          "release_event_ms": 1.71,
+          "text": "第一句是个什么时态？ 加了 yes 是一般现代时， 对， 我们把它时态写上去",
+          "first_text": "第一句",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 111,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209987530260,
+            "feed_ticks": 209971326461,
+            "frequency": 10000000,
+            "received_ticks": 209987530101,
+            "worker": null
+          }
+        },
+        "frames-80.wav": {
+          "first_partial_ms": 1140.4294,
+          "receive_to_event_ms": 0.0191,
+          "worker_stop_ms": 19.39,
+          "release_reply_ms": 20.22,
+          "release_event_ms": 20.25,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 20,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 210071193568,
+            "feed_ticks": 210059789274,
+            "frequency": 10000000,
+            "received_ticks": 210071193377,
+            "worker": null
+          }
+        },
+        "frames-81.wav": {
+          "first_partial_ms": 1140.3351,
+          "receive_to_event_ms": 0.0194,
+          "worker_stop_ms": 0.56,
+          "release_reply_ms": 1.21,
+          "release_event_ms": 1.3,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 210087424461,
+            "feed_ticks": 210076021110,
+            "frequency": 10000000,
+            "received_ticks": 210087424267,
+            "worker": null
+          }
+        },
+        "frames-82.wav": {
+          "first_partial_ms": 1160.3188,
+          "receive_to_event_ms": 0.0255,
+          "worker_stop_ms": 0.53,
+          "release_reply_ms": 1.16,
+          "release_event_ms": 1.19,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 210103871487,
+            "feed_ticks": 210092268299,
+            "frequency": 10000000,
+            "received_ticks": 210103871232,
+            "worker": null
+          }
+        },
+        "frames-83.wav": {
+          "first_partial_ms": 1140.3904,
+          "receive_to_event_ms": 0.0197,
+          "worker_stop_ms": 0.8,
+          "release_reply_ms": 1.33,
+          "release_event_ms": 1.57,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 210120118316,
+            "feed_ticks": 210108714412,
+            "frequency": 10000000,
+            "received_ticks": 210120118119,
+            "worker": null
+          }
+        },
+        "frames-84.wav": {
+          "first_partial_ms": 1160.594,
+          "receive_to_event_ms": 0.0155,
+          "worker_stop_ms": 0.72,
+          "release_reply_ms": 1.2,
+          "release_event_ms": 1.22,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 210136977089,
+            "feed_ticks": 210125371149,
+            "frequency": 10000000,
+            "received_ticks": 210136976934,
+            "worker": null
+          }
+        },
+        "frames-85.wav": {
+          "first_partial_ms": 1140.4403,
+          "receive_to_event_ms": 0.015,
+          "worker_stop_ms": 35.43,
+          "release_reply_ms": 36.16,
+          "release_event_ms": 36.21,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 210153617097,
+            "feed_ticks": 210142212694,
+            "frequency": 10000000,
+            "received_ticks": 210153616947,
+            "worker": null
+          }
+        },
+        "frames-86.wav": {
+          "first_partial_ms": 1140.4665,
+          "receive_to_event_ms": 0.0148,
+          "worker_stop_ms": 41.17,
+          "release_reply_ms": 42.18,
+          "release_event_ms": 42.21,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 210171014346,
+            "feed_ticks": 210159609681,
+            "frequency": 10000000,
+            "received_ticks": 210171014198,
+            "worker": null
+          }
+        },
+        "frames-87.wav": {
+          "first_partial_ms": 1160.4307,
+          "receive_to_event_ms": 0.0158,
+          "worker_stop_ms": 37.78,
+          "release_reply_ms": 38.45,
+          "release_event_ms": 38.53,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 210188870301,
+            "feed_ticks": 210177265994,
+            "frequency": 10000000,
+            "received_ticks": 210188870143,
+            "worker": null
+          }
+        }
+      }
+    ],
+    "2": [
+      {
+        "0-tail0.wav": {
+          "first_partial_ms": 1140.3502,
+          "receive_to_event_ms": 0.0281,
+          "worker_stop_ms": 40.58,
+          "release_reply_ms": 42.3,
+          "release_event_ms": 42.3,
+          "text": "向右走三",
+          "first_text": "向右",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 18,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208492176086,
+            "feed_ticks": 208480772584,
+            "frequency": 10000000,
+            "received_ticks": 208492175805,
+            "worker": null
+          }
+        },
+        "0-tail300.wav": {
+          "first_partial_ms": 1140.1628,
+          "receive_to_event_ms": 0.0184,
+          "worker_stop_ms": 37.9,
+          "release_reply_ms": 38.82,
+          "release_event_ms": 38.87,
+          "text": "向右走三步",
+          "first_text": "向右",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208507044715,
+            "feed_ticks": 208495643087,
+            "frequency": 10000000,
+            "received_ticks": 208507044531,
+            "worker": null
+          }
+        },
+        "0.wav": {
+          "first_partial_ms": 1620.562,
+          "receive_to_event_ms": 0.0137,
+          "worker_stop_ms": 35.11,
+          "release_reply_ms": 36.22,
+          "release_event_ms": 36.26,
+          "text": "昨天是 Monday， today is 礼拜二， the day after tomorrow 是星期",
+          "first_text": "昨",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 126,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208529686487,
+            "feed_ticks": 208513480867,
+            "frequency": 10000000,
+            "received_ticks": 208529686350,
+            "worker": null
+          }
+        },
+        "1-tail0.wav": {
+          "first_partial_ms": 1140.399,
+          "receive_to_event_ms": 0.0187,
+          "worker_stop_ms": 35.3,
+          "release_reply_ms": 36.06,
+          "release_event_ms": 36.1,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 18,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208625884385,
+            "feed_ticks": 208614480395,
+            "frequency": 10000000,
+            "received_ticks": 208625884198,
+            "worker": null
+          }
+        },
+        "1-tail300.wav": {
+          "first_partial_ms": 1140.5902,
+          "receive_to_event_ms": 0.0162,
+          "worker_stop_ms": 33.54,
+          "release_reply_ms": 34.29,
+          "release_event_ms": 34.31,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208640491761,
+            "feed_ticks": 208629085859,
+            "frequency": 10000000,
+            "received_ticks": 208640491599,
+            "worker": null
+          }
+        },
+        "1.wav": {
+          "first_partial_ms": 1620.5596,
+          "receive_to_event_ms": 0.02,
+          "worker_stop_ms": 37.89,
+          "release_reply_ms": 38.81,
+          "release_event_ms": 38.84,
+          "text": "这是第一种， 第二种叫呃与 always， always 什么意",
+          "first_text": "这是",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 64,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208662874133,
+            "feed_ticks": 208646668537,
+            "frequency": 10000000,
+            "received_ticks": 208662873933,
+            "worker": null
+          }
+        },
+        "2-tail0.wav": {
+          "first_partial_ms": 1160.4947,
+          "receive_to_event_ms": 0.0198,
+          "worker_stop_ms": 36.6,
+          "release_reply_ms": 37.27,
+          "release_event_ms": 37.31,
+          "text": "请确认密码",
+          "first_text": "请确",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 23,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208709706970,
+            "feed_ticks": 208698102023,
+            "frequency": 10000000,
+            "received_ticks": 208709706772,
+            "worker": null
+          }
+        },
+        "2-tail300.wav": {
+          "first_partial_ms": 1140.1705,
+          "receive_to_event_ms": 0.0179,
+          "worker_stop_ms": 0.59,
+          "release_reply_ms": 1.03,
+          "release_event_ms": 1.06,
+          "text": "请确认密码",
+          "first_text": "请确",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 27,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208728323313,
+            "feed_ticks": 208716921608,
+            "frequency": 10000000,
+            "received_ticks": 208728323134,
+            "worker": null
+          }
+        },
+        "2.wav": {
+          "first_partial_ms": 1140.5926,
+          "receive_to_event_ms": 0.0176,
+          "worker_stop_ms": 63.27,
+          "release_reply_ms": 64.13,
+          "release_event_ms": 64.1,
+          "text": "就是平凡的啊， 不认识记下来， frequently 频繁的",
+          "first_text": "就是",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 59,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208749772553,
+            "feed_ticks": 208738366627,
+            "frequency": 10000000,
+            "received_ticks": 208749772377,
+            "worker": null
+          }
+        },
+        "3.wav": {
+          "first_partial_ms": 1640.3282,
+          "receive_to_event_ms": 0.0245,
+          "worker_stop_ms": 0.66,
+          "release_reply_ms": 1.42,
+          "release_event_ms": 1.44,
+          "text": "第一句是个什么时态？ 加了 yes 是一般现代时， 对， 我们把它时态写上去",
+          "first_text": "第一句",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 111,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208802532763,
+            "feed_ticks": 208786129481,
+            "frequency": 10000000,
+            "received_ticks": 208802532518,
+            "worker": null
+          }
+        },
+        "frames-80.wav": {
+          "first_partial_ms": 1140.3854,
+          "receive_to_event_ms": 0.0209,
+          "worker_stop_ms": 15.72,
+          "release_reply_ms": 16.72,
+          "release_event_ms": 16.78,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 20,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208885997375,
+            "feed_ticks": 208874593521,
+            "frequency": 10000000,
+            "received_ticks": 208885997166,
+            "worker": null
+          }
+        },
+        "frames-81.wav": {
+          "first_partial_ms": 1140.1535,
+          "receive_to_event_ms": 0.0152,
+          "worker_stop_ms": 0.41,
+          "release_reply_ms": 1.06,
+          "release_event_ms": 1.11,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208902193972,
+            "feed_ticks": 208890792437,
+            "frequency": 10000000,
+            "received_ticks": 208902193820,
+            "worker": null
+          }
+        },
+        "frames-82.wav": {
+          "first_partial_ms": 1140.8199,
+          "receive_to_event_ms": 0.0214,
+          "worker_stop_ms": 0.67,
+          "release_reply_ms": 1.29,
+          "release_event_ms": 1.33,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208918444750,
+            "feed_ticks": 208907036551,
+            "frequency": 10000000,
+            "received_ticks": 208918444536,
+            "worker": null
+          }
+        },
+        "frames-83.wav": {
+          "first_partial_ms": 1140.2125,
+          "receive_to_event_ms": 0.0189,
+          "worker_stop_ms": 0.66,
+          "release_reply_ms": 1.84,
+          "release_event_ms": 1.88,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208934885832,
+            "feed_ticks": 208923483707,
+            "frequency": 10000000,
+            "received_ticks": 208934885643,
+            "worker": null
+          }
+        },
+        "frames-84.wav": {
+          "first_partial_ms": 1140.1518,
+          "receive_to_event_ms": 0.0197,
+          "worker_stop_ms": 0.56,
+          "release_reply_ms": 1.46,
+          "release_event_ms": 1.49,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208951534784,
+            "feed_ticks": 208940133266,
+            "frequency": 10000000,
+            "received_ticks": 208951534587,
+            "worker": null
+          }
+        },
+        "frames-85.wav": {
+          "first_partial_ms": 1140.3396,
+          "receive_to_event_ms": 0.0212,
+          "worker_stop_ms": 41.3,
+          "release_reply_ms": 42.4,
+          "release_event_ms": 42.28,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208968385327,
+            "feed_ticks": 208956981931,
+            "frequency": 10000000,
+            "received_ticks": 208968385115,
+            "worker": null
+          }
+        },
+        "frames-86.wav": {
+          "first_partial_ms": 1140.1798,
+          "receive_to_event_ms": 0.0191,
+          "worker_stop_ms": 37.26,
+          "release_reply_ms": 38.35,
+          "release_event_ms": 38.35,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 208985873994,
+            "feed_ticks": 208974472196,
+            "frequency": 10000000,
+            "received_ticks": 208985873803,
+            "worker": null
+          }
+        },
+        "frames-87.wav": {
+          "first_partial_ms": 1140.3764,
+          "receive_to_event_ms": 0.0149,
+          "worker_stop_ms": 34.79,
+          "release_reply_ms": 35.47,
+          "release_event_ms": 35.52,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209003517336,
+            "feed_ticks": 208992113572,
+            "frequency": 10000000,
+            "received_ticks": 209003517187,
+            "worker": null
+          }
+        }
+      },
+      {
+        "0-tail0.wav": {
+          "first_partial_ms": 1140.5342,
+          "receive_to_event_ms": 0.0325,
+          "worker_stop_ms": 34.67,
+          "release_reply_ms": 35.57,
+          "release_event_ms": 35.61,
+          "text": "向右走三",
+          "first_text": "向右",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 18,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209073283427,
+            "feed_ticks": 209061878085,
+            "frequency": 10000000,
+            "received_ticks": 209073283102,
+            "worker": null
+          }
+        },
+        "0-tail300.wav": {
+          "first_partial_ms": 1140.4304,
+          "receive_to_event_ms": 0.0167,
+          "worker_stop_ms": 37.38,
+          "release_reply_ms": 38.11,
+          "release_event_ms": 38.14,
+          "text": "向右走三步",
+          "first_text": "向右",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209088067362,
+            "feed_ticks": 209076663058,
+            "frequency": 10000000,
+            "received_ticks": 209088067195,
+            "worker": null
+          }
+        },
+        "0.wav": {
+          "first_partial_ms": 1620.4626,
+          "receive_to_event_ms": 0.0206,
+          "worker_stop_ms": 40.27,
+          "release_reply_ms": 41.5,
+          "release_event_ms": 41.54,
+          "text": "昨天是 Monday， today is 礼拜二， the day after tomorrow 是星期",
+          "first_text": "昨",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 126,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209110699918,
+            "feed_ticks": 209094495292,
+            "frequency": 10000000,
+            "received_ticks": 209110699712,
+            "worker": null
+          }
+        },
+        "1-tail0.wav": {
+          "first_partial_ms": 1150.2038,
+          "receive_to_event_ms": 0.0227,
+          "worker_stop_ms": 44.21,
+          "release_reply_ms": 45.53,
+          "release_event_ms": 45.32,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 18,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209207054050,
+            "feed_ticks": 209195552012,
+            "frequency": 10000000,
+            "received_ticks": 209207053823,
+            "worker": null
+          }
+        },
+        "1-tail300.wav": {
+          "first_partial_ms": 1140.4969,
+          "receive_to_event_ms": 0.0249,
+          "worker_stop_ms": 46.06,
+          "release_reply_ms": 46.84,
+          "release_event_ms": 46.89,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209221682802,
+            "feed_ticks": 209210277833,
+            "frequency": 10000000,
+            "received_ticks": 209221682553,
+            "worker": null
+          }
+        },
+        "1.wav": {
+          "first_partial_ms": 1640.6964,
+          "receive_to_event_ms": 0.025,
+          "worker_stop_ms": 43.64,
+          "release_reply_ms": 45.63,
+          "release_event_ms": 45.65,
+          "text": "这是第一种， 第二种叫呃与 always， always 什么意",
+          "first_text": "这是",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 64,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209244412399,
+            "feed_ticks": 209228005435,
+            "frequency": 10000000,
+            "received_ticks": 209244412149,
+            "worker": null
+          }
+        },
+        "2-tail0.wav": {
+          "first_partial_ms": 1159.6731,
+          "receive_to_event_ms": 0.0203,
+          "worker_stop_ms": 46.52,
+          "release_reply_ms": 47.12,
+          "release_event_ms": 47.12,
+          "text": "请确认密码",
+          "first_text": "请确",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 23,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209291117998,
+            "feed_ticks": 209279521267,
+            "frequency": 10000000,
+            "received_ticks": 209291117795,
+            "worker": null
+          }
+        },
+        "2-tail300.wav": {
+          "first_partial_ms": 1140.9265,
+          "receive_to_event_ms": 0.0184,
+          "worker_stop_ms": 0.54,
+          "release_reply_ms": 1.22,
+          "release_event_ms": 1.25,
+          "text": "请确认密码",
+          "first_text": "请确",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 27,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209309850333,
+            "feed_ticks": 209298441068,
+            "frequency": 10000000,
+            "received_ticks": 209309850149,
+            "worker": null
+          }
+        },
+        "2.wav": {
+          "first_partial_ms": 1146.0546,
+          "receive_to_event_ms": 0.0229,
+          "worker_stop_ms": 40.97,
+          "release_reply_ms": 53.8,
+          "release_event_ms": 50.4,
+          "text": "就是平凡的啊， 不认识记下来， frequently 频繁的",
+          "first_text": "就是",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 59,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209331361435,
+            "feed_ticks": 209319900889,
+            "frequency": 10000000,
+            "received_ticks": 209331361206,
+            "worker": null
+          }
+        },
+        "3.wav": {
+          "first_partial_ms": 1650.9251,
+          "receive_to_event_ms": 0.0231,
+          "worker_stop_ms": 0.87,
+          "release_reply_ms": 1.74,
+          "release_event_ms": 1.77,
+          "text": "第一句是个什么时态？ 加了 yes 是一般现代时， 对， 我们把它时态写上去",
+          "first_text": "第一句",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 111,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209384155383,
+            "feed_ticks": 209367646132,
+            "frequency": 10000000,
+            "received_ticks": 209384155152,
+            "worker": null
+          }
+        },
+        "frames-80.wav": {
+          "first_partial_ms": 1140.3447,
+          "receive_to_event_ms": 0.0251,
+          "worker_stop_ms": 13.98,
+          "release_reply_ms": 14.69,
+          "release_event_ms": 14.6,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 20,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209467515489,
+            "feed_ticks": 209456112042,
+            "frequency": 10000000,
+            "received_ticks": 209467515238,
+            "worker": null
+          }
+        },
+        "frames-81.wav": {
+          "first_partial_ms": 1140.217,
+          "receive_to_event_ms": 0.018,
+          "worker_stop_ms": 0.59,
+          "release_reply_ms": 1.32,
+          "release_event_ms": 1.35,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209483699984,
+            "feed_ticks": 209472297814,
+            "frequency": 10000000,
+            "received_ticks": 209483699804,
+            "worker": null
+          }
+        },
+        "frames-82.wav": {
+          "first_partial_ms": 1140.4141,
+          "receive_to_event_ms": 0.0198,
+          "worker_stop_ms": 0.53,
+          "release_reply_ms": 1.19,
+          "release_event_ms": 1.26,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209499950427,
+            "feed_ticks": 209488546286,
+            "frequency": 10000000,
+            "received_ticks": 209499950229,
+            "worker": null
+          }
+        },
+        "frames-83.wav": {
+          "first_partial_ms": 1140.3862,
+          "receive_to_event_ms": 0.0175,
+          "worker_stop_ms": 0.51,
+          "release_reply_ms": 1.26,
+          "release_event_ms": 1.29,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209516399064,
+            "feed_ticks": 209504995202,
+            "frequency": 10000000,
+            "received_ticks": 209516398889,
+            "worker": null
+          }
+        },
+        "frames-84.wav": {
+          "first_partial_ms": 1140.3143,
+          "receive_to_event_ms": 0.0164,
+          "worker_stop_ms": 0.68,
+          "release_reply_ms": 2.73,
+          "release_event_ms": 2.72,
+          "text": "你准备好",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 21,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209533048556,
+            "feed_ticks": 209521645413,
+            "frequency": 10000000,
+            "received_ticks": 209533048392,
+            "worker": null
+          }
+        },
+        "frames-85.wav": {
+          "first_partial_ms": 1146.3351,
+          "receive_to_event_ms": 0.0178,
+          "worker_stop_ms": 48.82,
+          "release_reply_ms": 49.79,
+          "release_event_ms": 49.81,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209549975032,
+            "feed_ticks": 209538511681,
+            "frequency": 10000000,
+            "received_ticks": 209549974854,
+            "worker": null
+          }
+        },
+        "frames-86.wav": {
+          "first_partial_ms": 1165.3047,
+          "receive_to_event_ms": 0.0198,
+          "worker_stop_ms": 46.05,
+          "release_reply_ms": 46.79,
+          "release_event_ms": 46.82,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209567707740,
+            "feed_ticks": 209556054693,
+            "frequency": 10000000,
+            "received_ticks": 209567707542,
+            "worker": null
+          }
+        },
+        "frames-87.wav": {
+          "first_partial_ms": 1161.7906,
+          "receive_to_event_ms": 0.0194,
+          "worker_stop_ms": 40.93,
+          "release_reply_ms": 42.11,
+          "release_event_ms": 42.13,
+          "text": "你准备好了吗",
+          "first_text": "你准",
+          "engine": "sherpa-onnx/zipformer-zh-en-punct-int8-480ms",
+          "packets": 22,
+          "anchors": {
+            "clock": "QueryPerformanceCounter",
+            "event_ticks": 209585479702,
+            "feed_ticks": 209573861796,
+            "frequency": 10000000,
+            "received_ticks": 209585479508,
+            "worker": null
+          }
+        }
+      }
+    ]
+  }
+}

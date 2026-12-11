@@ -48,6 +48,7 @@ fn play_and_release(engine: &VoiceEngine, pcm: &[i16]) -> (Value, Value, f64, f6
     let start = Instant::now();
     let (started, _) = wait_for(engine, &mut seq, "ptt_started", start);
     let feed_at_ms = now_epoch_ms();
+    crate::perf::first_partial::begin();
     feed_paced_pcm(engine, pcm);
     // Ensure an expired device-probe cache when the client asks for the final.
     // No fake probe or timing is injected; both versions re-enumerate real devices.
@@ -100,6 +101,7 @@ fn play_and_release(engine: &VoiceEngine, pcm: &[i16]) -> (Value, Value, f64, f6
             "partials": partials,
         })
     );
+    crate::perf::first_partial::finish();
     (reply, event, reply_ms, event_ms)
 }
 

@@ -1,5 +1,7 @@
 use std::time::Instant;
 
+pub(crate) mod first_partial;
+
 pub(crate) fn measure(name: &str, iters: usize, mut run: impl FnMut()) {
     run();
     let mut samples = [0; 5];
