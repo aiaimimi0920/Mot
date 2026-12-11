@@ -4,27 +4,44 @@
 //! 2. Local Zero-Config Real-Time Streaming Sherpa-ONNX Worker (`talk-local-asr-sherpa.exe` + `zipformer-zh-en-punct-int8-480ms`),
 //!    auto-discovered from `%LOCALAPPDATA%\Talk` (or custom path) and supervised over loopback WebSocket,
 //!    ported from `Neuro\Talk\crates\talk-client\src\streaming_asr.rs`.
-//! 3. Zero-Dependency Warm Windows `System.Speech.Recognition` fallback if neither Cloud STT nor Sherpa-ONNX exists.
+//! 3. Windows `System.Speech.Recognition` fallback if neither Cloud STT nor Sherpa-ONNX exists.
 
-use crate::audio_io::{encode_mono_16khz_wav, TARGET_ASR_SAMPLE_RATE_HZ};
+use crate::audio_io::TARGET_ASR_SAMPLE_RATE_HZ;
+#[cfg(test)]
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+#[cfg(test)]
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::fmt::Write as _;
-use std::fs;
-use std::io::{self, Read};
+#[cfg(test)]
+use serde_json::Value;
+use std::io;
+#[cfg(test)]
+use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+#[cfg(test)]
 use tungstenite::{Message, WebSocket};
+
+mod bundle;
+mod cloud;
+mod stream;
+pub use bundle::{discover_local_sherpa_bundle, DiscoveredSherpaBundle};
+pub(crate) use cloud::cloud_voice_agent;
+pub use cloud::{transcribe_cloud_openai, transcribe_windows_sapi_fallback};
+pub use stream::SherpaStreamSession;
+#[cfg(test)]
+use stream::SHERPA_TAIL_SILENCE;
+use stream::{SHERPA_BATCH_CHUNK_SAMPLES, SHERPA_FRAME_SAMPLES};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+// Loading the installed ONNX model can take over 10 s under CPU contention.
+const SHERPA_LISTEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AsrConfig {
@@ -59,193 +76,6 @@ impl AsrConfig {
     pub fn cloud_is_configured(&self) -> bool {
         !self.cloud_base_url.trim().is_empty()
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DiscoveredSherpaBundle {
-    pub worker_exe: PathBuf,
-    pub model_dir: PathBuf,
-    pub model_id: String,
-    pub model_family: String, // "transducer" | "paraformer"
-    pub tokens: PathBuf,
-    pub encoder: PathBuf,
-    pub decoder: PathBuf,
-    pub joiner: Option<PathBuf>,
-}
-
-/// Automatically discovers `%LOCALAPPDATA%\Talk\runtime\*\talk-local-asr-sherpa.exe` and
-/// `%LOCALAPPDATA%\Talk\models\sherpa-onnx\*` (or explicit overrides).
-pub fn discover_local_sherpa_bundle(
-    override_worker: Option<&str>,
-    override_model_dir: Option<&str>,
-) -> Option<DiscoveredSherpaBundle> {
-    let worker_exe = find_sherpa_worker_exe(override_worker)?;
-    let model_roots = candidate_sherpa_model_dirs(override_model_dir);
-    for dir in model_roots {
-        if let Some(bundle) = inspect_sherpa_model_dir(&worker_exe, &dir) {
-            return Some(bundle);
-        }
-    }
-    None
-}
-
-fn find_sherpa_worker_exe(override_worker: Option<&str>) -> Option<PathBuf> {
-    if let Some(raw) = override_worker.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(raw);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(env_p) = std::env::var("MOT_SHERPA_WORKER_EXE") {
-        let p = PathBuf::from(env_p.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-
-    let mut roots = Vec::new();
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        roots.push(PathBuf::from(&local_app).join("Talk").join("runtime"));
-        roots.push(PathBuf::from(&local_app).join("Mot").join("runtime"));
-    }
-    roots.push(PathBuf::from(r"C:\Users\vmjcv\AppData\Local\Talk\runtime"));
-
-    for root in roots {
-        if !root.is_dir() {
-            continue;
-        }
-        let direct = root.join("talk-local-asr-sherpa.exe");
-        if direct.is_file() {
-            return Some(direct);
-        }
-        if let Ok(entries) = fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let candidate = entry.path().join("talk-local-asr-sherpa.exe");
-                let dll = entry.path().join("sherpa-onnx-c-api.dll");
-                if candidate.is_file() && dll.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn candidate_sherpa_model_dirs(override_model_dir: Option<&str>) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Some(raw) = override_model_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push(PathBuf::from(raw));
-    }
-    if let Ok(env_d) = std::env::var("MOT_SHERPA_MODEL_DIR") {
-        if !env_d.trim().is_empty() {
-            out.push(PathBuf::from(env_d.trim()));
-        }
-    }
-
-    let mut bases = Vec::new();
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        bases.push(
-            PathBuf::from(&local_app)
-                .join("Talk")
-                .join("models")
-                .join("sherpa-onnx"),
-        );
-        bases.push(
-            PathBuf::from(&local_app)
-                .join("Mot")
-                .join("models")
-                .join("sherpa-onnx"),
-        );
-    }
-    bases.push(PathBuf::from(
-        r"C:\Users\vmjcv\AppData\Local\Talk\models\sherpa-onnx",
-    ));
-
-    // Preferred model priority: 480ms punctuated bilingual zipformer first!
-    let preferred_names = [
-        "zipformer-zh-en-punct-int8-480ms",
-        "sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10",
-        "paraformer-bilingual-zh-en",
-    ];
-    for base in &bases {
-        for name in &preferred_names {
-            let p = base.join(name);
-            if p.is_dir() && !out.contains(&p) {
-                out.push(p);
-            }
-        }
-        if let Ok(entries) = fs::read_dir(base) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() && !out.contains(&p) {
-                    out.push(p);
-                }
-            }
-        }
-    }
-    out
-}
-
-fn inspect_sherpa_model_dir(worker_exe: &Path, dir: &Path) -> Option<DiscoveredSherpaBundle> {
-    let tokens = dir.join("tokens.txt");
-    if !tokens.is_file() {
-        return None;
-    }
-    let files: Vec<PathBuf> = fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("onnx"))
-        .collect();
-
-    let pick_onnx = |needle: &str, prefer_int8: bool| -> Option<PathBuf> {
-        let mut matches: Vec<PathBuf> = files
-            .iter()
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.to_ascii_lowercase().contains(needle))
-            })
-            .cloned()
-            .collect();
-        matches.sort_by_key(|p| {
-            let is_int8 = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.contains("int8"));
-            if prefer_int8 {
-                !is_int8
-            } else {
-                is_int8
-            }
-        });
-        matches.into_iter().next()
-    };
-
-    let encoder = pick_onnx("encoder", true)?;
-    let decoder = pick_onnx("decoder", false).or_else(|| pick_onnx("decoder", true))?;
-    let joiner = pick_onnx("joiner", true);
-    let model_family = if joiner.is_some() {
-        "transducer".to_string()
-    } else {
-        "paraformer".to_string()
-    };
-    let model_id = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("sherpa-online-model")
-        .to_string();
-
-    Some(DiscoveredSherpaBundle {
-        worker_exe: worker_exe.to_path_buf(),
-        model_dir: dir.to_path_buf(),
-        model_id,
-        model_family,
-        tokens,
-        encoder,
-        decoder,
-        joiner,
-    })
 }
 
 struct RunningSherpaChild {
@@ -376,14 +206,7 @@ impl LocalSherpaSupervisor {
                         io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    if !self.inner.lock().ok().is_some_and(|mut guard| {
-                        guard.as_mut().is_some_and(|running| {
-                            endpoint.matches(running)
-                                && matches!(running.child.try_wait(), Ok(None))
-                        })
-                    }) {
-                        return Err("sherpa_worker_exited_or_replaced_during_startup".to_string());
-                    }
+                    self.check_starting_child(endpoint)?;
                     std::thread::sleep(Duration::from_millis(45).min(remaining));
                 }
                 Err(e) => return Err(format!("sherpa_tcp_connect_failed: {e}")),
@@ -403,6 +226,22 @@ impl LocalSherpaSupervisor {
         Ok(stream)
     }
 
+    fn check_starting_child(&self, endpoint: &SherpaEndpoint) -> Result<(), String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "sherpa_supervisor_lock_poisoned".to_string())?;
+        let running = guard
+            .as_mut()
+            .filter(|running| endpoint.matches(running))
+            .ok_or_else(|| "sherpa_worker_replaced_during_startup".to_string())?;
+        match running.child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) => Err(format!("sherpa_worker_exited_during_startup: {status}")),
+            Err(e) => Err(format!("sherpa_worker_status_failed: {e}")),
+        }
+    }
+
     fn open_stream_recovering(
         &self,
         override_worker: Option<&str>,
@@ -415,17 +254,24 @@ impl LocalSherpaSupervisor {
             match self.connect_endpoint(&endpoint, session_id) {
                 Ok(stream) => return Ok((stream, endpoint)),
                 Err(err) => {
+                    let startup_expired = endpoint
+                        .startup_deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline);
                     if let Ok(mut guard) = self.inner.lock() {
-                        if guard
-                            .as_ref()
-                            .is_some_and(|running| endpoint.matches(running))
-                        {
+                        let should_stop = guard.as_ref().is_some_and(|running| {
+                            endpoint.matches(running)
+                                && running.startup_deadline == endpoint.startup_deadline
+                        });
+                        if should_stop {
                             *guard = None;
                         }
                     }
-                    if attempt == 1 {
+                    // A live worker that exhausted the cold listen window should
+                    // not make the same request wait through a second full load.
+                    if attempt == 1 || startup_expired {
                         return Err(err);
                     }
+                    eprintln!("[mot-voiced] retrying local Sherpa-ONNX session ({err})");
                 }
             }
         }
@@ -501,9 +347,25 @@ fn start_sherpa_worker(
         .ok_or_else(|| "local_sherpa_bundle_not_found".to_string())?;
     let port = allocate_ephemeral_port()?;
     let bind_addr = format!("127.0.0.1:{port}");
+    // In the Windows desktop PTT probe two inference threads finalized the
+    // stream faster than four without changing the transcript or audio framing.
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 4))
+        .map(|n| n.get().min(2))
         .unwrap_or(2);
+    #[cfg(test)]
+    let threads = match std::env::var("MOT_PTT_PROBE_SHERPA_THREADS") {
+        Ok(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=4).contains(n))
+            .expect("MOT_PTT_PROBE_SHERPA_THREADS must be in 1..=4"),
+        Err(std::env::VarError::NotPresent) => threads,
+        Err(err) => panic!("invalid MOT_PTT_PROBE_SHERPA_THREADS: {err}"),
+    };
+    #[cfg(test)]
+    if std::env::var_os("MOT_PTT_PROBE_WAV_DIR").is_some() {
+        println!("ptt_config sherpa_threads={threads}");
+    }
     let mut cmd = Command::new(&bundle.worker_exe);
     if let Some(parent) = bundle.worker_exe.parent() {
         cmd.current_dir(parent);
@@ -545,7 +407,7 @@ fn start_sherpa_worker(
         child,
         port,
         bundle,
-        startup_deadline: Some(Instant::now() + Duration::from_secs(10)),
+        startup_deadline: Some(Instant::now() + SHERPA_LISTEN_TIMEOUT),
         // Discovery can fall back if an explicit path is unavailable. Reusing the
         // result for an unchanged override avoids killing it for each utterance.
         requested_worker: override_path(override_worker).map(Path::to_path_buf),
@@ -554,7 +416,17 @@ fn start_sherpa_worker(
 }
 
 fn connect_sherpa_tcp(port: u16, timeout: Duration) -> io::Result<TcpStream> {
-    TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), timeout)
+    let endpoint = SocketAddr::from(([127, 0, 0, 1], port));
+    let tcp = TcpStream::connect_timeout(&endpoint, timeout)?;
+    // Windows can connect an ephemeral loopback socket to itself before the
+    // worker binds. A WebSocket handshake would then read its own HTTP request.
+    if tcp.local_addr()? == endpoint {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "sherpa_loopback_self_connection",
+        ));
+    }
+    Ok(tcp)
 }
 
 fn allocate_ephemeral_port() -> Result<u16, String> {
@@ -712,8 +584,10 @@ mod supervisor_tests {
                 );
             }
             assert_eq!(read_json(&mut warm)["type"], "stop");
-            warm.send(Message::Text(r#"{"type":"final","text":""}"#.into()))
-                .unwrap();
+            warm.send(Message::Text(
+                r#"{"type":"error","message":"sherpa-online produced no final transcript"}"#.into(),
+            ))
+            .unwrap();
             assert_eq!(
                 listener.accept().unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
@@ -740,526 +614,73 @@ mod supervisor_tests {
         assert_eq!(bundle.model_id, "fixture");
         server.join().unwrap();
     }
-}
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum SherpaServerMsg {
-    Ready {},
-    Partial {
-        #[serde(default)]
-        text: String,
-    },
-    Final {
-        #[serde(default)]
-        text: String,
-    },
-    #[serde(alias = "cancelled")]
-    Canceled {},
-    Error {
-        #[serde(default)]
-        message: String,
-    },
-}
-
-const SHERPA_FRAME_SAMPLES: usize = 1_280;
-// In-memory batches poll for a partial once per 400ms of submitted audio.
-const SHERPA_BATCH_CHUNK_SAMPLES: usize = SHERPA_FRAME_SAMPLES * 5;
-static SHERPA_TAIL_SILENCE: [i16; 5_760] = [0; 5_760];
-
-struct SherpaAudioFrame {
-    pcm_bytes: Vec<u8>,
-    text: String,
-    session_suffix: String,
-}
-
-impl SherpaAudioFrame {
-    fn new(session_id: &str) -> Self {
-        let session_json = serde_json::to_string(session_id).expect("serializing a JSON string");
-        let session_suffix = format!(",\"session_id\":{session_json},\"type\":\"audio\"}}");
-        Self {
-            pcm_bytes: Vec::with_capacity(SHERPA_FRAME_SAMPLES * 2),
-            text: String::with_capacity(
-                64 + session_suffix.len() + (SHERPA_FRAME_SAMPLES * 2).div_ceil(3) * 4,
-            ),
-            session_suffix,
-        }
-    }
-
-    fn encode(&mut self, sequence: u64, pcm: &[i16]) -> &str {
-        self.pcm_bytes.resize(pcm.len() * 2, 0);
-        for (out, &sample) in self.pcm_bytes.chunks_exact_mut(2).zip(pcm) {
-            out.copy_from_slice(&sample.to_le_bytes());
-        }
-        self.text.clear();
-        self.text.push_str("{\"pcm_base64\":\"");
-        // Standard Base64 is already JSON-string-safe. Append it straight into the frame.
-        BASE64_STANDARD.encode_string(&self.pcm_bytes, &mut self.text);
-        write!(self.text, "\",\"sequence\":{sequence}").expect("writing to a String");
-        self.text.push_str(&self.session_suffix);
-        &self.text
-    }
-}
-
-#[cfg(test)]
-fn encode_audio_frame_reference(session_id: &str, sequence: u64, pcm: &[i16]) -> String {
-    let mut bytes = Vec::with_capacity(pcm.len() * 2);
-    for &s in pcm {
-        bytes.extend_from_slice(&s.to_le_bytes());
-    }
-    let b64 = BASE64_STANDARD.encode(&bytes);
-    json!({
-        "type": "audio",
-        "session_id": session_id,
-        "sequence": sequence,
-        "pcm_base64": b64,
-    })
-    .to_string()
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "manual paired release benchmark"]
-fn perf_module_two_sherpa_audio_frames() {
-    let pcm: Vec<i16> = (0..1_280).map(|i| (i * 193 - 29_000) as i16).collect();
-    let mut encoder = SherpaAudioFrame::new("fixture\"中\\雪");
-    crate::perf::measure("sherpa-frames-1000", 8, || {
-        for sequence in 0..1_000 {
-            let frame = encoder.encode(sequence, std::hint::black_box(&pcm));
-            std::hint::black_box(frame);
-        }
-    });
-}
-
-#[cfg(test)]
-#[test]
-fn sherpa_audio_encoder_matches_original_json_and_reuses_scratch() {
-    let session = "quote\"/\\\r\n\t中文😀\0";
-    let mut encoder = SherpaAudioFrame::new(session);
-    for (sequence, pcm) in [
-        (0, &[i16::MIN, -257, 0, 257, i16::MAX][..]),
-        (u64::MAX, &[256, -1]),
-        (2, &SHERPA_TAIL_SILENCE[..]),
-        (3, &[0]),
-    ] {
-        assert_eq!(
-            encoder.encode(sequence, pcm),
-            encode_audio_frame_reference(session, sequence, pcm)
-        );
-    }
-    let pcm_capacity = encoder.pcm_bytes.capacity();
-    let text_capacity = encoder.text.capacity();
-    encoder.encode(4, &SHERPA_TAIL_SILENCE);
-    assert_eq!(encoder.pcm_bytes.capacity(), pcm_capacity);
-    assert_eq!(encoder.text.capacity(), text_capacity);
-}
-
-/// Active real-time WebSocket streaming session connected to `talk-local-asr-sherpa.exe`.
-pub struct SherpaStreamSession {
-    ws: WebSocket<TcpStream>,
-    session_id: String,
-    pub model_id: String,
-    sequence: u64,
-    audio_frame: SherpaAudioFrame,
-    latest_partial: String,
-}
-
-impl SherpaStreamSession {
-    pub fn connect(port: u16, session_id: &str, model_id: &str) -> Result<Self, String> {
-        let tcp = connect_sherpa_tcp(port, Duration::from_secs(2))
-            .map_err(|e| format!("sherpa_tcp_connect_failed: {e}"))?;
-        Self::start_websocket(tcp, port, session_id, model_id)
-    }
-
-    fn start_websocket(
-        tcp: TcpStream,
-        port: u16,
-        session_id: &str,
-        model_id: &str,
-    ) -> Result<Self, String> {
-        let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(4)));
-        let _ = tcp.set_write_timeout(Some(Duration::from_secs(4)));
-
-        let url = format!("ws://127.0.0.1:{port}/");
-        let (mut ws, _) = tungstenite::client(&url, tcp)
-            .map_err(|e| format!("sherpa_ws_handshake_failed: {e}"))?;
-
-        let start_frame = json!({
-            "type": "start",
-            "session_id": session_id,
-            "sample_rate_hz": TARGET_ASR_SAMPLE_RATE_HZ,
-            "channels": 1,
+    #[test]
+    fn exhausted_cold_listen_window_does_not_load_the_model_twice() {
+        let supervisor = LocalSherpaSupervisor::new();
+        let closed_port = allocate_ephemeral_port().unwrap();
+        let mut starts = 0;
+        let result = supervisor.open_stream_recovering(None, None, "cold", |_, _| {
+            starts += 1;
+            Ok(fixture_worker(
+                closed_port,
+                Some(Instant::now() - Duration::from_millis(1)),
+            ))
         });
-        ws.send(Message::Text(start_frame.to_string().into()))
-            .map_err(|e| format!("sherpa_send_start_failed: {e}"))?;
-
-        // Wait for `ready`
-        loop {
-            let msg = ws
-                .read()
-                .map_err(|e| format!("sherpa_wait_ready_failed: {e}"))?;
-            if let Message::Text(txt) = msg {
-                let parsed: SherpaServerMsg = serde_json::from_str(txt.as_str())
-                    .map_err(|e| format!("sherpa_invalid_ready_json: {e}"))?;
-                match parsed {
-                    SherpaServerMsg::Ready { .. } => break,
-                    SherpaServerMsg::Error { message } => {
-                        return Err(format!("sherpa_start_error: {message}"));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Switch underlying TcpStream to non-blocking during live audio streaming so pushing
-        // 20ms-80ms mic chunks never blocks the capture/VAD loop!
-        let _ = ws.get_ref().set_nonblocking(true);
-
-        Ok(Self {
-            ws,
-            session_id: session_id.to_string(),
-            model_id: model_id.to_string(),
-            sequence: 0,
-            audio_frame: SherpaAudioFrame::new(session_id),
-            latest_partial: String::new(),
-        })
+        assert_eq!(result.err().unwrap(), "sherpa_worker_listen_timeout");
+        assert_eq!(starts, 1);
+        assert!(supervisor.inner.lock().unwrap().is_none());
     }
 
-    pub fn push_pcm16(&mut self, pcm: &[i16]) -> Result<Option<String>, String> {
-        if pcm.is_empty() {
-            return Ok(None);
-        }
-        let frame = self.audio_frame.encode(self.sequence, pcm);
-        self.sequence += 1;
-
-        let _ = self.ws.get_ref().set_nonblocking(false);
-        // Tungstenite owns its message; the encoding scratch stays with the session.
-        let sent = self.ws.send(Message::Text(frame.into()));
-        let _ = self.ws.get_ref().set_nonblocking(true);
-        sent.map_err(|e| format!("sherpa_send_audio_failed: {e}"))?;
-
-        let mut updated: Option<String> = None;
-        loop {
-            match self.ws.read() {
-                Ok(Message::Text(txt)) => {
-                    if let Ok(parsed) = serde_json::from_str::<SherpaServerMsg>(txt.as_str()) {
-                        match parsed {
-                            SherpaServerMsg::Partial { text } | SherpaServerMsg::Final { text } => {
-                                let trimmed = text.trim().to_string();
-                                if !trimmed.is_empty() && trimmed != self.latest_partial {
-                                    self.latest_partial = trimmed.clone();
-                                    updated = Some(trimmed);
-                                }
-                            }
-                            SherpaServerMsg::Error { message } => {
-                                return Err(format!("sherpa_stream_error: {message}"));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Ok(Message::Ping(p)) => {
-                    let _ = self.ws.get_ref().set_nonblocking(false);
-                    let _ = self.ws.send(Message::Pong(p));
-                    let _ = self.ws.get_ref().set_nonblocking(true);
-                }
-                Ok(_) => {}
-                Err(tungstenite::Error::Io(ref io_err))
-                    if io_err.kind() == std::io::ErrorKind::WouldBlock
-                        || io_err.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    break;
-                }
-                Err(e) => return Err(format!("sherpa_poll_partial_failed: {e}")),
-            }
-        }
-        Ok(updated)
-    }
-
-    pub fn latest_partial(&self) -> &str {
-        &self.latest_partial
-    }
-
-    pub fn finish(self) -> Result<String, String> {
-        self.finish_inner(false)
-    }
-
-    fn finish_inner(mut self, require_final: bool) -> Result<String, String> {
-        // Push 360ms of right-context silence (5760 samples @ 16kHz) so streaming Zipformer
-        // flushes final syllables and sentence-ending punctuation cleanly!
-        let tail = self.push_pcm16(&SHERPA_TAIL_SILENCE);
-        if require_final {
-            tail?;
-        }
-
-        let _ = self.ws.get_ref().set_nonblocking(false);
-        let _ = self
-            .ws
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_secs(5)));
-
-        let stop_frame = json!({
-            "type": "stop",
-            "session_id": self.session_id,
+    #[test]
+    fn stale_cold_endpoint_error_cannot_kill_a_worker_that_became_ready() {
+        let supervisor = LocalSherpaSupervisor::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recover = std::thread::scope(|scope| {
+            let (send_pid, receive_pid) = std::sync::mpsc::channel();
+            let (cold_started, wait_for_cold) = std::sync::mpsc::channel();
+            let server = scope.spawn(move || {
+                let mut cold = accept_ws(&listener);
+                assert_eq!(read_json(&mut cold)["session_id"], "cold");
+                cold_started.send(()).unwrap();
+                let mut foreground = accept_ws(&listener);
+                assert_eq!(read_json(&mut foreground)["session_id"], "foreground");
+                foreground
+                    .send(Message::Text(r#"{"type":"ready"}"#.into()))
+                    .unwrap();
+                let foreground_pid = receive_pid.recv_timeout(Duration::from_secs(3)).unwrap();
+                cold.send(Message::Text(
+                    r#"{"type":"error","message":"fixture rejected first session"}"#.into(),
+                ))
+                .unwrap();
+                let mut retried = accept_ws(&listener);
+                assert_eq!(read_json(&mut retried)["session_id"], "cold");
+                retried
+                    .send(Message::Text(r#"{"type":"ready"}"#.into()))
+                    .unwrap();
+                foreground_pid
+            });
+            let cold = scope.spawn(|| {
+                supervisor.open_stream_recovering(None, None, "cold", |_, _| {
+                    Ok(fixture_worker(
+                        port,
+                        Some(Instant::now() + Duration::from_secs(5)),
+                    ))
+                })
+            });
+            wait_for_cold.recv_timeout(Duration::from_secs(3)).unwrap();
+            let foreground = supervisor
+                .open_stream_recovering(None, None, "foreground", |_, _| {
+                    panic!("foreground must reuse the starting worker")
+                })
+                .unwrap();
+            send_pid.send(foreground.1.pid).unwrap();
+            let cold = cold.join().unwrap().unwrap();
+            assert_eq!(cold.1.pid, server.join().unwrap());
+            cold
         });
-        self.ws
-            .send(Message::Text(stop_frame.to_string().into()))
-            .map_err(|e| format!("sherpa_send_stop_failed: {e}"))?;
-
-        let mut final_text = self.latest_partial.clone();
-        loop {
-            match self.ws.read() {
-                Ok(Message::Text(txt)) => {
-                    let parsed: SherpaServerMsg = serde_json::from_str(txt.as_str())
-                        .map_err(|e| format!("sherpa_final_json_error: {e}"))?;
-                    match parsed {
-                        SherpaServerMsg::Partial { text } => {
-                            if !text.trim().is_empty() {
-                                final_text = text.trim().to_string();
-                            }
-                        }
-                        SherpaServerMsg::Final { text } => {
-                            let t = text.trim().to_string();
-                            if !t.is_empty() {
-                                final_text = t;
-                            }
-                            let _ = self.ws.close(None);
-                            return Ok(final_text);
-                        }
-                        SherpaServerMsg::Error { message } => {
-                            return Err(format!("sherpa_final_error: {message}"));
-                        }
-                        SherpaServerMsg::Canceled {} if require_final => {
-                            return Err("sherpa_warmup_missing_final".into())
-                        }
-                        SherpaServerMsg::Canceled {} => return Ok(final_text),
-                        SherpaServerMsg::Ready { .. } => {}
-                    }
-                }
-                Ok(Message::Close(_)) if require_final => {
-                    return Err("sherpa_warmup_missing_final".into())
-                }
-                Ok(Message::Close(_)) => return Ok(final_text),
-                Ok(_) => {}
-                Err(e) => {
-                    if !require_final && !final_text.is_empty() {
-                        return Ok(final_text);
-                    }
-                    return Err(format!("sherpa_wait_final_failed: {e}"));
-                }
-            }
-        }
+        assert_eq!(recover.1.port, port);
     }
-
-    pub fn cancel(mut self) {
-        let _ = self.ws.get_ref().set_nonblocking(false);
-        let cancel_frame = json!({
-            "type": "cancel",
-            "session_id": self.session_id,
-        });
-        let _ = self.ws.send(Message::Text(cancel_frame.to_string().into()));
-        let _ = self.ws.close(None);
-    }
-}
-
-/// Transcribes `16kHz` mono `i16` PCM against an OpenAI-compatible Cloud STT endpoint.
-/// Supports both `/audio/transcriptions` multipart upload and `/chat/completions` `input_audio`
-/// (ported from `Neuro\Talk\crates\talk-client\src\lib.rs`).
-pub(crate) fn cloud_voice_agent(provider: &str) -> &'static ureq::Agent {
-    static AUTO: OnceLock<ureq::Agent> = OnceLock::new();
-    static CLOUD: OnceLock<ureq::Agent> = OnceLock::new();
-    let (pool, connect_ms, write_secs, read_secs) = if provider.trim().eq_ignore_ascii_case("cloud")
-    {
-        (&CLOUD, 4_000, 12, 20)
-    } else {
-        (&AUTO, 650, 10, 18)
-    };
-    pool.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_millis(connect_ms))
-            .timeout_write(Duration::from_secs(write_secs))
-            .timeout_read(Duration::from_secs(read_secs))
-            .build()
-    })
-}
-
-#[cfg(test)]
-#[test]
-fn cloud_voice_agents_are_shared_by_policy() {
-    let auto = cloud_voice_agent("auto");
-    let cloud = cloud_voice_agent(" CLOUD ");
-    assert!(std::ptr::eq(auto, cloud_voice_agent("fallback")));
-    assert!(std::ptr::eq(cloud, cloud_voice_agent("cloud")));
-    assert!(!std::ptr::eq(auto, cloud));
-}
-
-pub fn transcribe_cloud_openai(
-    cfg: &AsrConfig,
-    pcm_16k: &[i16],
-) -> Result<(String, String), String> {
-    let base = cfg.cloud_base_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err("cloud_stt_base_url_empty".to_string());
-    }
-    let wav_bytes = encode_mono_16khz_wav(pcm_16k);
-    let model = if cfg.cloud_model.trim().is_empty() {
-        "whisper-1"
-    } else {
-        cfg.cloud_model.trim()
-    };
-
-    if cfg.cloud_api_style == "chat_completions_audio" || base.ends_with("/chat/completions") {
-        let url = if base.ends_with("/chat/completions") {
-            base.to_string()
-        } else {
-            format!("{base}/chat/completions")
-        };
-        let b64 = BASE64_STANDARD.encode(&wav_bytes);
-        let body = json!({
-            "model": model,
-            "temperature": 0,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Transcribe the user's spoken audio verbatim. Output ONLY the transcript text with natural punctuation and no commentary."
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_audio",
-                            "input_audio": {
-                                "data": b64,
-                                "format": "wav"
-                            }
-                        }
-                    ]
-                }
-            ]
-        });
-        let agent = cloud_voice_agent(&cfg.provider);
-        let mut req = agent.post(&url).set("Content-Type", "application/json");
-        if !cfg.cloud_api_key.trim().is_empty() {
-            req = req.set(
-                "Authorization",
-                &format!("Bearer {}", cfg.cloud_api_key.trim()),
-            );
-        }
-        let resp = req
-            .send_string(&body.to_string())
-            .map_err(|e| format!("cloud_chat_audio_stt_failed: {e}"))?;
-        let mut raw = String::new();
-        resp.into_reader()
-            .take(1 << 20)
-            .read_to_string(&mut raw)
-            .map_err(|e| format!("cloud_stt_read_failed: {e}"))?;
-        let parsed: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("cloud_stt_json_failed: {e}"))?;
-        let txt = parsed["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if txt.is_empty() {
-            return Err("cloud_chat_audio_stt_empty".to_string());
-        }
-        return Ok((txt, format!("cloud-chat-audio/{model}")));
-    }
-
-    // Standard OpenAI `/audio/transcriptions` multipart/form-data
-    let url = if base.ends_with("/audio/transcriptions") {
-        base.to_string()
-    } else {
-        format!("{base}/audio/transcriptions")
-    };
-    let boundary = format!(
-        "----MotVoiceBoundary{:016x}",
-        crate::audio_io::now_epoch_ms()
-    );
-    let mut mp = Vec::with_capacity(wav_bytes.len() + 512);
-    let append_field = |buf: &mut Vec<u8>, name: &str, val: &str| {
-        buf.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        buf.extend_from_slice(
-            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n").as_bytes(),
-        );
-    };
-    append_field(&mut mp, "model", model);
-    append_field(&mut mp, "response_format", "json");
-    if !cfg.language.trim().is_empty() && cfg.language.trim() != "auto" {
-        append_field(&mut mp, "language", cfg.language.trim());
-    }
-    mp.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-    mp.extend_from_slice(
-        b"Content-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n",
-    );
-    mp.extend_from_slice(b"Content-Type: audio/wav\r\n\r\n");
-    mp.extend_from_slice(&wav_bytes);
-    mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-
-    let agent = cloud_voice_agent(&cfg.provider);
-    let mut req = agent.post(&url).set(
-        "Content-Type",
-        &format!("multipart/form-data; boundary={boundary}"),
-    );
-    if !cfg.cloud_api_key.trim().is_empty() {
-        req = req.set(
-            "Authorization",
-            &format!("Bearer {}", cfg.cloud_api_key.trim()),
-        );
-    }
-    let resp = req
-        .send_bytes(&mp)
-        .map_err(|e| format!("cloud_audio_transcriptions_failed: {e}"))?;
-    let mut raw = String::new();
-    resp.into_reader()
-        .take(1 << 20)
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("cloud_stt_read_failed: {e}"))?;
-    let parsed: Value =
-        serde_json::from_str(&raw).map_err(|e| format!("cloud_stt_json_failed: {e}"))?;
-    let txt = parsed["text"].as_str().unwrap_or("").trim().to_string();
-    if txt.is_empty() {
-        return Err("cloud_audio_transcriptions_empty".to_string());
-    }
-    Ok((txt, format!("cloud-openai/{model}")))
-}
-
-/// Zero-dependency Windows `System.Speech.Recognition` fallback if a machine has neither Cloud STT
-/// nor `%LOCALAPPDATA%\Talk` Sherpa-ONNX models installed.
-pub fn transcribe_windows_sapi_fallback(pcm_16k: &[i16]) -> Result<(String, String), String> {
-    let wav_bytes = encode_mono_16khz_wav(pcm_16k);
-    let tmp_path = std::env::temp_dir().join(format!(
-        "mot_sapi_asr_{}.wav",
-        crate::audio_io::now_epoch_ms()
-    ));
-    fs::write(&tmp_path, &wav_bytes).map_err(|e| format!("write_sapi_temp_wav_failed: {e}"))?;
-    let escaped = tmp_path.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-         Add-Type -AssemblyName System.Speech; \
-         $culture = [System.Globalization.CultureInfo]::GetCultureInfo('zh-CN'); \
-         $rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine($culture); \
-         $rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); \
-         $rec.SetInputToWaveFile('{escaped}'); \
-         $res = $rec.Recognize(); \
-         $rec.Dispose(); \
-         if ($null -ne $res) {{ Write-Output $res.Text }}"
-    );
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        &script,
-    ]);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output();
-    let _ = fs::remove_file(&tmp_path);
-    let output = out.map_err(|e| format!("windows_sapi_spawn_failed: {e}"))?;
-    let txt = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((txt, "windows-sapi/zh-CN".to_string()))
 }

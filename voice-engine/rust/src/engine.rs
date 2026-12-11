@@ -5,13 +5,11 @@
 //!   2. Hands-Free Auto-VAD (`自由麦自动收音`) with generation-based Barge-In and Echo Guard.
 
 use crate::asr::{
-    discover_local_sherpa_bundle, transcribe_cloud_openai, transcribe_windows_sapi_fallback,
-    AsrConfig, DiscoveredSherpaBundle, LocalSherpaSupervisor, SherpaStreamSession,
+    transcribe_cloud_openai, transcribe_windows_sapi_fallback, AsrConfig, LocalSherpaSupervisor,
 };
 use crate::audio_io::{
     compute_pcm16_peak_and_rms, decode_wav_to_buffer, decode_wav_to_mono_16khz_pcm16, now_epoch_ms,
-    probe_audio_devices, AudioDeviceReadiness, CancelableSpeakerPlayer, ContinuousMicHandle,
-    MicFrame20ms, MIC_FRAME_SAMPLES_16K,
+    CancelableSpeakerPlayer, ContinuousMicHandle, MicFrame20ms, MIC_FRAME_SAMPLES_16K,
 };
 use crate::segmenter::{
     echo_overlap_ratio, evaluate_segment_readiness, sanitize_for_speech, split_tts_clauses,
@@ -30,11 +28,16 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+mod capture;
+use capture::{take_capture_of_kind, ActiveUtteranceCapture, CaptureKind};
+#[cfg(test)]
+mod ptt_probe;
+mod status_probe;
+use status_probe::StatusProbe;
+
 const PRE_ROLL_FRAMES_20MS: usize = 16; // 320ms pre-roll so VAD onset never clips initial syllable
-const SHERPA_PUSH_BATCH_FRAMES: usize = 4; // 80ms = 1280 samples @ 16kHz
 const EVENT_HISTORY_CAP: usize = 128;
 const MAX_UTTERANCE_SAMPLES_16K: usize = 16_000 * 30; // 30s safety cap
-const STATUS_PROBE_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VadConfig {
@@ -122,6 +125,8 @@ enum PipelineMsg {
     },
     PttStop {
         reply_tx: Sender<Result<Value, String>>,
+        #[cfg(test)]
+        enqueued: Instant,
     },
     PttCancel,
     InjectVadFrames {
@@ -132,17 +137,12 @@ enum PipelineMsg {
     SyncMicActivation,
 }
 
-type StatusProbe = (
-    Instant,
-    AudioDeviceReadiness,
-    Option<DiscoveredSherpaBundle>,
-);
 type SynthesizedClause = Result<(Vec<u8>, String), String>;
 
 pub struct VoiceEngine {
     config_path: Option<PathBuf>,
     config: RwLock<VoiceServiceConfig>,
-    status_probe: Mutex<Option<StatusProbe>>,
+    status_probe: Arc<Mutex<Option<StatusProbe>>>,
     telemetry: Mutex<LiveVoiceTelemetry>,
     events: Mutex<(u64, VecDeque<VoiceEvent>)>,
     event_cv: Condvar,
@@ -230,7 +230,7 @@ impl VoiceEngine {
         Self {
             config_path,
             config: RwLock::new(initial_cfg),
-            status_probe: Mutex::new(None),
+            status_probe: Arc::new(Mutex::new(None)),
             telemetry: Mutex::new(LiveVoiceTelemetry {
                 capture_mode: "none".to_string(),
                 ..Default::default()
@@ -276,39 +276,6 @@ impl VoiceEngine {
         drop(guard);
         self.event_cv.notify_all();
         ev
-    }
-
-    fn status_probe_snapshot(
-        &self,
-    ) -> (
-        VoiceServiceConfig,
-        AudioDeviceReadiness,
-        Option<DiscoveredSherpaBundle>,
-    ) {
-        // Config writers take these same locks in the same order. Only status polling
-        // and config changes contend on this cache; capture/playback do not take it.
-        let mut cache = self
-            .status_probe
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cfg = self.current_config();
-        if cache
-            .as_ref()
-            .is_none_or(|(at, _, _)| at.elapsed() >= STATUS_PROBE_TTL)
-        {
-            *cache = Some(Self::probe_status(&cfg));
-        }
-        let (_, devices, bundle) = cache.as_ref().expect("status probe initialized").clone();
-        (cfg, devices, bundle)
-    }
-
-    fn probe_status(cfg: &VoiceServiceConfig) -> StatusProbe {
-        let devices = probe_audio_devices();
-        let bundle = discover_local_sherpa_bundle(
-            cfg.asr.sherpa_worker_path.as_deref(),
-            cfg.asr.sherpa_model_dir.as_deref(),
-        );
-        (Instant::now(), devices, bundle)
     }
 
     pub fn status_json(&self, since_seq: u64) -> Value {
@@ -620,7 +587,11 @@ impl VoiceEngine {
     pub fn ptt_stop(&self) -> Result<Value, String> {
         let (tx, rx) = mpsc::channel();
         self.pipeline_tx
-            .send(PipelineMsg::PttStop { reply_tx: tx })
+            .send(PipelineMsg::PttStop {
+                reply_tx: tx,
+                #[cfg(test)]
+                enqueued: Instant::now(),
+            })
             .map_err(|_| "voice_pipeline_closed".to_string())?;
         rx.recv_timeout(Duration::from_secs(12))
             .map_err(|_| "ptt_finalize_timeout".to_string())?
@@ -1210,7 +1181,13 @@ impl VoiceEngine {
                     active_capture = Some(cap);
                 }
 
-                PipelineMsg::PttStop { reply_tx } => {
+                PipelineMsg::PttStop {
+                    reply_tx,
+                    #[cfg(test)]
+                    enqueued,
+                } => {
+                    #[cfg(test)]
+                    crate::perf::trace_ptt_phase("queue", enqueued);
                     let Some(cap) =
                         take_capture_of_kind(&mut active_capture, CaptureKind::PushToTalk)
                     else {
@@ -1229,7 +1206,11 @@ impl VoiceEngine {
                         let _ = reply_tx.send(Ok(json!({"ok": true, "text": "", "empty": true})));
                         continue;
                     }
+                    #[cfg(test)]
+                    let decode_started = Instant::now();
                     let res = cap.finalize(&self, &cfg.asr);
+                    #[cfg(test)]
+                    crate::perf::trace_ptt_phase("finalize", decode_started);
                     match res {
                         Ok((txt, engine_used, barged)) => {
                             let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1428,7 +1409,7 @@ impl VoiceEngine {
             };
             let current_partial = cap.latest_partial_text();
             let readiness = evaluate_segment_readiness(
-                &current_partial,
+                current_partial,
                 cap.trailing_silence_ms,
                 cap.elapsed_ms,
                 &seg_cfg,
@@ -1603,20 +1584,7 @@ fn wait_for_tts_clause(
 fn status_wait_skips_mismatched_cursors_wakes_on_events_and_times_out() {
     let (tx, _rx) = mpsc::channel();
     let engine = VoiceEngine::unstarted(None, VoiceServiceConfig::default(), tx);
-    *engine.status_probe.lock().unwrap() = Some((
-        Instant::now(),
-        AudioDeviceReadiness {
-            input_ready: false,
-            input_device_name: None,
-            input_reason: None,
-            available_inputs: Vec::new(),
-            output_ready: false,
-            output_device_name: None,
-            output_reason: None,
-            available_outputs: Vec::new(),
-        },
-        None,
-    ));
+    *engine.status_probe.lock().unwrap() = Some(StatusProbe::fixture("test"));
     let emit = || {
         engine.emit_event(VoiceEvent {
             seq: 0,
@@ -1681,174 +1649,6 @@ impl Drop for VoiceEngine {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.speaker.stop_immediately();
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CaptureKind {
-    PushToTalk,
-    HandsFreeVad,
-}
-
-impl CaptureKind {
-    fn allowed(self, vad: &VadConfig) -> bool {
-        vad.voice_input_enabled && (self == Self::PushToTalk || vad.hands_free_enabled)
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::PushToTalk => "push_to_talk",
-            Self::HandsFreeVad => "hands_free_vad",
-        }
-    }
-}
-
-fn take_capture_of_kind(
-    active: &mut Option<ActiveUtteranceCapture>,
-    expected: CaptureKind,
-) -> Option<ActiveUtteranceCapture> {
-    if active.as_ref().is_some_and(|cap| cap.kind == expected) {
-        active.take()
-    } else {
-        None
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn ptt_release_does_not_consume_vad_and_mode_off_disallows_both() {
-    let mut active = Some(ActiveUtteranceCapture {
-        kind: CaptureKind::HandsFreeVad,
-        barge_in_triggered: false,
-        started_at: Instant::now(),
-        sherpa_stream: None,
-        sherpa_batch_buf: Vec::new(),
-        all_pcm_16k: Vec::new(),
-        trailing_silence_ms: 0,
-        voiced_ms: 0,
-        elapsed_ms: 0,
-    });
-    assert!(take_capture_of_kind(&mut active, CaptureKind::PushToTalk).is_none());
-    assert!(active.is_some());
-    let mut vad = VadConfig::default();
-    vad.voice_input_enabled = true;
-    vad.hands_free_enabled = false;
-    assert!(CaptureKind::PushToTalk.allowed(&vad));
-    assert!(!CaptureKind::HandsFreeVad.allowed(&vad));
-    vad.voice_input_enabled = false;
-    assert!(!CaptureKind::PushToTalk.allowed(&vad));
-}
-
-struct ActiveUtteranceCapture {
-    kind: CaptureKind,
-    barge_in_triggered: bool,
-    started_at: Instant,
-    sherpa_stream: Option<SherpaStreamSession>,
-    sherpa_batch_buf: Vec<i16>,
-    all_pcm_16k: Vec<i16>,
-    trailing_silence_ms: u64,
-    voiced_ms: u64,
-    elapsed_ms: u64,
-}
-
-impl ActiveUtteranceCapture {
-    fn start(
-        sherpa: &LocalSherpaSupervisor,
-        asr_cfg: &AsrConfig,
-        kind: CaptureKind,
-        barge_in_triggered: bool,
-    ) -> Self {
-        let sess_id = format!("{}-{}", kind.as_str(), now_epoch_ms());
-        // Open real-time Sherpa-ONNX streaming WebSocket whenever local Sherpa is available
-        // so live partial subtitles appear even if Cloud STT is also configured for finalization!
-        let sherpa_stream = sherpa.open_stream(asr_cfg, &sess_id).ok();
-        Self {
-            kind,
-            barge_in_triggered,
-            started_at: Instant::now(),
-            sherpa_stream,
-            sherpa_batch_buf: Vec::with_capacity(MIC_FRAME_SAMPLES_16K * SHERPA_PUSH_BATCH_FRAMES),
-            all_pcm_16k: Vec::with_capacity(16_000 * 4),
-            trailing_silence_ms: 0,
-            voiced_ms: 60,
-            elapsed_ms: 0,
-        }
-    }
-
-    fn push_frame_20ms(&mut self, samples: &[i16]) -> Option<String> {
-        self.all_pcm_16k.extend_from_slice(samples);
-        if let Some(ref mut stream) = self.sherpa_stream {
-            self.sherpa_batch_buf.extend_from_slice(samples);
-            if self.sherpa_batch_buf.len() >= MIC_FRAME_SAMPLES_16K * SHERPA_PUSH_BATCH_FRAMES {
-                let res = stream.push_pcm16(&self.sherpa_batch_buf);
-                self.sherpa_batch_buf.clear();
-                if let Ok(partial) = res {
-                    return partial;
-                }
-            }
-        }
-        None
-    }
-
-    fn latest_partial_text(&self) -> String {
-        self.sherpa_stream
-            .as_ref()
-            .map(|s| s.latest_partial().to_string())
-            .unwrap_or_default()
-    }
-
-    fn finalize(
-        mut self,
-        engine: &VoiceEngine,
-        asr_cfg: &AsrConfig,
-    ) -> Result<(String, String, bool), String> {
-        let route = asr_cfg.provider.trim().to_ascii_lowercase();
-        let barged = self.barge_in_triggered;
-
-        // If Cloud STT is explicitly selected (or configured in `auto` mode), try Cloud STT first
-        if route == "cloud" || (route != "local" && asr_cfg.cloud_is_configured()) {
-            match transcribe_cloud_openai(asr_cfg, &self.all_pcm_16k) {
-                Ok((txt, eng)) => {
-                    if let Some(s) = self.sherpa_stream.take() {
-                        s.cancel();
-                    }
-                    return Ok((txt, eng, barged));
-                }
-                Err(e) if route == "cloud" => {
-                    if let Some(s) = self.sherpa_stream.take() {
-                        s.cancel();
-                    }
-                    return Err(e);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[mot-voiced] cloud STT failed on finalize ({e}), falling back to streaming Sherpa-ONNX"
-                    );
-                }
-            }
-        }
-
-        if let Some(mut stream) = self.sherpa_stream.take() {
-            if !self.sherpa_batch_buf.is_empty() {
-                let _ = stream.push_pcm16(&self.sherpa_batch_buf);
-                self.sherpa_batch_buf.clear();
-            }
-            let model_id = stream.model_id.clone();
-            if let Ok(txt) = stream.finish() {
-                return Ok((txt, format!("sherpa-onnx/{model_id}"), barged));
-            }
-        }
-
-        // The cloud route was tried above. Do not retry it on the local fallback.
-        let (txt, eng) =
-            engine.transcribe_local_pcm(asr_cfg, &self.all_pcm_16k, self.kind.as_str(), false)?;
-        Ok((txt, eng, barged))
-    }
-
-    fn cancel(mut self) {
-        if let Some(s) = self.sherpa_stream.take() {
-            s.cancel();
-        }
     }
 }
 
