@@ -13,9 +13,12 @@ pub(super) fn pick<'a>(mask: &'a [String], t: &Value, rule: &str) -> Option<Opti
     let (conversion, order) = rule.split_once('。')?;
     let (stock, outputs) = conversion.split_once('可')?;
     let verb = outputs.chars().next()?;
-    if !matches!(verb, '切' | '裁' | '分') {
-        return None;
-    }
+    let split = match verb {
+        '切' => "对切",
+        '裁' => "对裁",
+        '分' => "对分",
+        _ => return None,
+    };
     let (pair, whole) = outputs[verb.len_utf8()..]
         .strip_prefix('两')?
         .split_once("或一")?;
@@ -46,12 +49,27 @@ pub(super) fn pick<'a>(mask: &'a [String], t: &Value, rule: &str) -> Option<Opti
         if w != wholes || pairs.checked_sub(p)? != 2 || t["remaining"].as_u64()? < 2 {
             return None;
         }
-        let split = format!("对{verb}");
         let choice = mask.iter().find(|action| **action == split)?;
         Some(Some(choice.as_str()))
     };
     match decision() {
         Some(None) => None,     // not applicable
         x => Some(x.flatten()), // proved choice, or recognized but insufficient evidence
+    }
+}
+
+#[test]
+fn public_recipe_selects_only_the_exact_split_verb() {
+    use serde_json::json;
+    let trace = json!({
+        "status": "playing", "remaining": 2,
+        "state": { "坯料": 1, "短片": 0, "整片": 1, "成品": 0 }
+    });
+    for (verb, exact) in [('切', "对切"), ('裁', "对裁"), ('分', "对分")] {
+        let rule = format!("坯料可{verb}两短片或一整片。成品需要两个短片和一个整片。");
+        let mask = ["对切".into(), "对裁".into(), "对分".into()];
+        assert_eq!(pick(&mask, &trace, &rule), Some(Some(exact)));
+        let mask = [format!("{exact}成对")];
+        assert_eq!(pick(&mask, &trace, &rule), Some(None));
     }
 }

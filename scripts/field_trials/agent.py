@@ -39,7 +39,14 @@ def main():
             assert action in obs["legal"]
             receipt = sdk.build_queue(ctx).add_step("#40", "player", {"choice": action}).submit_and_wait()
             assert receipt and receipt.queue_state == "completed" and len(receipt.step_receipts) == 1 and receipt.step_receipts[0].state == "succeeded", receipt
-            print("TRIAL_RECEIPT " + json.dumps({"queue":receipt.queue_id,"state":receipt.queue_state}), flush=True)
+            effect = receipt.step_receipts[0].effect_summary or {}
+            applied_turn = effect.get("turn")
+            if type(applied_turn) is not int or applied_turn != turn + 1:
+                raise RuntimeError(f"Queue did not confirm the expected game turn {turn + 1}")
+            print("TRIAL_RECEIPT " + json.dumps({
+                "queue": receipt.queue_id, "state": receipt.queue_state,
+                "choice": action, "applied_turn": applied_turn,
+            }, ensure_ascii=False), flush=True)
     finally:
         sdk.shutdown_session_cleanly()
 

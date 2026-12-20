@@ -13,7 +13,7 @@ struct Approach {
 }
 
 fn read(t: &Value, text: &str, automatic: bool) -> Option<Approach> {
-    let (gap, flag, basis, advance, prepare) = if automatic {
+    let (gap, ready, basis, advance, prepare) = if automatic {
         let (point, rest) = number(
             text,
             "无人机每拍自动前进一步并耗电；巡航车需要在会合点（",
@@ -23,7 +23,9 @@ fn read(t: &Value, text: &str, automatic: bool) -> Option<Approach> {
         if !rest.is_empty() || meter(t, "机电")? == 0 {
             return None;
         }
-        (point - pos, "备电", ("机位", pos), "等待", "备电")
+        // Spare charge is a stock reading, not the lantern's binary flag.
+        let ready = meter(t, "备电")? > 0;
+        (point - pos, ready, ("机位", pos), "等待", "备电")
     } else {
         let (cost, rest) = number(text, "旅客每行一段耗", "格灯油；第")?;
         let (point, rest) = number(rest, "", "段有风，未加罩会熄灯。")?;
@@ -35,14 +37,17 @@ fn read(t: &Value, text: &str, automatic: bool) -> Option<Approach> {
         {
             return None;
         }
-        (point - pos, "罩", ("行程", pos), "行进", "加罩")
+        let ready = match meter(t, "罩")? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        (point - pos, ready, ("行程", pos), "行进", "加罩")
     };
-    let ready = match meter(t, flag)? {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    (gap > 0 && gap + i64::from(!automatic && !ready) <= budget(t)?).then_some(Approach {
+    let time = budget(t)?;
+    let can_prepare_or_advance = gap > 0 && gap + i64::from(!automatic && !ready) <= time;
+    let can_swap_now = automatic && gap == 0 && ready;
+    (can_prepare_or_advance || can_swap_now).then_some(Approach {
         gap,
         ready,
         automatic,
@@ -68,6 +73,12 @@ pub(in crate::field_hint) fn select<'a>(
         // At the last opportunity prefer preparation, never the dangerous
         // advance. Earlier, either step is acceptable if its button exists.
         let allowed = |s: &str| legal.iter().find(|x| x.as_str() == s);
+        // At the disclosed meeting point, use the visible swap only while
+        // the spare is ready and the button is currently offered. Do not
+        // infer a battery yield or replace a missing swap by waiting.
+        if a.automatic && a.gap == 0 {
+            return Some((allowed("换电")?.as_str(), a.basis));
+        }
         let advance = (a.ready || a.gap > 1).then(|| allowed(a.advance)).flatten();
         let prepare = (!a.ready).then(|| allowed(a.prepare)).flatten();
         // With an automatic clock, preparing early also makes forward progress.

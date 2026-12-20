@@ -6,6 +6,10 @@ use serde::Deserialize;
 use serde_json::json;
 use std::fmt::Write as _;
 use std::net::TcpStream;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use tungstenite::{Message, WebSocket};
 
@@ -34,7 +38,7 @@ pub(super) const SHERPA_FRAME_SAMPLES: usize = 1_280;
 pub(super) const SHERPA_BATCH_CHUNK_SAMPLES: usize = SHERPA_FRAME_SAMPLES * 5;
 pub(super) static SHERPA_TAIL_SILENCE: [i16; 5_760] = [0; 5_760];
 // The real worker reports an empty decode as this terminal error rather than
-// returning an empty `final`. This is expected only for our silence warm-up.
+// returning an empty `final`. It must never promote a partial to a command.
 const SHERPA_NO_TRANSCRIPT: &str = "sherpa-online produced no final transcript";
 
 struct SherpaAudioFrame {
@@ -126,6 +130,8 @@ fn sherpa_audio_encoder_matches_original_json_and_reuses_scratch() {
 
 /// Active real-time WebSocket streaming session connected to `talk-local-asr-sherpa.exe`.
 pub struct SherpaStreamSession {
+    pub(super) ready: Option<Arc<AtomicBool>>,
+    canceled: bool,
     ws: WebSocket<TcpStream>,
     session_id: String,
     pub model_id: String,
@@ -187,6 +193,8 @@ impl SherpaStreamSession {
         let _ = ws.get_ref().set_nonblocking(true);
 
         Ok(Self {
+            ready: None,
+            canceled: false,
             ws,
             session_id: session_id.to_string(),
             model_id: model_id.to_string(),
@@ -202,7 +210,7 @@ impl SherpaStreamSession {
     }
 
     pub(crate) fn send_pcm16(&mut self, pcm: &[i16]) -> Result<(), String> {
-        if pcm.is_empty() {
+        if self.canceled || pcm.is_empty() {
             return Ok(());
         }
         let frame = self.audio_frame.encode(self.sequence, pcm);
@@ -218,6 +226,9 @@ impl SherpaStreamSession {
     // Results arrive independently of audio writes: live capture also calls this
     // between its 80 ms uploads instead of leaving ready subtitles in the socket.
     pub(crate) fn poll_partial(&mut self) -> Result<Option<String>, String> {
+        if self.canceled {
+            return Ok(None);
+        }
         let mut updated: Option<String> = None;
         loop {
             match self.ws.read() {
@@ -226,12 +237,20 @@ impl SherpaStreamSession {
                     crate::perf::first_partial::received(txt.as_str());
                     if let Ok(parsed) = serde_json::from_str::<SherpaServerMsg>(txt.as_str()) {
                         match parsed {
-                            SherpaServerMsg::Partial { text } | SherpaServerMsg::Final { text } => {
+                            SherpaServerMsg::Partial { text } => {
                                 let trimmed = text.trim().to_string();
                                 if !trimmed.is_empty() && trimmed != self.latest_partial {
                                     self.latest_partial = trimmed.clone();
                                     updated = Some(trimmed);
                                 }
+                            }
+                            SherpaServerMsg::Canceled {} => {
+                                self.canceled = true;
+                                self.latest_partial.clear();
+                                return Ok(None);
+                            }
+                            SherpaServerMsg::Final { .. } => {
+                                return Err("sherpa_final_before_stop".into())
                             }
                             SherpaServerMsg::Error { message } => {
                                 return Err(format!("sherpa_stream_error: {message}"));
@@ -266,7 +285,17 @@ impl SherpaStreamSession {
         self.finish_inner(false)
     }
 
-    pub(super) fn finish_inner(mut self, require_final: bool) -> Result<String, String> {
+    pub(super) fn finish_inner(mut self, warmup: bool) -> Result<String, String> {
+        let result = self.stop_and_read_final(warmup);
+        if let Some(ready) = &self.ready {
+            if !self.canceled {
+                ready.store(result.is_ok(), Ordering::Release);
+            }
+        }
+        result
+    }
+
+    fn stop_and_read_final(&mut self, warmup: bool) -> Result<String, String> {
         // Push 360ms of right-context silence (5760 samples @ 16kHz) so streaming Zipformer
         // flushes final syllables and sentence-ending punctuation cleanly!
         #[cfg(test)]
@@ -278,13 +307,20 @@ impl SherpaStreamSession {
         let tail_pcm = probe_tail.as_deref().unwrap_or(tail_pcm);
         #[cfg(test)]
         let capture_packets = self.sequence;
+        #[cfg(test)]
+        crate::perf::first_partial::tail();
         let tail = self.push_pcm16(tail_pcm);
         #[cfg(test)]
-        if !require_final {
+        if !warmup {
             crate::perf::trace_ptt_phase("tail_send_and_poll", tail_started);
         }
-        if require_final {
-            tail?;
+        tail?;
+        if self.canceled {
+            return if warmup {
+                Err("sherpa_warmup_missing_final".into())
+            } else {
+                Ok(String::new())
+            };
         }
 
         let _ = self.ws.get_ref().set_nonblocking(false);
@@ -299,22 +335,21 @@ impl SherpaStreamSession {
         });
         #[cfg(test)]
         let stop_started = std::time::Instant::now();
+        #[cfg(test)]
+        crate::perf::first_partial::stop();
         self.ws
             .send(Message::Text(stop_frame.to_string().into()))
             .map_err(|e| format!("sherpa_send_stop_failed: {e}"))?;
 
-        let mut final_text = self.latest_partial.clone();
         loop {
             match self.ws.read() {
                 Ok(Message::Text(txt)) => {
+                    #[cfg(test)]
+                    crate::perf::first_partial::received(txt.as_str());
                     let parsed: SherpaServerMsg = serde_json::from_str(txt.as_str())
                         .map_err(|e| format!("sherpa_final_json_error: {e}"))?;
                     match parsed {
-                        SherpaServerMsg::Partial { text } => {
-                            if !text.trim().is_empty() {
-                                final_text = text.trim().to_string();
-                            }
-                        }
+                        SherpaServerMsg::Partial { .. } => {}
                         SherpaServerMsg::Final { text } => {
                             let t = text.trim().to_string();
                             #[cfg(test)]
@@ -322,41 +357,33 @@ impl SherpaStreamSession {
                                 println!("ptt_capture_packets={capture_packets}");
                                 println!("ptt_wire_final={}", json!(&t));
                             }
-                            if !t.is_empty() {
-                                final_text = t;
-                            }
                             #[cfg(test)]
-                            if !require_final {
+                            if !warmup {
                                 crate::perf::trace_ptt_phase("stop_to_final", stop_started);
                             }
                             let _ = self.ws.close(None);
-                            return Ok(final_text);
+                            return Ok(t);
                         }
-                        SherpaServerMsg::Error { message }
-                            if require_final && message == SHERPA_NO_TRANSCRIPT =>
-                        {
+                        SherpaServerMsg::Error { message } if message == SHERPA_NO_TRANSCRIPT => {
                             let _ = self.ws.close(None);
-                            return Ok(final_text);
+                            return Ok(String::new());
                         }
                         SherpaServerMsg::Error { message } => {
                             return Err(format!("sherpa_final_error: {message}"));
                         }
-                        SherpaServerMsg::Canceled {} if require_final => {
+                        SherpaServerMsg::Canceled {} if warmup => {
                             return Err("sherpa_warmup_missing_final".into())
                         }
-                        SherpaServerMsg::Canceled {} => return Ok(final_text),
+                        SherpaServerMsg::Canceled {} => {
+                            self.canceled = true;
+                            return Ok(String::new());
+                        }
                         SherpaServerMsg::Ready { .. } => {}
                     }
                 }
-                Ok(Message::Close(_)) if require_final => {
-                    return Err("sherpa_warmup_missing_final".into())
-                }
-                Ok(Message::Close(_)) => return Ok(final_text),
+                Ok(Message::Close(_)) => return Err("sherpa_missing_final".into()),
                 Ok(_) => {}
                 Err(e) => {
-                    if !require_final && !final_text.is_empty() {
-                        return Ok(final_text);
-                    }
                     return Err(format!("sherpa_wait_final_failed: {e}"));
                 }
             }

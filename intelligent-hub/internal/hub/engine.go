@@ -57,6 +57,7 @@ func DefaultConfig() Config {
 			"org.g2a.sim.batch_blueprint.v1": true,
 			"org.g2a.commerce.catalog.v1":    true,
 			companionReactionExtension:       true,
+			companionActionWindowExtension:   true,
 		},
 		RateLimitPerWindow: 240,
 		RateLimitWindowMs:  1000,
@@ -998,18 +999,38 @@ func (e *Engine) HandleOriginPlayerEvent(ev model.OriginPlayerEvent) *model.G2AE
 			sessionID string
 			ctx       model.ProjectedContext
 		}
-		pushes, gErr := store.MutateVolatile(e.persistence, func(d *store.HubStoreData) ([]cmdPush, *model.G2AError) {
+		withdraw := ev.AuthenticatedRequestID != "" && explicitPendingActionWithdrawal(ev.Text)
+		mutate := store.MutateVolatile[[]cmdPush]
+		if withdraw {
+			// Persist the rotation before forwarding the current input.
+			mutate = store.Atomic[[]cmdPush]
+		}
+		pushes, gErr := mutate(e.persistence, func(d *store.HubStoreData) ([]cmdPush, *model.G2AError) {
 			now := e.cfg.ClockNowMs()
 			cmd := ev.Text
 			var list []cmdPush
-			for _, sess := range d.ActiveSessionsForSlot(ev.SlotID) {
+			active := d.ActiveSessionsForSlot(ev.SlotID)
+			for _, sess := range active {
+				withdrew := false
+				// V1 is restricted to one unambiguous personal companion.
+				if withdraw && len(active) == 1 && sess.ActionWindow != "" &&
+					(ev.SessionID == "" || ev.SessionID == sess.SessionID) {
+					slot := d.Slots[ev.SlotID]
+					if slot != nil && slot.RoleKind == "companion" {
+						if !consumeWithdrawalReceipt(sess, ev.AuthenticatedRequestID) {
+							continue
+						}
+						sess.ActionWindow = generateID("aw")
+						withdrew = true
+					}
+				}
+
 				sess.IdleBackoffMs = e.cfg.MinSyncIntervalMs
 				sess.NextAllowedPullMs = 0
 				sess.LastContextPushMs = now
-				list = append(list, cmdPush{
-					sessionID: sess.SessionID,
-					ctx:       e.projectContextInTx(d, sess, &cmd),
-				})
+				ctx := e.projectContextInTx(d, sess, &cmd)
+				ctx.ActionWithdrawal = withdrew
+				list = append(list, cmdPush{sessionID: sess.SessionID, ctx: ctx})
 			}
 			return list, nil
 		})
@@ -1275,7 +1296,12 @@ func (e *Engine) HandleSessionAuthorize(g2aVersion, callerCoreID string, req mod
 		}
 		sessionID := generateID("sess")
 		now := e.cfg.ClockNowMs()
+		actionWindow := ""
+		if containsString(negotiatedExts, companionActionWindowExtension) {
+			actionWindow = generateID("aw")
+		}
 		d.RegisterSession(&store.SessionRecord{
+			ActionWindow:           actionWindow,
 			SessionID:              sessionID,
 			CallerCoreID:           callerCoreID,
 			Scope:                  prep.scope,
@@ -1551,6 +1577,15 @@ func (e *Engine) HandleQueueSubmit(callerCoreID, sessionID string, q model.Metho
 					receipt: e.toReceiptInTx(d, sess, existing),
 				}, nil
 			}
+		}
+		if !queueActionWindowCurrent(sess, q) {
+			// A conflict must not automatically replan the withdrawn input.
+			return zd, model.NewError(model.ErrConflict, 409, "Player action window is missing or withdrawn")
+		}
+		if existing := d.Queues[qKey]; existing != nil && !queueActionWindowCurrent(sess, existing.Queue) {
+			// An approval applies to the original held queue, not to a new action
+			// window attached to the same ID and step digest.
+			return zd, model.NewError(model.ErrConflict, 409, "Approved queue belongs to a withdrawn action window")
 		}
 		if sess.ConsumptionCap != nil && sess.ConsumptionUsed >= *sess.ConsumptionCap {
 			return zd, model.NewError(model.ErrResourceLimit, 429, "Player consumption cap reached")
@@ -2346,6 +2381,7 @@ func (e *Engine) projectContextInTx(d *store.HubStoreData, sess *store.SessionRe
 			CapabilityTableDigest: sess.Scope.CapabilityTableDigest,
 			PlayerCommand:         playerCommand,
 			StateBrief:            map[string]any{},
+			ActionWindow:          sess.ActionWindow,
 			ActiveMethods:         []model.ActiveMethodGrant{},
 			ColdCatalogIndex:      d.ColdCatalogIndexForSlot(sess.Scope.SlotID),
 		}
@@ -2383,6 +2419,7 @@ func (e *Engine) projectContextInTx(d *store.HubStoreData, sess *store.SessionRe
 		CapabilityTableDigest: sess.Scope.CapabilityTableDigest,
 		PlayerCommand:         playerCommand,
 		StateBrief:            view.StateBrief,
+		ActionWindow:          sess.ActionWindow,
 		ActiveMethods:         projected,
 		ColdCatalogIndex:      d.ColdCatalogIndexForSlot(sess.Scope.SlotID),
 	}

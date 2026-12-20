@@ -812,6 +812,7 @@ class OriginSDK:
         self.in_flight_steps: Dict[str, Callable[[], None]] = {}
         self._in_flight_tokens: Dict[str, StepExecutionToken] = {}
         self.execution_ledger: OrderedDict[str, OriginExecuteReply] = OrderedDict()
+        self._unsynced_effects: set[str] = set()
         self.pending_settled_executions: List[OriginExecuteReply] = []
 
         self.current_epoch: int = 1
@@ -939,7 +940,7 @@ class OriginSDK:
                         req_id = env["request_id"]
                     validate_execute_envelope(env, G2A_WIRE_VERSION)
                     req_obj = OriginExecuteRequest.from_dict(env["payload"])
-                    reply_obj = sdk_ref.handle_origin_execute(req_obj)
+                    reply_obj = sdk_ref.handle_origin_execute(req_obj, _transport_thread=True)
                     resp = {
                         "g2a_version": G2A_WIRE_VERSION,
                         "request_id": env.get("request_id", ""),
@@ -1095,7 +1096,7 @@ class OriginSDK:
                                     try:
                                         validate_execute_envelope(env, G2A_WIRE_VERSION)
                                         exec_req = OriginExecuteRequest.from_dict(env["payload"])
-                                        exec_rep = self.handle_origin_execute(exec_req)
+                                        exec_rep = self.handle_origin_execute(exec_req, _transport_thread=True)
                                         _post_reply(req_id, "accepted", exec_rep.to_dict(), None)
                                     except G2AOriginError as gerr:
                                         _post_reply(
@@ -1457,7 +1458,9 @@ class OriginSDK:
 
     # --- Origin Interface Execute Handler (§2.4) ---
 
-    def handle_origin_execute(self, req: OriginExecuteRequest) -> OriginExecuteReply:
+    def handle_origin_execute(
+        self, req: OriginExecuteRequest, *, _transport_thread: bool = False,
+    ) -> OriginExecuteReply:
         validate_execute_payload(vars(req))
         if req.slot_id != self.slot_id:
             raise G2AOriginError("permission_denied", 403, "Slot mismatch")
@@ -1485,8 +1488,6 @@ class OriginSDK:
 
             return self.engine_dispatcher.run_on_game_thread(_deliver)
 
-        sync_needed = {"flag": False}
-
         def _invoke() -> OriginExecuteReply:
             if req.execution_id in self.execution_ledger:
                 return self.execution_ledger[req.execution_id]
@@ -1510,13 +1511,11 @@ class OriginSDK:
 
             if isinstance(outcome, ImmediateSucceeded):
                 rep = OriginExecuteReply(req.execution_id, "succeeded", effect_summary=outcome.effect_summary)
-                self._store_ledger_reply(rep)
-                sync_needed["flag"] = True
+                self._store_ledger_reply(rep, needs_sync=True)
                 return rep
             if isinstance(outcome, ImmediateFailed):
                 rep = OriginExecuteReply(req.execution_id, "failed", failure_reason=outcome.reason)
-                self._store_ledger_reply(rep)
-                sync_needed["flag"] = True
+                self._store_ledger_reply(rep, needs_sync=True)
                 return rep
             if isinstance(outcome, StartedExecuting):
                 self.in_flight_steps[req.execution_id] = outcome.cancel_fn
@@ -1529,14 +1528,33 @@ class OriginSDK:
             return rep
 
         reply = self.engine_dispatcher.run_on_game_thread(_invoke)
-        if sync_needed["flag"]:
-            try:
-                self.flush_dirty_sync(significant_event=False)
-            except Exception as exc:
-                raise G2AOriginError("outcome_unknown", 504, "Effect completed but state sync failed; reconcile execution_id") from exc
+        self._sync_after_effect(reply, req.epoch, _transport_thread)
         return reply
 
-    def _store_ledger_reply(self, rep: OriginExecuteReply) -> None:
+    def _sync_after_effect(self, reply: OriginExecuteReply, epoch: int, transport_thread: bool) -> None:
+        # A previous settlement may already have woken the Hub's next step
+        # while its ACK is still in transit. Only a transport worker, outside
+        # the game dispatcher, can wait for that producer to finish committing.
+        if reply.execution_id not in self._unsynced_effects:
+            return
+        try:
+            if not self._sync_gate.acquire(timeout=1.0 if transport_thread else 0):
+                raise G2AOriginError("resource_limit", 429, "Origin sync still in progress")
+            try:
+                if epoch != self.current_epoch:
+                    raise G2AOriginError("stale_context", 409, "Effect belongs to an earlier epoch")
+                if reply.execution_id in self._unsynced_effects:
+                    self._flush_dirty_sync()
+                    if reply.execution_id in self._unsynced_effects:
+                        raise G2AOriginError("unavailable", 503, "Effect projection not acknowledged")
+            finally:
+                self._sync_gate.release()
+        except Exception as exc:
+            raise G2AOriginError("outcome_unknown", 504, "Effect completed but state sync failed; reconcile execution_id") from exc
+
+    def _store_ledger_reply(self, rep: OriginExecuteReply, *, needs_sync: bool = False) -> None:
+        if needs_sync:
+            self._unsynced_effects.add(rep.execution_id)
         self.execution_ledger[rep.execution_id] = rep
         self.execution_ledger.move_to_end(rep.execution_id)
         if len(self.execution_ledger) > MAX_EXECUTION_LEDGER_ENTRIES:
@@ -1545,6 +1563,7 @@ class OriginSDK:
                     break
                 if old_id not in self.in_flight_steps:
                     self.execution_ledger.pop(old_id, None)
+                    self._unsynced_effects.discard(old_id)
 
     def complete_step(
         self,

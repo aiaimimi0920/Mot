@@ -4,6 +4,7 @@ use crate::provider::{
     memory_remote::{RemoteRecall, VectorMatches},
     store::{is_assistant_memory_note, MEMORY_HISTORY_LIMIT},
 };
+#[cfg(test)]
 use std::collections::HashSet;
 
 #[path = "memory_goal_ranks.rs"]
@@ -28,6 +29,78 @@ enum Priority {
     RankedDistinct,
     DistinctBackfill,
     Fill,
+}
+
+#[derive(serde::Deserialize)]
+struct BorrowedNote<'a> {
+    #[serde(borrow)]
+    assistant_note: std::borrow::Cow<'a, str>,
+    #[serde(default, borrow)]
+    timeline: std::borrow::Cow<'a, str>,
+}
+
+fn extract_assistant_note(
+    raw: &str,
+) -> Option<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> {
+    use std::borrow::Cow;
+    if !raw.as_bytes().contains(&b'\\') {
+        if let Some(rest) = raw.strip_prefix(r#"{"assistant_note":""#) {
+            if let Some(q) = rest.find('"') {
+                let note = rest[..q].trim();
+                if note.is_empty() {
+                    return None;
+                }
+                let tail = &rest[q + 1..];
+                if tail == "}" {
+                    return Some((Cow::Borrowed(""), Cow::Borrowed(note)));
+                }
+                if let Some(tl) = tail
+                    .strip_prefix(r#","timeline":""#)
+                    .and_then(|s| s.strip_suffix("\"}"))
+                {
+                    return Some((Cow::Borrowed(tl), Cow::Borrowed(note)));
+                }
+            }
+        }
+    }
+    let parsed: BorrowedNote<'_> = serde_json::from_str(raw).ok()?;
+    let trimmed = parsed.assistant_note.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let note = match parsed.assistant_note {
+        Cow::Borrowed(s) => Cow::Borrowed(s.trim()),
+        Cow::Owned(s) => Cow::Owned(s.trim().to_owned()),
+    };
+    Some((parsed.timeline, note))
+}
+
+fn subsumes_note(
+    longer: &(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>),
+    shorter: &(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>),
+) -> bool {
+    let (hay, needle) = (longer.1.as_ref(), shorter.1.as_ref());
+    let nlen = needle.len();
+    if longer.0 != shorter.0 || hay.len() <= nlen || needle.chars().count() < 4 {
+        return false;
+    }
+    let hay_bytes = hay.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    for pos in 0..=(hay.len() - nlen) {
+        if !hay.is_char_boundary(pos) || !hay.is_char_boundary(pos + nlen) {
+            continue;
+        }
+        if !hay_bytes[pos..pos + nlen].eq_ignore_ascii_case(needle_bytes) {
+            continue;
+        }
+        let end = pos + nlen;
+        let left_ok = pos == 0 || !hay_bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = end == hay.len() || !hay_bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -80,11 +153,12 @@ pub(super) fn select_ranked(
         Ranking::Continue(record) => (None, None, None, Some(record)),
         _ => (None, None, None, None),
     };
-    select_with_rankers_policy(
+    let has_external = remote.is_some() || previous.is_some();
+    select_core(
         candidates,
         query,
         reference_state,
-        |records| {
+        has_external.then_some(|records: &[String]| {
             if let Some(previous) = previous {
                 return previous.replay_vector(records);
             }
@@ -104,8 +178,8 @@ pub(super) fn select_ranked(
                     .map(|i| goal_ranks::capture_head(records, i));
             }
             vectors
-        },
-        |records, ranked| {
+        }),
+        has_external.then_some(|records: &[String], ranked: &mut [usize]| {
             if let Some(previous) = previous {
                 previous.replay_rerank(records, ranked);
                 !previous.reranked.is_empty()
@@ -118,7 +192,8 @@ pub(super) fn select_ranked(
             } else {
                 false
             }
-        },
+        }),
+        true,
         true,
     )
 }
@@ -144,6 +219,7 @@ fn select_with_rankers(
     )
 }
 
+#[cfg(test)]
 fn select_with_rankers_policy<V: Into<VectorMatches>>(
     candidates: Vec<String>,
     query: &str,
@@ -163,6 +239,7 @@ fn select_with_rankers_policy<V: Into<VectorMatches>>(
     )
 }
 
+#[cfg(test)]
 fn select_with_rankers_and_diversity<V: Into<VectorMatches>>(
     candidates: Vec<String>,
     query: &str,
@@ -172,15 +249,48 @@ fn select_with_rankers_and_diversity<V: Into<VectorMatches>>(
     protect_vector_head: bool,
     diversify: bool,
 ) -> Vec<String> {
+    select_core(
+        candidates,
+        query,
+        reference_state,
+        Some(vector_rank),
+        Some(rerank),
+        protect_vector_head,
+        diversify,
+    )
+}
+
+fn select_core<V: Into<VectorMatches>>(
+    candidates: Vec<String>,
+    query: &str,
+    reference_state: &str,
+    vector_rank: Option<impl FnOnce(&[String]) -> V>,
+    rerank: Option<impl FnOnce(&[String], &mut [usize]) -> bool>,
+    protect_vector_head: bool,
+    diversify: bool,
+) -> Vec<String> {
     // Keep the newest exact duplicate, without merging different observations.
-    let mut seen = HashSet::new();
-    let mut records: Vec<_> = candidates
-        .into_iter()
-        .rev()
-        .take(MEMORY_HISTORY_LIMIT)
-        .filter(|text| seen.insert(text.clone()))
-        .collect();
-    records.reverse();
+    let start_idx = candidates.len().saturating_sub(MEMORY_HISTORY_LIMIT);
+    let mut keep = [false; MEMORY_HISTORY_LIMIT];
+    let mut kept_count = 0usize;
+    {
+        let mut seen = crate::fx::FxHashSet::with_capacity_and_hasher(
+            candidates.len() - start_idx,
+            Default::default(),
+        );
+        for (offset, text) in candidates[start_idx..].iter().enumerate().rev() {
+            if seen.insert(text.as_str()) {
+                keep[offset] = true;
+                kept_count += 1;
+            }
+        }
+    }
+    let mut records = Vec::with_capacity(kept_count);
+    for (offset, text) in candidates.into_iter().skip(start_idx).enumerate() {
+        if keep[offset] {
+            records.push(text);
+        }
+    }
     // Keep reports searchable even if they are the only history, but reserve
     // mixed prompts for direct evidence rather than letting reports dominate.
     let has_other_sources = records.iter().any(|text| !is_assistant_memory_note(text));
@@ -194,16 +304,21 @@ fn select_with_rankers_and_diversity<V: Into<VectorMatches>>(
         .map(|text| memory_graph::Evidence::parse(text))
         .collect();
     let representatives = memory_graph::ranking_representatives(&evidence);
-    let narrowed = (representatives.len() != records.len()).then(|| {
+    let rank_len = representatives.len();
+    let needs_slice = vector_rank.is_some() || rerank.is_some();
+    let narrowed = (needs_slice && rank_len != records.len()).then(|| {
         representatives
             .iter()
             .map(|&i| records[i].clone())
             .collect::<Vec<_>>()
     });
-    let ranking_records = narrowed.as_deref().unwrap_or(&records);
     let routes = memory_rank::query_routes(query, reference_state);
-    let (lexical, clause_anchors) =
-        memory_rank::lexical(ranking_records, &routes.terms, routes.clause_count);
+    let (lexical, clause_anchors) = memory_rank::lexical_by(
+        rank_len,
+        |i| records[representatives[i]].as_str(),
+        &routes.terms,
+        routes.clause_count,
+    );
     let mut lanes: Vec<_> = lexical
         .into_iter()
         .enumerate()
@@ -214,29 +329,42 @@ fn select_with_rankers_and_diversity<V: Into<VectorMatches>>(
         clauses,
         clause_cluster,
         scouted_head,
-    } = vector_rank(ranking_records).into();
+    } = match vector_rank {
+        Some(f) => f(narrowed.as_deref().unwrap_or(&records)).into(),
+        None => VectorMatches::default(),
+    };
     let vector_head = (protect_vector_head && vector.len() >= MIN_VECTOR_RANK_FOR_RECENCY_TRADEOFF)
         .then(|| representatives[vector[0]]);
-    let pressure =
-        (diversify && clauses.is_empty() && clause_cluster.is_none() && scouted_head.is_none())
-            .then(|| {
-                prompt_diversity::Pressure::new(
-                    query,
-                    vector
-                        .iter()
-                        .map(|&i| (representatives[i], ranking_records[i].as_str())),
-                )
-            })
-            .flatten();
+    let pressure = (diversify
+        && !vector.is_empty()
+        && clauses.is_empty()
+        && clause_cluster.is_none()
+        && scouted_head.is_none())
+    .then(|| {
+        prompt_diversity::Pressure::new(
+            query,
+            vector.iter().map(|&i| {
+                let orig = representatives[i];
+                (orig, records[orig].as_str())
+            }),
+        )
+    })
+    .flatten();
     lanes.push((vector, 1.0));
     let graph_evidence: Vec<_> = representatives
         .iter()
         .map(|&i| evidence[i].as_ref())
         .collect();
-    let seeds = memory_rank::fuse(ranking_records.len(), lanes.iter().cloned());
+    let seeds = memory_rank::fuse(
+        rank_len,
+        lanes.iter().map(|(lane, w)| (lane.as_slice(), *w)),
+    );
     lanes.push((memory_graph::related(&graph_evidence, &seeds), 0.35));
-    let mut ranked = memory_rank::fuse(ranking_records.len(), lanes);
-    let reranked = rerank(ranking_records, &mut ranked);
+    let mut ranked = memory_rank::fuse(rank_len, lanes);
+    let reranked = match rerank {
+        Some(f) => f(narrowed.as_deref().unwrap_or(&records), &mut ranked),
+        None => false,
+    };
     let names = super::memory_entity_rank::anchors(
         graph_evidence
             .iter()
@@ -269,11 +397,26 @@ fn select_with_rankers_and_diversity<V: Into<VectorMatches>>(
     let has_query = !query.trim().is_empty();
     let favor_distinct = has_query && !ranked.is_empty();
     let mut recent_reports = 0;
+    let mut recent_notes = Vec::with_capacity(if has_other_sources {
+        MAX_ASSISTANT_NOTES_WITH_EVIDENCE
+    } else {
+        0
+    });
     let recent: Vec<_> = (0..records.len())
         .rev()
         .filter(|&index| {
             if !is_assistant_memory_note(&records[index]) {
                 return true;
+            }
+            if has_other_sources {
+                if let Some(note) = extract_assistant_note(&records[index]) {
+                    if recent_notes.iter().any(|kept| subsumes_note(kept, &note)) {
+                        return false;
+                    }
+                    if recent_reports < report_limit {
+                        recent_notes.push(note);
+                    }
+                }
             }
             recent_reports += 1;
             recent_reports <= report_limit
@@ -310,14 +453,20 @@ fn select_with_rankers_and_diversity<V: Into<VectorMatches>>(
                 .rev()
                 .map(|index| (index, Priority::Fill)),
         );
-    let mut selected = HashSet::new();
-    let mut selected_evidence: Vec<&memory_graph::Evidence> = Vec::new();
+    let mut selected = [false; MEMORY_HISTORY_LIMIT];
+    let mut selected_len = 0usize;
+    let mut selected_evidence: Vec<&memory_graph::Evidence> = Vec::with_capacity(MAX_RECORDS);
+    let mut selected_notes = Vec::with_capacity(if has_other_sources {
+        MAX_ASSISTANT_NOTES_WITH_EVIDENCE
+    } else {
+        0
+    });
     let mut bytes = 0;
     let mut backfilled = 0;
     let mut recent_entity_repeat = false;
     let mut reports = 0;
     for (index, priority) in priority {
-        if selected.len() == MAX_RECORDS {
+        if selected_len == MAX_RECORDS {
             break;
         }
         let backfill = matches!(priority, Priority::DistinctBackfill);
@@ -333,11 +482,22 @@ fn select_with_rankers_and_diversity<V: Into<VectorMatches>>(
         let is_report = is_assistant_memory_note(&records[index]);
         if (is_report && reports == report_limit)
             || (backfill && (!recent_entity_repeat || backfilled == MAX_DISTINCT_BACKFILL))
-            || selected.contains(&index)
+            || selected[index]
             || bytes + records[index].len() > byte_limit
         {
             continue;
         }
+        let pending_note = if has_other_sources && is_report {
+            let note = extract_assistant_note(&records[index]);
+            if let Some(ref n) = note {
+                if selected_notes.iter().any(|kept| subsumes_note(kept, n)) {
+                    continue;
+                }
+            }
+            note
+        } else {
+            None
+        };
         if let Some(entry) = evidence.get(index).and_then(Option::as_ref) {
             let repeat = selected_evidence.iter().any(|old| entry.near_repeat(old));
             if defer_repeat && repeat {
@@ -351,10 +511,14 @@ fn select_with_rankers_and_diversity<V: Into<VectorMatches>>(
             }
             selected_evidence.push(entry);
         }
+        if let Some(note) = pending_note {
+            selected_notes.push(note);
+        }
         reports += usize::from(is_report);
         backfilled += usize::from(backfill);
         bytes += records[index].len();
-        selected.insert(index);
+        selected[index] = true;
+        selected_len += 1;
     }
     // Let confident semantic hits recover evidence missed by fusion, without
     // taking a ranked/anchor slot or overriding a successful rerank.
@@ -378,61 +542,60 @@ fn select_with_rankers_and_diversity<V: Into<VectorMatches>>(
             .chain(cluster.map(|[first, second, third]| (third, Some([first, second]))));
         for (head, prerequisites) in extras {
             if prerequisites.is_some_and(|[first, second]| {
-                !selected.contains(&first)
-                    || !selected.contains(&second)
-                    || !other_head.is_some_and(|other| selected.contains(&other))
-            }) || selected.contains(&head)
+                !selected[first]
+                    || !selected[second]
+                    || !other_head.is_some_and(|other| selected[other])
+            }) || selected[head]
                 || is_assistant_memory_note(&records[head])
                 || evidence[head].as_ref().is_some_and(|entry| {
-                    selected
-                        .iter()
-                        .filter_map(|&i| evidence[i].as_ref())
+                    (0..records.len())
+                        .filter(|&i| selected[i])
+                        .filter_map(|i| evidence[i].as_ref())
                         .any(|old| entry.near_repeat(old))
                 })
             {
                 continue;
             }
-            if let Some(&replaced) = recent.iter().skip(RECENT_RECORDS / 2).rev().find(|i| {
-                selected.contains(i)
-                    && !ranked.contains(i)
-                    && !anchors.contains(i)
-                    && !heads.contains(i)
-                    && !prerequisites.is_some_and(|indices| indices.contains(i))
-                    && bytes - records[**i].len() + records[head].len() <= MAX_BYTES
+            if let Some(&replaced) = recent.iter().skip(RECENT_RECORDS / 2).rev().find(|&&i| {
+                selected[i]
+                    && !ranked.contains(&i)
+                    && !anchors.contains(&i)
+                    && !heads.contains(&i)
+                    && !prerequisites.is_some_and(|indices| indices.contains(&i))
+                    && bytes - records[i].len() + records[head].len() <= MAX_BYTES
             }) {
                 bytes = bytes - records[replaced].len() + records[head].len();
-                selected.remove(&replaced);
-                selected.insert(head);
+                selected[replaced] = false;
+                selected[head] = true;
             }
         }
     }
     if let Some(pressure) = pressure.filter(|_| !reranked) {
-        let variants = selected
-            .iter()
-            .filter(|&&i| pressure.variant(&records[i]))
+        let variants = (0..records.len())
+            .filter(|&i| selected[i] && pressure.variant(&records[i]))
             .count();
         if variants >= 3 {
-            let donor = ranked.iter().rev().copied().find(|i| {
-                selected.contains(i)
-                    && !recent.contains(i)
-                    && !anchors.contains(i)
-                    && Some(*i) != vector_head
-                    && pressure.variant(&records[*i])
+            let donor = ranked.iter().rev().copied().find(|&i| {
+                selected[i]
+                    && !recent.contains(&i)
+                    && !anchors.contains(&i)
+                    && Some(i) != vector_head
+                    && pressure.variant(&records[i])
             });
             if let Some(donor) = donor {
                 if let Some(candidate) = pressure.alternatives().find(|&i| {
-                    !selected.contains(&i)
+                    !selected[i]
                         && !is_assistant_memory_note(&records[i])
                         && bytes - records[donor].len() + records[i].len() <= MAX_BYTES
                         && evidence[i].as_ref().is_none_or(|entry| {
-                            selected
-                                .iter()
-                                .filter_map(|&j| evidence[j].as_ref())
+                            (0..records.len())
+                                .filter(|&j| selected[j])
+                                .filter_map(|j| evidence[j].as_ref())
                                 .all(|old| !entry.near_repeat(old))
                         })
                 }) {
-                    selected.remove(&donor);
-                    selected.insert(candidate);
+                    selected[donor] = false;
+                    selected[candidate] = true;
                 }
             }
         }
@@ -440,7 +603,7 @@ fn select_with_rankers_and_diversity<V: Into<VectorMatches>>(
     records
         .into_iter()
         .enumerate()
-        .filter_map(|(index, text)| selected.contains(&index).then_some(text))
+        .filter_map(|(index, text)| selected[index].then_some(text))
         .collect()
 }
 

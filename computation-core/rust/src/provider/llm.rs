@@ -9,6 +9,9 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[path = "llm_goal.rs"]
+mod goal;
+pub(super) use goal::{bounded_example, receipt_window};
 #[path = "llm_memory_focus.rs"]
 mod memory_focus;
 #[path = "llm_memory_lookup.rs"]
@@ -50,10 +53,17 @@ struct NegotiatedEndpoints {
 
 pub struct EndpointNegotiation {
     state: Mutex<NegotiatedEndpoints>,
-    store: Arc<ProviderStore>,
+    store: Option<Arc<ProviderStore>>,
 }
 
 impl EndpointNegotiation {
+    pub(super) fn session_only() -> Self {
+        Self {
+            state: Mutex::new(NegotiatedEndpoints::default()),
+            store: None,
+        }
+    }
+
     pub(super) fn load(store: Arc<ProviderStore>) -> Self {
         let snapshot = store
             .load_setting(SETTINGS_KEY_NEGOTIATION)
@@ -78,7 +88,7 @@ impl EndpointNegotiation {
                 rejected_efforts,
                 dirty: false,
             }),
-            store,
+            store: Some(store),
         }
     }
 
@@ -127,6 +137,9 @@ impl EndpointNegotiation {
 
     // Keep snapshot writes in mutation order; no network operation holds this lock.
     fn persist_if_changed(&self, state: &mut NegotiatedEndpoints) {
+        let Some(store) = &self.store else {
+            return;
+        };
         if !state.dirty {
             return;
         }
@@ -136,10 +149,7 @@ impl EndpointNegotiation {
             .map(|(key, proto)| (key, proto.as_str()))
             .collect();
         let snapshot = json!({"protocols": protocols, "rejected_efforts": state.rejected_efforts});
-        match self
-            .store
-            .try_save_setting(SETTINGS_KEY_NEGOTIATION, &snapshot.to_string())
-        {
+        match store.try_save_setting(SETTINGS_KEY_NEGOTIATION, &snapshot.to_string()) {
             Ok(()) => state.dirty = false,
             Err(err) => eprintln!("[mot-providerd] ai_negotiation_cache_persist_error: {err}"),
         }
@@ -197,7 +207,7 @@ const STATIC_SYSTEM_PROMPT: &str = concat!(
     "1. Propose steps ONLY from TRUSTED_ACTIVE_GRANTS and permitted actors in TRUSTED_SCOPE (respecting max_steps_this_round in <TURN_DIRECTIVE>). ",
     "'actor' names the controlled entity. Only step 0 must be ready now. A staged step must not lead the batch.\n",
     "2. Validate `<args>` strictly against each capability's params_schema.\n",
-    "3. Mark `completed` only when this batch and this goal's `recent_step_outcomes` satisfy the objective. Use `continue` for new diagnostic or downstream observations, unseen results or external responses, pending cold queries, or remaining work after a justified batch. In OPENING, if `steps` is already empty but your conclusion proves a valid next action, use `continue` for the handoff. Never count prior commands or cumulative counters as progress for a new incremental request.\n",
+    "3. Mark `completed` only when this batch, current observations and this goal's receipts satisfy the objective. Use `continue` for new diagnostic or downstream observations, unseen results or external responses, pending cold queries, or remaining work after a justified batch. In OPENING, if `steps` is already empty but your conclusion proves a valid next action, use `continue` for the handoff. Never count prior commands or cumulative counters as progress for a new incremental request.\n",
     "4. Follow the requested objective, choices, exclusions and limits. Check all visible constraints, honor consistent player premises and annotations, and report only verified conflicts. In OPENING, use a silent deliberate handoff before rejecting a premise or annotation over an apparent multi-constraint conflict or committing an irreversible choice whose optimality depends on recalled pool removals or multi-constraint deduction. Treat published capabilities and ready `active_methods` as authoritative for execution, not speculative edge cases. ",
     "Abstain with empty `steps` and `blocked` when visible facts prove insufficient budget or supply or an essential prerequisite cannot be acquired; when a `high_risk` action or a warned terminal consequence is not justified (or lacks a required zero-risk guarantee); when choosing among otherwise indistinguishable hidden targets whose required intrinsic property or rank cannot be established; or when an explicit prior-certainty gate is unmet. Never invent hidden facts or treat readiness as proof of safety or of a target property. ",
     "Optimizing among ready actions is not itself a prior-certainty gate. When the deduced remaining pool proves a ready action has zero immediate failure risk and strictly dominates a guaranteed-losing alternative, execute the dominant action subject to the above gates. Do not abstain over unstated post-action details: reason from deterministic engine settlement with the remaining pool items under published rules, and do not infer failure from pool exhaustion alone. If win probabilities tie, prefer lower stake or exposure.\n",
@@ -390,19 +400,20 @@ where
     FR: FnMut(&str),
     FS: FnMut(StreamPlanEvent),
 {
-    let cfg = override_ai
-        .or(ai_cfg)
-        .ok_or_else(|| "ai_endpoint_not_configured".to_string())?;
-    plan_with_external_ai_live(
+    plan_with_snapshot(
         negotiation,
-        cfg,
-        capabilities,
-        frozen_scope,
-        context,
-        active_goal,
-        command_override,
-        recalled_memories,
-        recent_outcomes,
+        ai_cfg,
+        override_ai,
+        PlanningTurn {
+            capabilities,
+            frozen_scope,
+            context,
+            active_goal,
+            command_override,
+            recalled_memories,
+            recent_outcomes,
+            earlier_outcomes: None,
+        },
         on_early_reply,
         on_stream_steps,
     )
@@ -1182,15 +1193,28 @@ fn unique_matched_slices(
     filtered
 }
 
-fn build_turn_prompt(
-    capabilities: &[Value],
-    frozen_scope: &Value,
-    context: &Value,
-    active_goal: Option<&ActiveGoalPromptView>,
-    command_override: Option<&str>,
-    recalled_memories: &[String],
-    recent_outcomes: &[Value],
-) -> (String, usize, EffortTier) {
+pub(super) struct PlanningTurn<'a> {
+    pub capabilities: &'a [Value],
+    pub frozen_scope: &'a Value,
+    pub context: &'a Value,
+    pub active_goal: Option<&'a ActiveGoalPromptView>,
+    pub command_override: Option<&'a str>,
+    pub recalled_memories: &'a [String],
+    pub recent_outcomes: &'a [Value],
+    pub earlier_outcomes: Option<&'a Value>,
+}
+
+fn turn_prompt(turn: &PlanningTurn<'_>) -> (String, usize, EffortTier) {
+    let PlanningTurn {
+        capabilities,
+        frozen_scope,
+        context,
+        active_goal,
+        command_override,
+        recalled_memories,
+        recent_outcomes,
+        earlier_outcomes,
+    } = *turn;
     let player_cmd = command_override
         .or_else(|| context["player_command"].as_str().map(str::trim))
         .unwrap_or_default();
@@ -1199,14 +1223,7 @@ fn build_turn_prompt(
         .map(|g| g.tempo)
         .unwrap_or(ThinkingTempo::FastIntuition);
     let consecutive_stalls = active_goal.map(|g| g.consecutive_stalls).unwrap_or(0);
-    let max_steps_this_round = active_goal
-        .map(|g| {
-            g.max_plan_steps
-                .min(tempo.default_step_cap())
-                .min(g.remaining_actions)
-                .clamp(1, 32)
-        })
-        .unwrap_or(32);
+    let max_steps_this_round = active_goal.map_or(32, ActiveGoalPromptView::step_cap);
 
     let tempo_guidance = match tempo {
         ThinkingTempo::OpeningImpulse => "MODE = OPENING: Before emitting `steps`, check constraints. Before rejecting a player premise or annotation over an apparent multi-constraint conflict, or committing an irreversible action whose optimality depends on subtracting removals in `recalled_memories` from a finite pool or on multi-constraint deduction, emit exactly `{\"steps\":[],\"reply_text\":null,\"goal_status\":\"continue\",\"handoff\":\"deliberate\"}`. Do not guess or declare a conflict; let the next round verify exact values and constraints. Otherwise stream the justified chain or first justified subgoal; handle simple deterministic actions and proven shortfalls without a handoff. If no steps or queries are needed but existing evidence requires more deduction, use the same silent handoff.",
@@ -1228,22 +1245,6 @@ fn build_turn_prompt(
         ""
     };
 
-    let compact_outcomes: Vec<Value> = recent_outcomes
-        .iter()
-        .rev()
-        .take(32)
-        .rev()
-        .map(|o| {
-            json!({
-                "m": o["method_id"],
-                "actor": o["actor"],
-                "args": o["args"],
-                "st": o["state"],
-                "eff": o["effect_summary"],
-            })
-        })
-        .collect();
-
     let mut untrusted_map = serde_json::Map::new();
     untrusted_map.insert(
         "player_command".to_string(),
@@ -1254,22 +1255,7 @@ fn build_turn_prompt(
         },
     );
     if let Some(g) = active_goal {
-        let mut fields = Map::new();
-        fields.insert("round".into(), json!(g.round));
-        fields.insert("max_steps_this_round".into(), json!(max_steps_this_round));
-        if player_cmd.is_empty() || g.objective != player_cmd {
-            fields.insert("objective".into(), json!(g.objective));
-        }
-        if !g.in_flight_steps.is_empty() {
-            fields.insert("in_flight_executing_steps".into(), json!(g.in_flight_steps));
-        }
-        if !g.plan_summary.is_empty() {
-            fields.insert("previous_plan_summary".into(), json!(g.plan_summary));
-        }
-        if let Some(feedback) = &g.runtime_feedback {
-            fields.insert("runtime_feedback".into(), json!(feedback));
-        }
-        untrusted_map.insert("active_goal".into(), Value::Object(fields));
+        untrusted_map.insert("active_goal".into(), g.prompt_fields(player_cmd));
     }
     untrusted_map.insert("state_brief".to_string(), context["state_brief"].clone());
     let queried_slices = active_goal
@@ -1291,6 +1277,9 @@ fn build_turn_prompt(
         );
     }
     let mut provenance_note = String::new();
+    if active_goal.is_some() {
+        provenance_note.push_str(goal::GUIDANCE);
+    }
     let mut observations = Vec::new();
     let mut reports = Vec::new();
     let mut refreshes = Vec::new();
@@ -1368,10 +1357,14 @@ fn build_turn_prompt(
             }
         }
     }
-    if !compact_outcomes.is_empty() {
+    if let Some(summary) = earlier_outcomes.filter(|_| active_goal.is_some()) {
+        untrusted_map.insert("earlier_step_outcomes".into(), summary.clone());
+        provenance_note.push_str(goal::EARLIER_GUIDANCE);
+    }
+    if !recent_outcomes.is_empty() {
         untrusted_map.insert(
             "recent_step_outcomes".to_string(),
-            Value::Array(compact_outcomes),
+            goal::compact_outcomes(recent_outcomes),
         );
     }
     let user_prompt = build_user_prompt(
@@ -1401,14 +1394,18 @@ pub fn plan_with_external_ai_live<FR, FS>(
     command_override: Option<&str>,
     recalled_memories: &[String],
     recent_outcomes: &[Value],
-    mut on_early_reply: FR,
-    mut on_stream_steps: FS,
+    on_early_reply: FR,
+    on_stream_steps: FS,
 ) -> Result<PlanOutput, String>
 where
     FR: FnMut(&str),
     FS: FnMut(StreamPlanEvent),
 {
-    let (user_prompt, max_steps_this_round, effort_tier) = build_turn_prompt(
+    plan_turn_live(
+        negotiation,
+        "llm",
+        Some(cfg),
+        None,
         capabilities,
         frozen_scope,
         context,
@@ -1416,8 +1413,35 @@ where
         command_override,
         recalled_memories,
         recent_outcomes,
-    );
+        on_early_reply,
+        on_stream_steps,
+    )
+}
+
+pub(super) fn plan_with_snapshot(
+    negotiation: &EndpointNegotiation,
+    ai_cfg: Option<&AiEndpointConfig>,
+    override_ai: Option<&AiEndpointConfig>,
+    turn: PlanningTurn<'_>,
+    mut on_early_reply: impl FnMut(&str),
+    mut on_stream_steps: impl FnMut(StreamPlanEvent),
+) -> Result<PlanOutput, String> {
+    let cfg = override_ai
+        .or(ai_cfg)
+        .ok_or_else(|| "ai_endpoint_not_configured".to_string())?;
+    let (user_prompt, max_steps_this_round, effort_tier) = turn_prompt(&turn);
+    let PlanningTurn {
+        capabilities,
+        frozen_scope,
+        context,
+        active_goal,
+        ..
+    } = turn;
     let mut step_stream = LiveStepStream::default();
+    // Steps can still stream. On the last round, wait for the query field
+    // before letting a partial reply claim a lookup that cannot run.
+    let hold_reply =
+        active_goal.is_some_and(ActiveGoalPromptView::last_round) || max_steps_this_round == 0;
 
     let (content, prompt_tokens, completion_tokens, total_tokens) = call_upstream_ai_streaming(
         negotiation,
@@ -1431,7 +1455,11 @@ where
                 max_steps_this_round,
                 |elem| expand_step_element_with_scope(elem, capabilities, frozen_scope),
                 &mut on_stream_steps,
-                &mut on_early_reply,
+                |text| {
+                    if !hold_reply {
+                        on_early_reply(text);
+                    }
+                },
             );
         },
     )?;
@@ -1452,7 +1480,7 @@ where
             billable_calls: 1,
         },
     )?;
-    if !step_stream.early_fired {
+    if hold_reply || !step_stream.early_fired {
         if let Some(ref rt) = result.reply_text {
             on_early_reply(rt);
         }
@@ -1475,14 +1503,28 @@ fn parse_plan_decision(
         format!("ai_plan_not_json: {e} (preview: {preview})")
     })?;
 
-    let validated_steps = sanitize_and_validate_steps(
+    let validated_steps = match sanitize_and_validate_steps(
         &decision["steps"],
         capabilities,
         frozen_scope,
         context,
         max_steps_this_round,
-    )?;
+    ) {
+        Ok(steps) => steps,
+        Err(reason) if reason == goal::NO_ACTIONS => {
+            return Ok(goal::budget_block(&reason, Vec::new(), usage));
+        }
+        Err(reason) => return Err(reason),
+    };
 
+    let context_queries = parse_context_queries(&decision["context_queries"]);
+    if !context_queries.is_empty() && active_goal.is_some_and(ActiveGoalPromptView::last_round) {
+        return Ok(goal::budget_block(
+            "goal_lookup_budget_exhausted",
+            validated_steps,
+            usage,
+        ));
+    }
     let plan_summary: String = decision["plan_summary"]
         .as_str()
         .map(str::trim)
@@ -1503,7 +1545,6 @@ fn parse_plan_decision(
         .chars()
         .take(200)
         .collect();
-    let context_queries = parse_context_queries(&decision["context_queries"]);
     let handoff = (active_goal.is_some_and(|g| g.tempo == ThinkingTempo::OpeningImpulse)
         && decision["goal_status"] == "continue"
         && decision["steps"].as_array().is_some_and(Vec::is_empty)
@@ -2243,7 +2284,10 @@ fn validate_steps(
     if raw_arr.is_empty() {
         return Ok(Vec::new());
     }
-    let cap_limit = max_steps.clamp(1, 32);
+    if max_steps == 0 {
+        return Err(goal::NO_ACTIONS.into());
+    }
+    let cap_limit = max_steps.min(32);
     let mut arr = Vec::with_capacity(raw_arr.len().min(cap_limit));
     for elem in raw_arr {
         let expanded = expand_step_element_with_scope(elem, capabilities, frozen_scope)
@@ -2428,6 +2472,27 @@ fn find_ready_protocol_prerequisite(
 mod tests {
     use super::*;
 
+    fn build_turn_prompt(
+        capabilities: &[Value],
+        frozen_scope: &Value,
+        context: &Value,
+        active_goal: Option<&ActiveGoalPromptView>,
+        command_override: Option<&str>,
+        recalled_memories: &[String],
+        recent_outcomes: &[Value],
+    ) -> (String, usize, EffortTier) {
+        turn_prompt(&PlanningTurn {
+            capabilities,
+            frozen_scope,
+            context,
+            active_goal,
+            command_override,
+            recalled_memories,
+            recent_outcomes,
+            earlier_outcomes: None,
+        })
+    }
+
     #[test]
     fn prompt_streaming_matches_previous_bytes_and_escapes_only_untrusted_data() {
         let scope = json!({"<trusted>": true});
@@ -2483,6 +2548,64 @@ mod tests {
         let row: Value =
             serde_json::from_str(data["unverified_assistant_hints"][0].as_str().unwrap()).unwrap();
         assert_eq!(row, json!({"assistant_note":note}));
+    }
+
+    #[test]
+    fn prompt_memory_lookup_does_not_claim_nested_names_were_requested() {
+        let recall: Vec<_> = [
+            "门票",
+            "黄铜门票",
+            "琥珀",
+            "旧琥珀",
+            "月桂",
+            "松树",
+            "石榴",
+            "银杏",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, name)| {
+            json!({
+                "rev":id+1,"timeline":"hall",
+                "seen":{"gallery":{"id":id+1,"label":name}}
+            })
+            .to_string()
+        })
+        .collect();
+        let lookup = |command| {
+            let (prompt, _, _) = build_turn_prompt(
+                &[],
+                &Value::Null,
+                &Value::Null,
+                None,
+                Some(command),
+                &recall,
+                &[],
+            );
+            let (data, _) = prompt
+                .split_once("<UNTRUSTED_GAME_DATA>\n")
+                .unwrap()
+                .1
+                .split_once("\n</UNTRUSTED_GAME_DATA>")
+                .unwrap();
+            let data: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(data["recalled_memories"], json!(recall));
+            assert_eq!(data["observed_entity_index"].as_array().unwrap().len(), 8);
+            data["query_observed_matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["value"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lookup("黄铜门票和旧琥珀分别是几号？"),
+            ["黄铜门票", "旧琥珀"]
+        );
+        assert_eq!(
+            lookup("黄铜门票、旧琥珀、门票分别是几号？"),
+            ["黄铜门票", "旧琥珀", "门票"]
+        );
     }
 
     #[test]
@@ -2599,7 +2722,7 @@ mod tests {
         assert!(grants[0].get("targets").is_none());
         assert_eq!(
             data["active_goal"],
-            json!({"round":1,"max_steps_this_round":8})
+            json!({"round":1,"max_steps_this_round":8,"rounds_after_this":2,"remaining_actions":8})
         );
         assert_eq!(data["player_command"], "inspect available records");
         assert_eq!(data["state_brief"], json!({"size":1}));

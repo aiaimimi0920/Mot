@@ -57,6 +57,7 @@ type UsageMetrics struct {
 }
 
 type InvokeResult struct {
+	Replayed          bool                `json:"-"`
 	ProviderSessionID string              `json:"provider_session_id"`
 	G2ASessionID      string              `json:"g2a_session_id"`
 	GoalID            string              `json:"goal_id,omitempty"`
@@ -104,6 +105,7 @@ type StandardizedSlotSummary struct {
 }
 
 type SlotBinding struct {
+	ProactiveEnabled  bool   `json:"proactive_enabled"`
 	SlotID            string `json:"slot_id"`
 	TenantID          string `json:"tenant_id"`
 	UserID            string `json:"user_id,omitempty"`
@@ -120,10 +122,16 @@ type SlotBinding struct {
 	PlannerMode       string `json:"planner_mode"`
 	State             string `json:"state"`
 	LastMeteredSeq    uint64 `json:"last_metered_seq"`
-	CreatedMs         int64  `json:"created_ms"`
+	MeteringError     string `json:"metering_error,omitempty"`
+	requestedPlanner  string
+	validatedThrough  uint64
+	reconcileThrough  uint64
+	CreatedMs         int64 `json:"created_ms"`
 }
 
 type AttachRequest struct {
+	AllowProactive    bool
+	OnlyIfMissing     bool
 	SlotID            string
 	TenantID          string
 	UserID            string
@@ -138,15 +146,6 @@ type AttachRequest struct {
 	PlannerMode       string
 }
 
-type activeTunnel struct {
-	key       string
-	baseURL   string
-	hubID     string
-	cancel    context.CancelFunc
-	readyOnce sync.Once
-	readyCh   chan struct{}
-}
-
 type Manager struct {
 	engine       *hub.Engine
 	coreHandler  http.Handler
@@ -154,8 +153,10 @@ type Manager struct {
 	activityWake hub.WakeBroadcaster
 
 	mu       sync.Mutex
-	tunnels  map[string]*activeTunnel
+	tunnels  map[tunnelKey]*activeTunnel
 	bindings map[string]*SlotBinding // slot_id -> binding
+	changes  map[string]*slotChange
+	closed   bool
 }
 
 func NewManager(engine *hub.Engine, coreHandler http.Handler) *Manager {
@@ -174,13 +175,15 @@ func NewManager(engine *hub.Engine, coreHandler http.Handler) *Manager {
 			Transport:     tr,
 			CheckRedirect: transportpolicy.RejectRedirect,
 		},
-		tunnels:  make(map[string]*activeTunnel),
+		tunnels:  make(map[tunnelKey]*activeTunnel),
 		bindings: make(map[string]*SlotBinding),
+		changes:  make(map[string]*slotChange),
 	}
 }
 
 func (m *Manager) Close() {
 	m.mu.Lock()
+	m.closed = true
 	bindings := make([]*SlotBinding, 0, len(m.bindings))
 	for _, b := range m.bindings {
 		bindings = append(bindings, b)
@@ -190,7 +193,7 @@ func (m *Manager) Close() {
 		tunnels = append(tunnels, t)
 	}
 	m.bindings = make(map[string]*SlotBinding)
-	m.tunnels = make(map[string]*activeTunnel)
+	m.tunnels = make(map[tunnelKey]*activeTunnel)
 	m.mu.Unlock()
 
 	for _, b := range bindings {
@@ -424,44 +427,8 @@ func PreApproveFullSlotScope(engine *hub.Engine, slotID, coreID string) error {
 	return nil
 }
 
-func (m *Manager) ensureTunnel(baseURL, relayToken, hubID string, allowInsecure bool) (*activeTunnel, error) {
-	clean, err := validateProviderURL(baseURL, relayToken, allowInsecure)
-	if err != nil {
-		return nil, err
-	}
-	key := clean + "|" + hubID
-	m.mu.Lock()
-	if existing, ok := m.tunnels[key]; ok {
-		m.mu.Unlock()
-		select {
-		case <-existing.readyCh:
-			return existing, nil
-		case <-time.After(3 * time.Second):
-			return nil, fmt.Errorf("provider relay tunnel timed out connecting to %s", clean)
-		}
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t := &activeTunnel{
-		key:     key,
-		baseURL: clean,
-		hubID:   hubID,
-		cancel:  cancel,
-		readyCh: make(chan struct{}),
-	}
-	m.tunnels[key] = t
-	m.mu.Unlock()
-
-	go m.runBidirectionalTunnel(ctx, t, relayToken)
-
-	select {
-	case <-t.readyCh:
-		return t, nil
-	case <-time.After(4 * time.Second):
-		return nil, fmt.Errorf("failed establishing bidirectional relay tunnel to %s", clean)
-	}
-}
-
-func (m *Manager) runBidirectionalTunnel(ctx context.Context, t *activeTunnel, relayToken string) {
+func (m *Manager) runBidirectionalTunnel(t *activeTunnel) {
+	ctx, relayToken := t.ctx, t.token
 	streamClient := &http.Client{
 		Transport: &http.Transport{
 			Proxy:                 nil,
@@ -631,7 +598,7 @@ func (m *Manager) runBidirectionalTunnel(ctx context.Context, t *activeTunnel, r
 			}
 		}
 		if resp.StatusCode == http.StatusOK && isRelayEventStream(resp.Header.Get("Content-Type")) {
-			t.readyOnce.Do(func() { close(t.readyCh) })
+			m.setStreaming(t, true)
 			_ = scanDownlink(resp.Body, func(frame string) bool {
 				select {
 				case sem <- struct{}{}:
@@ -644,6 +611,10 @@ func (m *Manager) runBidirectionalTunnel(ctx context.Context, t *activeTunnel, r
 				}()
 				return true
 			})
+			m.setStreaming(t, false)
+		} else if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && m.rejectUnbound(t) {
+			_ = resp.Body.Close()
+			return
 		}
 		// A rejected streaming response may never end; close it without blocking on drain.
 		_ = resp.Body.Close()
@@ -717,16 +688,44 @@ func (m *Manager) AttachSlot(req AttachRequest) (*SlotBinding, error) {
 		tenantID = "default"
 	}
 
-	// Disconnect existing binding on this slot if any
-	_ = m.DetachSlot(req.SlotID)
+	providerID := req.ProviderID
+	if providerID == "" {
+		providerID = coreID
+	}
+	unlock := m.lockSlot(req.SlotID)
+	defer unlock()
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return nil, fmt.Errorf("provider bridge closed")
+	}
+	if b, exists := m.GetBinding(req.SlotID); exists {
+		if b.UserID != req.UserID || b.TenantID != tenantID {
+			return nil, ErrSlotOwner
+		}
+		same := (req.UserID == "" || b.ProactiveEnabled == req.AllowProactive) &&
+			b.ProviderID == providerID && b.ProviderURL == cleanURL &&
+			b.ProviderAPIKey == req.ProviderAPIKey && b.RelayToken == relayToken &&
+			b.AllowInsecureHTTP == req.AllowInsecureHTTP && b.HubID == hubID &&
+			b.CoreID == coreID && b.CoreToken == coreToken && b.requestedPlanner == req.PlannerMode
+		if (req.OnlyIfMissing || same) && m.HasLiveBinding(req.SlotID) {
+			return b, nil
+		}
+		if err := m.detachLocked(req.SlotID, req.UserID); err != nil {
+			return nil, err
+		}
+	}
 
 	if err := PreApproveFullSlotScope(m.engine, req.SlotID, coreID); err != nil {
 		return nil, err
 	}
 
-	if _, err := m.ensureTunnel(cleanURL, relayToken, hubID, req.AllowInsecureHTTP); err != nil {
+	tunnel, err := m.ensureTunnel(cleanURL, relayToken, hubID, req.AllowInsecureHTTP)
+	if err != nil {
 		return nil, err
 	}
+	defer m.releaseOpening(tunnel)
 
 	payload := map[string]any{
 		"slot_id":      req.SlotID,
@@ -744,6 +743,9 @@ func (m *Manager) AttachSlot(req AttachRequest) (*SlotBinding, error) {
 	if req.PlannerMode == "" {
 		delete(payload, "planner_mode")
 	}
+	if req.UserID != "" {
+		payload["allow_proactive"] = req.AllowProactive
+	}
 	bodyBytes, _ := json.Marshal(payload)
 	hReq, err := http.NewRequest(http.MethodPost, cleanURL+"/mot/v1/sessions", bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -758,7 +760,7 @@ func (m *Manager) AttachSlot(req AttachRequest) (*SlotBinding, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
 	var parsed struct {
 		OK      bool   `json:"ok"`
 		Error   string `json:"error"`
@@ -767,10 +769,14 @@ func (m *Manager) AttachSlot(req AttachRequest) (*SlotBinding, error) {
 			G2ASessionID      string `json:"g2a_session_id"`
 			PlannerMode       string `json:"planner_mode"`
 			State             string `json:"state"`
-			LatestActivitySeq uint64 `json:"latest_activity_seq"`
+			ProactiveEnabled  *bool  `json:"proactive_enabled"`
+			TenantID          string `json:"tenant_id"`
+			SlotID            string `json:"slot_id"`
 		} `json:"session"`
 	}
-	_ = json.Unmarshal(raw, &parsed)
+	if readErr != nil || len(raw) > 1<<20 || json.Unmarshal(raw, &parsed) != nil {
+		return nil, fmt.Errorf("invalid provider open_session response")
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !parsed.OK {
 		errMsg := parsed.Error
 		if errMsg == "" {
@@ -779,9 +785,9 @@ func (m *Manager) AttachSlot(req AttachRequest) (*SlotBinding, error) {
 		return nil, fmt.Errorf("provider open_session failed: %s", errMsg)
 	}
 
-	providerID := req.ProviderID
-	if providerID == "" {
-		providerID = coreID
+	if parsed.Session.ProviderSessionID == "" || parsed.Session.G2ASessionID == "" ||
+		parsed.Session.TenantID != tenantID || parsed.Session.SlotID != req.SlotID {
+		return nil, fmt.Errorf("provider open_session identity mismatch")
 	}
 	binding := &SlotBinding{
 		SlotID:            req.SlotID,
@@ -798,15 +804,31 @@ func (m *Manager) AttachSlot(req AttachRequest) (*SlotBinding, error) {
 		ProviderSessionID: parsed.Session.ProviderSessionID,
 		G2ASessionID:      parsed.Session.G2ASessionID,
 		PlannerMode:       parsed.Session.PlannerMode,
+		requestedPlanner:  req.PlannerMode,
+		ProactiveEnabled:  parsed.Session.ProactiveEnabled != nil && *parsed.Session.ProactiveEnabled,
 		State:             parsed.Session.State,
-		LastMeteredSeq:    parsed.Session.LatestActivitySeq,
-		CreatedMs:         time.Now().UnixMilli(),
+		// Opening a session is not an acknowledgement of its first activity.
+		// A game event can arrive before the open response is serialized.
+		CreatedMs: time.Now().UnixMilli(),
+	}
+	if req.UserID != "" && (parsed.Session.ProactiveEnabled == nil || binding.ProactiveEnabled != req.AllowProactive) {
+		if err := m.deleteProviderSession(binding); err != nil {
+			return nil, fmt.Errorf("unconfirmed proactive policy, close failed: %w", err)
+		}
+		return nil, fmt.Errorf("provider did not confirm the requested proactive policy")
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		if err := m.deleteProviderSession(binding); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("provider bridge closed during attach")
+	}
 	m.bindings[req.SlotID] = binding
-	m.mu.Unlock()
 	cp := *binding
+	m.mu.Unlock()
 	return &cp, nil
 }
 
@@ -856,19 +878,6 @@ func (m *Manager) HasLiveBinding(slotID string) bool {
 	return alive
 }
 
-func (m *Manager) DetachSlot(slotID string) error {
-	m.mu.Lock()
-	b, ok := m.bindings[slotID]
-	if ok {
-		delete(m.bindings, slotID)
-	}
-	m.mu.Unlock()
-	if !ok {
-		return nil
-	}
-	return m.deleteProviderSession(b)
-}
-
 func (m *Manager) deleteProviderSession(b *SlotBinding) error {
 	req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/mot/v1/sessions/%s", b.ProviderURL, url.PathEscape(b.ProviderSessionID)), nil)
 	if err != nil {
@@ -883,74 +892,30 @@ func (m *Manager) deleteProviderSession(b *SlotBinding) error {
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusNotFound && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		return fmt.Errorf("delete provider session HTTP %d", resp.StatusCode)
+	}
 	return nil
 }
 
 func (m *Manager) InvokeSlot(slotID, command, trigger string) (InvokeResult, error) {
-	var zero InvokeResult
-	m.mu.Lock()
-	b, ok := m.bindings[slotID]
-	var cp SlotBinding
-	if ok {
-		cp = *b
-	}
-	m.mu.Unlock()
+	b, ok := m.GetBinding(slotID)
 	if !ok {
-		return zero, fmt.Errorf("slot %s is not attached to any companion provider", slotID)
+		return InvokeResult{}, fmt.Errorf("slot %s is not attached to any companion provider", slotID)
 	}
-
-	payload := map[string]any{}
-	if strings.TrimSpace(command) != "" {
-		payload["command"] = strings.TrimSpace(command)
-	}
-	if strings.TrimSpace(trigger) != "" {
-		payload["trigger"] = strings.TrimSpace(trigger)
-	}
-	bodyBytes, _ := json.Marshal(payload)
-	invokeURL := fmt.Sprintf("%s/mot/v1/sessions/%s/invoke", cp.ProviderURL, url.PathEscape(cp.ProviderSessionID))
-	req, err := http.NewRequest(http.MethodPost, invokeURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return zero, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if strings.TrimSpace(cp.ProviderAPIKey) != "" {
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cp.ProviderAPIKey))
-	}
-	resp, err := m.httpClient.Do(req)
-	if err != nil {
-		return zero, err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	var parsed struct {
-		OK     bool         `json:"ok"`
-		Error  string       `json:"error"`
-		Result InvokeResult `json:"result"`
-	}
-	_ = json.Unmarshal(raw, &parsed)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !parsed.OK {
-		errMsg := parsed.Error
-		if errMsg == "" {
-			errMsg = strings.TrimSpace(string(raw))
-		}
-		return zero, fmt.Errorf("provider invoke failed: %s", errMsg)
-	}
-
-	// The receipt is not a billing acknowledgement. Keep the ordered cursor so
-	// the meter can retry this activity and any still-unsettled earlier ones.
-	return parsed.Result, nil
+	return m.InvokeBoundSlot(*b, command, trigger)
 }
 
-func (m *Manager) SetSlotState(slotID, state string) error {
-	m.mu.Lock()
-	b, ok := m.bindings[slotID]
-	var cp SlotBinding
-	if ok {
-		cp = *b
+func (m *Manager) SetBoundState(expected SlotBinding, state string) error {
+	slotID := expected.SlotID
+	unlock := m.lockSlot(slotID)
+	defer unlock()
+	cp, ok := m.GetBinding(slotID)
+	if !ok || !cp.sameSession(expected) {
+		return fmt.Errorf("slot binding changed")
 	}
-	m.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("slot %s is not bound", slotID)
+	if state == "active" && cp.MeteringError != "" {
+		return ErrMeteringPending
 	}
 	rawBody, _ := json.Marshal(map[string]string{"state": state})
 	u := fmt.Sprintf("%s/mot/v1/sessions/%s/state", cp.ProviderURL, url.PathEscape(cp.ProviderSessionID))
@@ -970,11 +935,23 @@ func (m *Manager) SetSlotState(slotID, state string) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("set state HTTP %d", resp.StatusCode)
 	}
-	m.mu.Lock()
-	if live, exists := m.bindings[slotID]; exists && live.ProviderSessionID == cp.ProviderSessionID {
-		live.State = state
+	var response struct {
+		OK      bool        `json:"ok"`
+		Session SlotBinding `json:"session"`
 	}
-	m.mu.Unlock()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if err != nil || len(raw) > 1<<20 || json.Unmarshal(raw, &response) != nil || !response.OK ||
+		response.Session.ProviderSessionID != cp.ProviderSessionID || response.Session.G2ASessionID != cp.G2ASessionID ||
+		response.Session.State != state || response.Session.TenantID != cp.TenantID || response.Session.SlotID != slotID {
+		return fmt.Errorf("unverified provider state response")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	live := m.bindings[slotID]
+	if live == nil || !live.sameSession(expected) {
+		return fmt.Errorf("slot binding changed")
+	}
+	live.State = state
 	return nil
 }
 
@@ -1003,7 +980,7 @@ func (m *Manager) ReadNewActivities(slotID string) ([]ActivityRecord, *SlotBindi
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
 		m.mu.Lock()
-		if live, exists := m.bindings[slotID]; exists && live.ProviderSessionID == cp.ProviderSessionID {
+		if live := m.bindings[slotID]; live == b && live.MeteringError == "" {
 			delete(m.bindings, slotID)
 		}
 		m.mu.Unlock()
@@ -1014,51 +991,11 @@ func (m *Manager) ReadNewActivities(slotID string) ([]ActivityRecord, *SlotBindi
 	}
 	const maxActivityBody = 1 << 20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxActivityBody+1))
-	if err != nil || len(raw) > maxActivityBody {
-		return nil, &cp, fmt.Errorf("invalid activity response body")
+	if err != nil {
+		return nil, &cp, fmt.Errorf("read activity body: %w", err)
 	}
-	var parsed struct {
-		OK     bool `json:"ok"`
-		Result struct {
-			LatestSeq  uint64           `json:"latest_seq"`
-			Activities []ActivityRecord `json:"activities"`
-		} `json:"result"`
+	if len(raw) > maxActivityBody {
+		return m.acceptActivities(b, cp, nil)
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil || !parsed.OK {
-		return nil, &cp, fmt.Errorf("malformed activity payload")
-	}
-
-	sort.SliceStable(parsed.Result.Activities, func(i, j int) bool {
-		return parsed.Result.Activities[i].Seq < parsed.Result.Activities[j].Seq
-	})
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	live, exists := m.bindings[slotID]
-	if !exists || live.ProviderSessionID != cp.ProviderSessionID {
-		return nil, nil, nil
-	}
-	cp = *live
-	first := sort.Search(len(parsed.Result.Activities), func(i int) bool {
-		return parsed.Result.Activities[i].Seq > cp.LastMeteredSeq
-	})
-	return parsed.Result.Activities[first:], &cp, nil
-}
-
-func (m *Manager) AcknowledgeActivity(slotID, providerSessionID string, seq uint64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if live := m.bindings[slotID]; live != nil && live.ProviderSessionID == providerSessionID && seq > live.LastMeteredSeq {
-		live.LastMeteredSeq = seq
-	}
-}
-
-// DrainNewActivities is the display-only cursor used by mot-hub-cli.
-func (m *Manager) DrainNewActivities(slotID string) ([]ActivityRecord, *SlotBinding, error) {
-	activities, binding, err := m.ReadNewActivities(slotID)
-	if err == nil && binding != nil && len(activities) > 0 {
-		seq := activities[len(activities)-1].Seq
-		m.AcknowledgeActivity(slotID, binding.ProviderSessionID, seq)
-		binding.LastMeteredSeq = seq
-	}
-	return activities, binding, err
+	return m.acceptActivities(b, cp, raw)
 }

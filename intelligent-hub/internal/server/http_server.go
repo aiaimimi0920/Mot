@@ -105,6 +105,10 @@ func NewOriginHandler(engine *hub.Engine, auth AuthRegistry) http.Handler {
 				writeReplyError(w, env.RequestID, env.SessionID, model.NewError(model.ErrInvalidArguments, 400, err.Error()))
 				return
 			}
+			// Only the already-authenticated Origin envelope may rotate an action window.
+			if auth.OriginToken != "" {
+				ev.AuthenticatedRequestID = env.RequestID
+			}
 			if gErr := engine.HandleOriginPlayerEvent(ev); gErr != nil {
 				writeReplyError(w, env.RequestID, env.SessionID, gErr)
 				return

@@ -3,6 +3,7 @@ use std::net::TcpListener;
 
 fn context(rev: u64, phase: u64) -> Value {
     json!({
+        "slot_id": "s1",
         "epoch": 2, "rev": rev, "state_brief": {"phase": phase},
         "active_methods": [{"method_id": "#01", "actor": "companion", "readiness": "ready"}],
         "extensions_data": {"org.mot.companion.reaction.v1": {"significant_rev": rev}},
@@ -11,15 +12,20 @@ fn context(rev: u64, phase: u64) -> Value {
 
 #[test]
 fn confirmed_queue_stays_in_flight_and_blocks_proactive_planning_until_settlement() {
-    confirmed_queue_lifecycle(false);
+    confirmed_queue_lifecycle(false, true);
 }
 
 #[test]
 fn stopped_confirmation_releases_flight_without_accepting_late_receipt() {
-    confirmed_queue_lifecycle(true);
+    confirmed_queue_lifecycle(true, true);
 }
 
-fn confirmed_queue_lifecycle(stop: bool) {
+#[test]
+fn confirmed_queue_does_not_adopt_another_queues_context() {
+    confirmed_queue_lifecycle(false, false);
+}
+
+fn confirmed_queue_lifecycle(stop: bool, matching_id: bool) {
     let planner = TcpListener::bind("127.0.0.1:0").unwrap();
     planner.set_nonblocking(true).unwrap();
     let service = ProviderService::new(ProviderConfig {
@@ -146,6 +152,7 @@ fn confirmed_queue_lifecycle(stop: bool) {
                     "g2a_version": g2a_origin::G2A_WIRE_VERSION,
                     "acceptance": "accepted",
                     "result": {
+                        "queue_id": if matching_id { "confirmed-companion" } else { "other" },
                         "queue_state": "completed", "latest_context": context(9, 2),
                         "step_receipts": [{
                             "step_index": 0, "method_id": "#01", "actor": "companion",
@@ -162,7 +169,8 @@ fn confirmed_queue_lifecycle(stop: bool) {
         if session.active_goals_in_flight == 0 {
             assert!(session.active_goal_queue_id.is_none());
             assert!(session.confirmation_queue_id.is_none());
-            assert_eq!(session.context().unwrap()["rev"], if stop { 8 } else { 9 });
+            let expected_rev = if stop || !matching_id { 8 } else { 9 };
+            assert_eq!(session.context().unwrap()["rev"], expected_rev);
             assert!(session.activities.is_empty());
             assert_eq!(session.cumulative_usage.billable_calls, 0);
             break;

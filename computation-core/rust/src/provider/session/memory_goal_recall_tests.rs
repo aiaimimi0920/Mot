@@ -4,10 +4,18 @@ use std::sync::mpsc::Receiver;
 const RERANKED: &str = "封印线索 10";
 const OTHER_SCOPE: &str = "UNAUTHORIZED_SEAL_CLUE";
 
-fn reply_to(service: &ProviderService, receiver: &Receiver<String>, expected: &str, result: Value) {
+fn reply_to(
+    service: &ProviderService,
+    receiver: &Receiver<String>,
+    expected: &str,
+    mut result: Value,
+) {
     let wire = receiver.recv_timeout(Duration::from_secs(3)).unwrap();
     let request: Value = serde_json::from_str(&wire).unwrap();
     assert_eq!(request["body"]["operation"], expected);
+    if expected == "queue.submit" {
+        result["queue_id"] = request["body"]["payload"]["queue_id"].clone();
+    }
     service
         .relay
         .handle_uplink(

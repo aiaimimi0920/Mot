@@ -1,15 +1,11 @@
 package platform
 
 import (
-	"bytes"
-	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -21,14 +17,18 @@ import (
 )
 
 type Gateway struct {
-	engine         *hub.Engine
-	bridge         *providerbridge.Manager
-	store          *Store
-	originAddr     string
-	coreAddr       string
-	hubID          string
-	voiceDaemonURL string
-	voiceClient    *http.Client
+	engine          *hub.Engine
+	bridge          *providerbridge.Manager
+	store           *Store
+	originAddr      string
+	coreAddr        string
+	hubID           string
+	voiceDaemonURL  string
+	voiceAdminToken string
+	voiceClient     *http.Client
+	creditIssuer    creditIssuer
+	operatorID      string
+	providerMu      sync.Mutex
 
 	unbindMu        sync.Mutex
 	manuallyUnbound map[string]bool
@@ -43,13 +43,14 @@ func NewGateway(engine *hub.Engine, bridge *providerbridge.Manager, store *Store
 		voiceURL = "http://127.0.0.1:19450"
 	}
 	return &Gateway{
-		engine:         engine,
-		bridge:         bridge,
-		store:          store,
-		originAddr:     originAddr,
-		coreAddr:       coreAddr,
-		hubID:          hubID,
-		voiceDaemonURL: voiceURL,
+		engine:          engine,
+		bridge:          bridge,
+		store:           store,
+		originAddr:      originAddr,
+		coreAddr:        coreAddr,
+		hubID:           hubID,
+		voiceDaemonURL:  voiceURL,
+		voiceAdminToken: os.Getenv("MOT_VOICE_ADMIN_TOKEN"),
 		voiceClient: &http.Client{
 			Timeout: 10 * time.Second,
 			Transport: &http.Transport{
@@ -81,84 +82,6 @@ func (g *Gateway) setManuallyUnbound(slotID string, val bool) {
 	}
 }
 
-func (g *Gateway) StartMeteringWorker(stopCh <-chan struct{}) {
-	lifecycleWake, unsubLifecycle := g.engine.SubscribeLifecycleWake()
-	activityWake, unsubActivity := g.bridge.SubscribeActivityWake()
-	go func() {
-		defer unsubLifecycle()
-		defer unsubActivity()
-		ticker := time.NewTicker(1200 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopCh:
-				return
-			default:
-			}
-			g.runMeteringPass()
-			select {
-			case <-stopCh:
-				return
-			case <-lifecycleWake:
-			case <-activityWake:
-			case <-ticker.C:
-			}
-		}
-	}()
-}
-
-func (g *Gateway) runMeteringPass() {
-	// Auto-bind incoming online slots unless the active user explicitly unbound them.
-	if user, prov, ok := g.store.DefaultActiveUserAndProvider(); ok {
-		for _, sl := range providerbridge.InspectOnlineSlots(g.engine) {
-			if !sl.PlayerOnline || g.isManuallyUnbound(sl.SlotID) || g.bridge.HasLiveBinding(sl.SlotID) {
-				continue
-			}
-			_, _ = g.bridge.AttachSlot(providerbridge.AttachRequest{
-				SlotID:            sl.SlotID,
-				TenantID:          user.UserID,
-				UserID:            user.UserID,
-				ProviderID:        prov.ProviderID,
-				ProviderURL:       prov.BaseURL,
-				ProviderAPIKey:    prov.APIKey,
-				AllowInsecureHTTP: prov.AllowInsecureHTTP,
-				HubID:             g.hubID,
-				CoreID:            prov.ProviderID,
-				CoreToken:         prov.ProviderID,
-				PlannerMode:       prov.PlannerMode,
-			})
-		}
-	}
-
-	for _, b := range g.bridge.ListBindings() {
-		if b.UserID == "" {
-			continue
-		}
-		acts, liveB, err := g.bridge.ReadNewActivities(b.SlotID)
-		if err != nil || liveB == nil || len(acts) == 0 {
-			continue
-		}
-		for _, act := range acts {
-			_, _, exhausted, errCharge := g.store.ChargeUsage(
-				liveB.UserID,
-				liveB.ProviderID,
-				liveB.SlotID,
-				liveB.ProviderSessionID,
-				act.Seq,
-				act.Usage,
-				act.IntentSummary,
-			)
-			if errCharge != nil {
-				break // Preserve the cursor so the same activity is retried.
-			}
-			g.bridge.AcknowledgeActivity(liveB.SlotID, liveB.ProviderSessionID, act.Seq)
-			if exhausted {
-				_ = g.bridge.SetSlotState(liveB.SlotID, "suspended")
-			}
-		}
-	}
-}
-
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -170,7 +93,7 @@ func (g *Gateway) Handler() http.Handler {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		_, _ = w.Write([]byte(RenderPlatformHTML(g.originAddr, g.coreAddr)))
+		_, _ = w.Write([]byte(g.page()))
 	})
 
 	mux.HandleFunc("/api/v1/health", func(w http.ResponseWriter, r *http.Request) {
@@ -182,95 +105,9 @@ func (g *Gateway) Handler() http.Handler {
 		})
 	})
 
-	mux.HandleFunc("/api/v1/auth/register", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeErr(w, http.StatusMethodNotAllowed, "POST required")
-			return
-		}
-		var req struct {
-			Username    string `json:"username"`
-			Password    string `json:"password"`
-			DisplayName string `json:"display_name"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid JSON")
-			return
-		}
-		user, tok, err := g.store.Register(req.Username, req.Password, req.DisplayName)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": user, "token": tok})
-	})
+	g.authRoutes(mux)
 
-	mux.HandleFunc("/api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeErr(w, http.StatusMethodNotAllowed, "POST required")
-			return
-		}
-		var req struct {
-			Username string `json:"username"`
-			Password string `json:"password"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid JSON")
-			return
-		}
-		user, tok, err := g.store.Login(req.Username, req.Password)
-		if err != nil {
-			writeErr(w, http.StatusUnauthorized, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": user, "token": tok})
-	})
-
-	mux.HandleFunc("/api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
-		tok := extractBearer(r)
-		if tok != "" {
-			g.store.Logout(tok)
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
-
-	mux.HandleFunc("/api/v1/auth/me", func(w http.ResponseWriter, r *http.Request) {
-		user, ok := g.requireUser(w, r)
-		if !ok {
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": user})
-	})
-
-	mux.HandleFunc("/api/v1/billing/topup", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeErr(w, http.StatusMethodNotAllowed, "POST required")
-			return
-		}
-		user, ok := g.requireUser(w, r)
-		if !ok {
-			return
-		}
-		var req struct {
-			Amount int64  `json:"amount"`
-			Note   string `json:"note"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid JSON")
-			return
-		}
-		updated, entry, err := g.store.TopUp(user.UserID, req.Amount, req.Note)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		// Automatically resume any bindings suspended due to zero balance
-		for _, b := range g.bridge.ListBindings() {
-			if b.UserID == user.UserID && b.State == "suspended" && updated.CreditBalance > 0 {
-				_ = g.bridge.SetSlotState(b.SlotID, "active")
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": updated, "entry": entry})
-	})
+	mux.HandleFunc("/api/v1/billing/topup", g.redeemCredit)
 
 	mux.HandleFunc("/api/v1/billing/ledger", func(w http.ResponseWriter, r *http.Request) {
 		user, ok := g.requireUser(w, r)
@@ -286,13 +123,17 @@ func (g *Gateway) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("/api/v1/providers", func(w http.ResponseWriter, r *http.Request) {
-		_, ok := g.requireUser(w, r)
-		if !ok {
+		if r.Method == http.MethodGet {
+			if _, ok := g.requireUser(w, r); ok {
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "providers": g.store.ListProviders()})
+			}
 			return
 		}
+		if !g.startProviderChange(w, r) {
+			return
+		}
+		defer g.providerMu.Unlock()
 		switch r.Method {
-		case http.MethodGet:
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "providers": g.store.ListProviders()})
 		case http.MethodPost:
 			var req struct {
 				ProviderID         string `json:"provider_id"`
@@ -304,8 +145,7 @@ func (g *Gateway) Handler() http.Handler {
 				BaseCreditsPerCall *int64 `json:"base_credits_per_call"`
 				CreditsPer1KTokens *int64 `json:"credits_per_1k_tokens"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				writeErr(w, http.StatusBadRequest, "invalid JSON")
+			if !decodeObject(w, r, &req) {
 				return
 			}
 			info, probeErr := g.bridge.ProbeProvider(req.BaseURL, req.APIKey, req.AllowInsecureHTTP)
@@ -383,13 +223,16 @@ func (g *Gateway) Handler() http.Handler {
 			writeErr(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		if _, ok := g.requireUser(w, r); !ok {
+		if !g.startProviderChange(w, r) {
 			return
 		}
+		defer g.providerMu.Unlock()
 		var req struct {
 			ProviderID string `json:"provider_id"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !decodeObject(w, r, &req) {
+			return
+		}
 		prov, ok := g.store.GetProvider(req.ProviderID)
 		if !ok {
 			writeErr(w, http.StatusNotFound, "服务商不存在")
@@ -401,7 +244,11 @@ func (g *Gateway) Handler() http.Handler {
 			prov.AIConfigured = info.AIConfigured
 			prov.AIModel = info.AIModel
 		}
-		saved, _ := g.store.UpsertProvider(prov)
+		saved, saveErr := g.store.UpsertProvider(prov)
+		if saveErr != nil {
+			writeErr(w, http.StatusServiceUnavailable, "服务商探测状态未能保存")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":          err == nil,
 			"provider":    saved,
@@ -415,9 +262,10 @@ func (g *Gateway) Handler() http.Handler {
 			writeErr(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		if _, ok := g.requireUser(w, r); !ok {
+		if !g.startProviderChange(w, r) {
 			return
 		}
+		defer g.providerMu.Unlock()
 		var req struct {
 			ProviderID      string `json:"provider_id"`
 			BaseURL         string `json:"base_url"`
@@ -430,18 +278,17 @@ func (g *Gateway) Handler() http.Handler {
 			Verify          bool   `json:"verify"`
 			Clear           bool   `json:"clear"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid JSON")
+		if !decodeObject(w, r, &req) {
 			return
 		}
 		prov, ok := g.store.GetProvider(strings.TrimSpace(req.ProviderID))
 		if !ok {
-			list := g.store.ListProviders()
-			if len(list) == 0 {
-				writeErr(w, http.StatusNotFound, "服务商不存在")
-				return
-			}
-			prov = list[0]
+			writeErr(w, http.StatusNotFound, "服务商不存在")
+			return
+		}
+		if !req.Clear && strings.TrimSpace(req.BaseURL) == "" {
+			writeErr(w, http.StatusBadRequest, "需要明确的后置 AI 端点；清除配置请使用 clear")
+			return
 		}
 		payload := map[string]any{
 			"base_url":          req.BaseURL,
@@ -465,7 +312,11 @@ func (g *Gateway) Handler() http.Handler {
 		if info.PlannerMode != "" {
 			prov.PlannerMode = info.PlannerMode
 		}
-		saved, _ := g.store.UpsertProvider(prov)
+		saved, saveErr := g.store.UpsertProvider(prov)
+		if saveErr != nil {
+			writeErr(w, http.StatusServiceUnavailable, "服务商已应用配置，但平台状态未能保存，请重新探测")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":       true,
 			"provider": saved,
@@ -473,31 +324,7 @@ func (g *Gateway) Handler() http.Handler {
 		})
 	})
 
-	mux.HandleFunc("/api/v1/games/summary", func(w http.ResponseWriter, r *http.Request) {
-		user, ok := g.requireUser(w, r)
-		if !ok {
-			return
-		}
-		freshUser, _ := g.store.GetUser(user.UserID)
-		allBindings := g.bridge.ListBindings()
-		userBindings := make([]providerbridge.SlotBinding, 0)
-		for _, b := range allBindings {
-			if b.UserID == user.UserID || b.UserID == "" {
-				userBindings = append(userBindings, b)
-			}
-		}
-		dash := g.engine.SnapshotDashboardStatus()
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":          true,
-			"user":        freshUser,
-			"origin_addr": g.originAddr,
-			"core_addr":   g.coreAddr,
-			"slots":       providerbridge.InspectStandardizedSlots(g.engine),
-			"bindings":    userBindings,
-			"pending":     g.engine.Consent().SnapshotPending(),
-			"audit_log":   dash["audit_log"],
-		})
-	})
+	mux.HandleFunc("/api/v1/games/summary", g.gameSummary)
 
 	mux.HandleFunc("/api/v1/games/bind", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -509,9 +336,10 @@ func (g *Gateway) Handler() http.Handler {
 			return
 		}
 		var req struct {
-			SlotID      string `json:"slot_id"`
-			ProviderID  string `json:"provider_id"`
-			PlannerMode string `json:"planner_mode"`
+			SlotID         string `json:"slot_id"`
+			ProviderID     string `json:"provider_id"`
+			PlannerMode    string `json:"planner_mode"`
+			AllowProactive bool   `json:"allow_proactive"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
@@ -531,6 +359,7 @@ func (g *Gateway) Handler() http.Handler {
 			planner = prov.PlannerMode
 		}
 		binding, errAttach := g.bridge.AttachSlot(providerbridge.AttachRequest{
+			AllowProactive:    req.AllowProactive,
 			SlotID:            req.SlotID,
 			TenantID:          user.UserID,
 			UserID:            user.UserID,
@@ -544,6 +373,10 @@ func (g *Gateway) Handler() http.Handler {
 			PlannerMode:       planner,
 		})
 		if errAttach != nil {
+			if errors.Is(errAttach, providerbridge.ErrSlotOwner) {
+				writeErr(w, http.StatusForbidden, "该槽位不属于当前账户")
+				return
+			}
 			writeErr(w, http.StatusBadGateway, errAttach.Error())
 			return
 		}
@@ -556,215 +389,35 @@ func (g *Gateway) Handler() http.Handler {
 			writeErr(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		if _, ok := g.requireUser(w, r); !ok {
-			return
-		}
-		var req struct {
-			SlotID string `json:"slot_id"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		g.setManuallyUnbound(req.SlotID, true)
-		if err := g.bridge.DetachSlot(req.SlotID); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "slot_id": req.SlotID})
-	})
-
-	mux.HandleFunc("/api/v1/games/invoke", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeErr(w, http.StatusMethodNotAllowed, "POST required")
-			return
-		}
 		user, ok := g.requireUser(w, r)
 		if !ok {
 			return
 		}
 		var req struct {
-			SlotID  string `json:"slot_id"`
-			Command string `json:"command"`
+			SlotID string `json:"slot_id"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid JSON")
+		if json.NewDecoder(r.Body).Decode(&req) != nil || strings.TrimSpace(req.SlotID) == "" {
+			writeErr(w, http.StatusBadRequest, "slot_id required")
 			return
 		}
-		binding, exists := g.bridge.GetBinding(req.SlotID)
-		if !exists {
-			writeErr(w, http.StatusBadRequest, "该游戏槽位尚未绑定任何伴玩服务商")
+		if b, exists := g.bridge.GetBinding(req.SlotID); !exists || b.UserID != user.UserID {
+			writeErr(w, http.StatusForbidden, "该槽位不属于当前账户")
 			return
 		}
-		if _, _, errCheck := g.store.CheckBalanceForProvider(user.UserID, binding.ProviderID); errCheck != nil {
-			status := http.StatusBadRequest
-			if strings.HasPrefix(errCheck.Error(), "insufficient_credits") {
-				status = http.StatusPaymentRequired
-			}
-			writeErr(w, status, errCheck.Error())
+		if err := g.bridge.DetachOwnedSlot(req.SlotID, user.UserID); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if binding.State == "suspended" {
-			_ = g.bridge.SetSlotState(req.SlotID, "active")
-		}
-
-		res, errInv := g.bridge.InvokeSlot(req.SlotID, req.Command, "player_command")
-		if errInv != nil {
-			writeErr(w, http.StatusBadGateway, errInv.Error())
-			return
-		}
-
-		billEntry, updatedUser, exhausted, billErr := g.store.ChargeUsage(
-			user.UserID,
-			binding.ProviderID,
-			binding.SlotID,
-			res.ProviderSessionID,
-			res.ActivitySeq,
-			res.Usage,
-			res.IntentSummary,
-		)
-		if billErr != nil {
-			// Execution already happened. Return its receipt and do not invite re-invocation.
-			writeJSON(w, http.StatusOK, map[string]any{
-				"ok": true, "result": res, "billing_pending": true,
-				"billing_error": "计费尚未确认，请勿重复提交同一指令",
-			})
-			return
-		}
-		if exhausted {
-			_ = g.bridge.SetSlotState(req.SlotID, "suspended")
-		}
-
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"result":  res,
-			"billing": billEntry,
-			"user":    updatedUser,
-		})
+		g.setManuallyUnbound(req.SlotID, true)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "slot_id": req.SlotID})
 	})
 
-	mux.HandleFunc("/api/v1/games/decide-queue", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeErr(w, http.StatusMethodNotAllowed, "POST required")
-			return
-		}
-		if _, ok := g.requireUser(w, r); !ok {
-			return
-		}
-		var body struct {
-			SessionID   string `json:"session_id"`
-			QueueID     string `json:"queue_id"`
-			QueueDigest string `json:"queue_digest"`
-			Fingerprint string `json:"fingerprint"`
-			Approved    bool   `json:"approved"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid JSON")
-			return
-		}
-		if gErr := g.engine.OnTrustedConfirmationResult(body.SessionID, body.QueueID, body.QueueDigest, body.Fingerprint, body.Approved); gErr != nil {
-			writeErr(w, gErr.HTTPStatus, gErr.Message)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
+	mux.HandleFunc("/api/v1/games/invoke", g.invokeCommand)
 
-	mux.HandleFunc("/api/v1/voice/status", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := g.requireUser(w, r); !ok {
-			return
-		}
-		if r.Method != http.MethodGet {
-			writeErr(w, http.StatusMethodNotAllowed, "GET required")
-			return
-		}
-		g.proxyVoiceDaemon(r.Context(), w, http.MethodGet, "/voice/v1/status?since_seq=18446744073709551615", nil)
-	})
+	mux.HandleFunc("/api/v1/games/decide-queue", g.decideQueue)
 
-	mux.HandleFunc("/api/v1/voice/config", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := g.requireUser(w, r); !ok {
-			return
-		}
-		if r.Method == http.MethodGet {
-			g.proxyVoiceDaemon(r.Context(), w, http.MethodGet, "/voice/v1/config", nil)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeErr(w, http.StatusMethodNotAllowed, "GET or POST required")
-			return
-		}
-		if raw, ok := readVoiceRequestBody(w, r); ok {
-			g.proxyVoiceDaemon(r.Context(), w, http.MethodPost, "/voice/v1/config", raw)
-		}
-	})
-
-	mux.HandleFunc("/api/v1/voice/mode", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := g.requireUser(w, r); !ok {
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeErr(w, http.StatusMethodNotAllowed, "POST required")
-			return
-		}
-		if raw, ok := readVoiceRequestBody(w, r); ok {
-			g.proxyVoiceDaemon(r.Context(), w, http.MethodPost, "/voice/v1/mode", raw)
-		}
-	})
-
+	g.voiceRoutes(mux)
 	return mux
-}
-
-func readVoiceRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-	var tooLarge *http.MaxBytesError
-	switch {
-	case errors.As(err, &tooLarge):
-		writeErr(w, http.StatusRequestEntityTooLarge, "voice request too large")
-	case err != nil:
-		writeErr(w, http.StatusBadRequest, "failed reading request body")
-	case !json.Valid(raw) || !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")):
-		writeErr(w, http.StatusBadRequest, "voice request must be a JSON object")
-	default:
-		return raw, true
-	}
-	return nil, false
-}
-
-func (g *Gateway) proxyVoiceDaemon(ctx context.Context, w http.ResponseWriter, method, targetPath string, body []byte) {
-	base, err := url.Parse(g.voiceDaemonURL)
-	if err != nil || base.User != nil || !transportpolicy.IsLoopbackHost(base.Hostname()) ||
-		(base.Scheme != "http" && base.Scheme != "https") || base.Path != "" || base.RawQuery != "" ||
-		base.ForceQuery || base.Fragment != "" {
-		writeErr(w, http.StatusBadGateway, "invalid local voice daemon origin")
-		return
-	}
-	var reader io.Reader
-	if len(body) > 0 {
-		reader = bytes.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, g.voiceDaemonURL+targetPath, reader)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if len(body) > 0 {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := g.voiceClient.Do(req)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":           false,
-			"voice_online": false,
-			"error":        "本地语音引擎 mot-voiced (" + g.voiceDaemonURL + ") 未在线: " + err.Error(),
-		})
-		return
-	}
-	defer resp.Body.Close()
-	const maxVoiceResponse = 2 << 20
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxVoiceResponse+1))
-	if err != nil || len(raw) > maxVoiceResponse || !json.Valid(raw) {
-		writeErr(w, http.StatusBadGateway, "invalid voice daemon response")
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(raw)
 }
 
 func (g *Gateway) requireUser(w http.ResponseWriter, r *http.Request) (PublicUser, bool) {
@@ -793,6 +446,7 @@ func errString(err error) any {
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)

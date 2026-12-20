@@ -141,12 +141,45 @@ pub fn sanitize_for_speech(raw: &str) -> String {
 /// Splits a sanitized spoken reply into natural clauses so the first short clause can
 /// synthesize & play with minimal latency while subsequent clauses pipeline behind it.
 pub fn split_tts_clauses(raw: &str) -> Vec<String> {
-    let clean = sanitize_for_speech(raw);
+    split_sanitized_tts_clauses(&sanitize_for_speech(raw), false)
+}
+
+pub(crate) fn split_sanitized_tts_clauses(
+    clean: &str,
+    split_short_local_replies: bool,
+) -> Vec<String> {
     if clean.is_empty() {
         return Vec::new();
     }
-    if clean.len() <= 36 || clean.chars().take(37).count() <= 36 {
-        return vec![clean];
+    if clean.chars().nth(36).is_none() {
+        if !split_short_local_replies {
+            return vec![clean.to_owned()];
+        }
+        // Start a two-sentence Chinese reply at its first complete sentence.
+        // Don't create another playback stream for a tiny fragment or split
+        // on commas, abbreviations, decimals, or before a closing quote.
+        if let Some((index, ch)) = clean
+            .char_indices()
+            .find(|&(_, ch)| matches!(ch, '。' | '！' | '？'))
+        {
+            let (first, rest) = clean.split_at(index + ch.len_utf8());
+            let rest = rest.trim_start();
+            if first
+                .chars()
+                .filter(|ch| ch.is_alphanumeric())
+                .nth(3)
+                .is_some()
+                && rest.starts_with(char::is_alphanumeric)
+                && rest
+                    .chars()
+                    .filter(|ch| ch.is_alphanumeric())
+                    .nth(7)
+                    .is_some()
+            {
+                return vec![first.to_owned(), rest.to_owned()];
+            }
+        }
+        return vec![clean.to_owned()];
     }
 
     let mut clauses = Vec::new();
@@ -334,6 +367,25 @@ mod tests {
             split_tts_clauses(&raw),
             [format!("{first}。"), format!("{later}；嗯")]
         );
+    }
+
+    #[test]
+    fn medium_chinese_reply_starts_at_a_complete_sentence_without_short_fragments() {
+        let text = "我看到出口了。你先沿着右边的墙往前走。";
+        assert_eq!(
+            split_sanitized_tts_clauses(text, true),
+            ["我看到出口了。", "你先沿着右边的墙往前走。"]
+        );
+        assert_eq!(split_tts_clauses(text), [text]);
+        for text in [
+            "好的。你先沿着右边的墙往前走。",
+            "我看到出口了。快走。",
+            "我看到出口了，沿着右边的墙往前走。",
+            "他说看到出口了！”你先沿着右边的墙往前走。",
+            "Keep version 1.2.3 for now.",
+        ] {
+            assert_eq!(split_sanitized_tts_clauses(text, true), [text]);
+        }
     }
 
     #[test]

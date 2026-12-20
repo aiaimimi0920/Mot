@@ -6,16 +6,8 @@ set "PROJ_DIR=%PROJ_DIR:~0,-1%"
 if "%MOT_ORIGIN_URL%"=="" set "MOT_ORIGIN_URL=http://127.0.0.1:19210"
 
 if "%~1"=="--visual" (
-    if "%~2"=="" (
-        "%MIDOT_EXE%" --path "%PROJ_DIR%" --script "res://tests/run_memory_nl_regression.gd"
-    ) else (
-        "%MIDOT_EXE%" --path "%PROJ_DIR%" --script "res://tests/run_memory_nl_regression.gd" -- --cases=%~2
-    )
+    "%MIDOT_EXE%" --path "%PROJ_DIR%" --script "res://tests/run_memory_nl_regression.gd" -- %*
 ) else (
-    if "%~1"=="" (
-        "%MIDOT_EXE%" --headless --path "%PROJ_DIR%" --script "res://tests/run_memory_nl_regression.gd"
-    ) else (
-        "%MIDOT_EXE%" --headless --path "%PROJ_DIR%" --script "res://tests/run_memory_nl_regression.gd" -- --cases=%~1
-    )
+    "%MIDOT_EXE%" --headless --path "%PROJ_DIR%" --script "res://tests/run_memory_nl_regression.gd" -- %*
 )
 exit /b %ERRORLEVEL%

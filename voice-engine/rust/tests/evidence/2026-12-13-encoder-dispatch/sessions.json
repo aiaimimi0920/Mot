@@ -1,0 +1,83 @@
+{
+  "encoder.int8.onnx": [
+    {
+      "session_ms": 5090.769,
+      "cpu_ms": 4312.5,
+      "model_type": "zipformer2"
+    },
+    {
+      "session_ms": 3711.377,
+      "cpu_ms": 3687.5,
+      "model_type": "zipformer2"
+    },
+    {
+      "session_ms": 3708.479,
+      "cpu_ms": 3781.25,
+      "model_type": "zipformer2"
+    },
+    {
+      "session_ms": 3820.152,
+      "cpu_ms": 3781.25,
+      "model_type": "zipformer2"
+    },
+    {
+      "session_ms": 3781.253,
+      "cpu_ms": 3718.75,
+      "model_type": "zipformer2"
+    }
+  ],
+  "decoder.onnx": [
+    {
+      "session_ms": 40.412,
+      "cpu_ms": 31.25,
+      "model_type": ""
+    },
+    {
+      "session_ms": 23.148,
+      "cpu_ms": 15.625,
+      "model_type": ""
+    },
+    {
+      "session_ms": 27.405,
+      "cpu_ms": 15.625,
+      "model_type": ""
+    },
+    {
+      "session_ms": 28.474,
+      "cpu_ms": 46.875,
+      "model_type": ""
+    },
+    {
+      "session_ms": 25.928,
+      "cpu_ms": 46.875,
+      "model_type": ""
+    }
+  ],
+  "joiner.int8.onnx": [
+    {
+      "session_ms": 19.662,
+      "cpu_ms": 31.25,
+      "model_type": ""
+    },
+    {
+      "session_ms": 11.932,
+      "cpu_ms": 0.0,
+      "model_type": ""
+    },
+    {
+      "session_ms": 16.42,
+      "cpu_ms": 31.25,
+      "model_type": ""
+    },
+    {
+      "session_ms": 20.068,
+      "cpu_ms": 46.875,
+      "model_type": ""
+    },
+    {
+      "session_ms": 14.911,
+      "cpu_ms": 31.25,
+      "model_type": ""
+    }
+  ]
+}

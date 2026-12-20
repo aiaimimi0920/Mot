@@ -282,6 +282,14 @@ fn memory_local_cold_wire_advances_distinct_templates_before_failed_batch() {
     });
 }
 
+// Start at recall admission, not after the first HTTP response. Relative sleeps
+// after each accept compound the loopback polling and OS timer jitter across
+// batches. The real client deadline still applies to every request.
+fn wait_for_batch(arrival: &mut Instant, ms: u64) {
+    *arrival += Duration::from_millis(ms);
+    std::thread::sleep(arrival.saturating_duration_since(Instant::now()));
+}
+
 #[test]
 fn memory_local_timed_wire_commits_a_prefix_that_fits_the_deadline() {
     use crate::provider::memory_remote::{age_stratified, diverse_first};
@@ -298,14 +306,17 @@ fn memory_local_timed_wire_commits_a_prefix_that_fits_the_deadline() {
             cfg = cfg.with_fixed_local_batches();
         }
         let remote = MemoryRemote::new(cfg);
+        let attempt = remote.start("scope", &|| true).unwrap();
+        let start = Instant::now();
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let (stream, _) = accept_memory_json(&listener, "/api/embed", None);
                 respond(stream, json!({"embeddings":[[1,0]]}));
+                let mut arrival = start;
                 for i in 0..7 {
                     let (stream, data) = accept_memory_json(&listener, "/api/embed", None);
                     assert_eq!(data["input"].as_array().unwrap().len(), 12);
-                    std::thread::sleep(Duration::from_millis(if i < 5 { 135 } else { 355 }));
+                    wait_for_batch(&mut arrival, if i < 5 { 135 } else { 355 });
                     respond(stream, json!({"embeddings":vec![[0,1]; 12]}));
                 }
                 let (stream, data) = accept_memory_json(&listener, "/api/embed", None);
@@ -313,11 +324,11 @@ fn memory_local_timed_wire_commits_a_prefix_that_fits_the_deadline() {
                 assert_eq!(docs[0], target);
                 if fixed {
                     assert_eq!(docs.len(), 12);
-                    std::thread::sleep(Duration::from_millis(330));
+                    wait_for_batch(&mut arrival, 330);
                     drop(stream);
                 } else {
                     assert!(matches!(docs.len(), 4 | 6 | 8));
-                    std::thread::sleep(Duration::from_millis(130));
+                    wait_for_batch(&mut arrival, 130);
                     let rows: Vec<_> = docs
                         .iter()
                         .map(|d| if d == target { [1, 0] } else { [0, 1] })
@@ -327,7 +338,6 @@ fn memory_local_timed_wire_commits_a_prefix_that_fits_the_deadline() {
                     respond(stream, json!({"embeddings":[]}));
                 }
             });
-            let attempt = remote.start("scope", &|| true).unwrap();
             let ranked = attempt.vector_rank("What was the reading?", &records);
             if fixed {
                 assert_eq!(remote.local_cache_documents(), 84);
@@ -361,10 +371,13 @@ fn memory_local_frontier_wire_only_offers_one_separated_late_hit() {
             .with_local_embedding(&listener.local_addr().unwrap().to_string(), "fixture")
             .unwrap(),
     );
+    let attempt = remote.start("scope", &|| true).unwrap();
+    let start = Instant::now();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let (stream, _) = accept_memory_json(&listener, "/api/embed", None);
             respond(stream, json!({"embeddings":[[1,0]]}));
+            let mut arrival = start;
             for (batch, ms) in queue[..72].chunks(12).zip([150, 150, 150, 150, 270, 515]) {
                 let (stream, data) = accept_memory_json(&listener, "/api/embed", None);
                 assert_eq!(data["input"], json!(batch));
@@ -380,7 +393,7 @@ fn memory_local_frontier_wire_only_offers_one_separated_late_hit() {
                         }
                     })
                     .collect();
-                std::thread::sleep(Duration::from_millis(ms));
+                wait_for_batch(&mut arrival, ms);
                 respond(stream, json!({"embeddings":rows}));
             }
             let (stream, data) = accept_memory_json(&listener, "/api/embed", None);
@@ -391,7 +404,6 @@ fn memory_local_frontier_wire_only_offers_one_separated_late_hit() {
                 .collect();
             respond(stream, json!({"embeddings": rows}));
         });
-        let attempt = remote.start("scope", &|| true).unwrap();
         let mut captured = memory_recall::GoalRanks::default();
         let selected = memory_recall::select_ranked(
             records.clone(),

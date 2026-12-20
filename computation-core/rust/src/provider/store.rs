@@ -7,11 +7,14 @@ use std::path::Path;
 use std::sync::Mutex;
 
 mod memory_retention;
+mod settlement;
+pub(super) use settlement::DesktopBilling;
 
 pub(super) const MEMORY_HISTORY_LIMIT: usize = 384;
 
 pub struct ProviderStore {
     conn: Mutex<Connection>,
+    pub(super) billing: Option<DesktopBilling>,
 }
 
 impl ProviderStore {
@@ -61,6 +64,7 @@ impl ProviderStore {
         );
         Ok(Self {
             conn: Mutex::new(conn),
+            billing: None,
         })
     }
 
@@ -176,7 +180,10 @@ impl ProviderStore {
             ]))
             .map_err(|e| format!("insert_memory_failed: {e}"))?;
         let id = tx.last_insert_rowid();
-        memory_retention::prune(&tx, namespace).map_err(|e| format!("memory_prune_failed: {e}"))?;
+        if id > MEMORY_HISTORY_LIMIT as i64 {
+            memory_retention::prune(&tx, namespace)
+                .map_err(|e| format!("memory_prune_failed: {e}"))?;
+        }
         tx.commit()
             .map_err(|e| format!("memory_write_commit_failed: {e}"))?;
         Ok(Some(id))
@@ -248,11 +255,14 @@ impl ProviderStore {
         // timeline or an already-injected outcome must not consume a slot.
         let Ok(rows) = stmt.query_map(params![namespace, MEMORY_HISTORY_LIMIT as i64], |r| {
             let ep = r.get::<_, i64>(1)? as u64;
-            let tag = r.get::<_, String>(2)?;
-            if ep != 0
-                && ep != current_epoch
-                && (tag.is_empty() || !allowed_timelines.contains(&tag))
-            {
+            let tag = r.get_ref(2)?.as_str()?;
+            // Keep legacy untagged epoch-zero notes visible, but do not
+            // let a tagged observation escape its timeline just because
+            // the source context did not carry an epoch.
+            let visible = (ep == 0 && tag.is_empty())
+                || (ep != 0 && ep == current_epoch)
+                || (!tag.is_empty() && allowed_timelines.iter().any(|t| t == tag));
+            if !visible {
                 return Ok(None);
             }
             use rusqlite::types::ValueRef::Text;
@@ -262,15 +272,23 @@ impl ProviderStore {
             {
                 return Ok(None);
             }
-            let content: String = r.get(0)?;
+            let content = r.get_ref(0)?.as_str()?;
             Ok(Some(if matches!(kind, Text(b"episodic")) {
-                let mut note = json!({"assistant_note": content});
-                if !tag.is_empty() {
-                    note["timeline"] = json!(tag);
+                #[derive(serde::Serialize)]
+                struct AssistantNote<'a> {
+                    assistant_note: &'a str,
+                    #[serde(skip_serializing_if = "str::is_empty")]
+                    timeline: &'a str,
                 }
-                note.to_string()
+                serde_json::to_string(&AssistantNote {
+                    assistant_note: content,
+                    timeline: tag,
+                })
+                .expect("serializable assistant note")
+            } else if tag.is_empty() {
+                content.to_owned()
             } else {
-                with_timeline(content, &tag)
+                with_timeline(content, tag)
             }))
         }) else {
             return Vec::new();
@@ -325,6 +343,20 @@ impl ProviderStore {
         ]);
     }
 
+    #[cfg(test)]
+    pub(super) fn tenant_usage_totals(&self, tenant: &str) -> (u64, u64, u64, u64) {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT requests_count, prompt_tokens, completion_tokens, total_tokens
+             FROM tenant_usage WHERE tenant_id = ?1",
+                [tenant],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+    }
+
     pub fn save_setting(&self, key: &str, value: &str) {
         let _ = self.try_save_setting(key, value);
     }
@@ -345,10 +377,15 @@ impl ProviderStore {
     }
 
     pub fn delete_setting(&self, key: &str) {
-        let Ok(guard) = self.conn.lock() else {
-            return;
-        };
-        let _ = guard.execute("DELETE FROM provider_settings WHERE key = ?1", params![key]);
+        let _ = self.try_delete_setting(key);
+    }
+
+    pub(super) fn try_delete_setting(&self, key: &str) -> Result<(), String> {
+        let guard = self.conn.lock().map_err(|_| "settings_lock_poisoned")?;
+        guard
+            .execute("DELETE FROM provider_settings WHERE key = ?1", params![key])
+            .map(|_| ())
+            .map_err(|e| format!("delete_setting_failed: {e}"))
     }
 
     pub fn load_setting(&self, key: &str) -> Option<String> {
@@ -368,11 +405,147 @@ pub(super) fn is_assistant_memory_note(record: &str) -> bool {
     record.starts_with(r#"{"assistant_note":"#)
 }
 
-fn with_timeline(content: String, tag: &str) -> String {
-    if tag.is_empty() {
-        return content;
+fn scan_plain_str(b: &[u8], start: usize) -> Option<(&[u8], usize)> {
+    if b.get(start) != Some(&b'"') {
+        return None;
     }
-    let mut observation = match serde_json::from_str::<Value>(&content) {
+    let mut i = start + 1;
+    while i < b.len() {
+        if b[i] == b'"' {
+            return Some((&b[start + 1..i], i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_canonical_json(b: &[u8], start: usize, depth: usize) -> Option<usize> {
+    if depth > 16 || start >= b.len() {
+        return None;
+    }
+    match b[start] {
+        b'{' => {
+            if b.get(start + 1) == Some(&b'}') {
+                return (depth > 0).then_some(start + 2);
+            }
+            let mut pos = start + 1;
+            let mut prev_key: Option<&[u8]> = None;
+            loop {
+                let (key, after_key) = scan_plain_str(b, pos)?;
+                if prev_key.is_some_and(|prev| prev >= key) {
+                    return None;
+                }
+                if depth == 0 && key >= b"timeline".as_slice() {
+                    return None;
+                }
+                prev_key = Some(key);
+                if b.get(after_key) != Some(&b':') {
+                    return None;
+                }
+                pos = scan_canonical_json(b, after_key + 1, depth + 1)?;
+                match b.get(pos)? {
+                    b',' => {
+                        pos += 1;
+                        if b.get(pos) != Some(&b'"') {
+                            return None;
+                        }
+                    }
+                    b'}' => return Some(pos + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            if b.get(start + 1) == Some(&b']') {
+                return Some(start + 2);
+            }
+            let mut pos = start + 1;
+            loop {
+                pos = scan_canonical_json(b, pos, depth + 1)?;
+                match b.get(pos)? {
+                    b',' => {
+                        pos += 1;
+                        if b.get(pos) == Some(&b']') {
+                            return None;
+                        }
+                    }
+                    b']' => return Some(pos + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'"' => scan_plain_str(b, start).map(|(_, next)| next),
+        b't' => b[start..].starts_with(b"true").then_some(start + 4),
+        b'f' => b[start..].starts_with(b"false").then_some(start + 5),
+        b'n' => b[start..].starts_with(b"null").then_some(start + 4),
+        b'-' | b'0'..=b'9' => {
+            let mut pos = start;
+            let neg = b[pos] == b'-';
+            if neg {
+                pos += 1;
+            }
+            let first = *b.get(pos)?;
+            if first == b'0' {
+                if neg {
+                    return None;
+                }
+                pos += 1;
+            } else if first.is_ascii_digit() {
+                let digit_start = pos;
+                while pos < b.len() && b[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+                if pos - digit_start > 18 {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+            if b.get(pos)
+                .is_some_and(|c| c.is_ascii_digit() || matches!(*c, b'.' | b'e' | b'E'))
+            {
+                return None;
+            }
+            Some(pos)
+        }
+        _ => None,
+    }
+}
+
+fn can_append_timeline_in_place(b: &[u8]) -> bool {
+    b.len() >= 4
+        && b[0] == b'{'
+        && b[b.len() - 1] == b'}'
+        && !b.iter().any(|&c| c < 0x20 || c == b'\\')
+        && scan_canonical_json(b, 0, 0) == Some(b.len())
+}
+
+fn with_timeline(content: &str, tag: &str) -> String {
+    if tag.is_empty() {
+        return content.to_owned();
+    }
+    if !content.trim_start().starts_with('{') {
+        #[derive(serde::Serialize)]
+        struct TextNote<'a> {
+            text: &'a str,
+            timeline: &'a str,
+        }
+        return serde_json::to_string(&TextNote {
+            text: content,
+            timeline: tag,
+        })
+        .expect("serializable text note");
+    }
+    let bytes = content.as_bytes();
+    if can_append_timeline_in_place(bytes) {
+        let mut out = Vec::with_capacity(bytes.len() + tag.len() + 16);
+        out.extend_from_slice(&bytes[..bytes.len() - 1]);
+        out.extend_from_slice(br#","timeline":"#);
+        serde_json::to_writer(&mut out, tag).expect("serializable timeline tag");
+        out.push(b'}');
+        return String::from_utf8(out).expect("valid UTF-8 timeline JSON");
+    }
+    let mut observation = match serde_json::from_str::<Value>(content) {
         Ok(value @ Value::Object(_)) => value,
         _ => json!({"text": content}),
     };
@@ -466,16 +639,8 @@ mod tests {
         store.record_usage("other", &usage);
         store.record_usage("tenant", &usage);
         store.record_usage("tenant", &UsageMetrics::default());
+        assert_eq!(store.tenant_usage_totals("tenant"), (2, 120, 80, 200));
         let conn = store.conn.lock().unwrap();
-        let totals: (i64, i64, i64, i64) = conn
-            .query_row(
-                "SELECT requests_count, prompt_tokens, completion_tokens, total_tokens
-             FROM tenant_usage WHERE tenant_id = 'tenant'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap();
-        assert_eq!(totals, (2, 120, 80, 200));
         for (pragma, expected) in [
             ("temp_store", 2),
             ("busy_timeout", 5000),
@@ -483,6 +648,78 @@ mod tests {
         ] {
             let actual: i64 = conn.pragma_query_value(None, pragma, |r| r.get(0)).unwrap();
             assert_eq!(actual, expected, "{pragma}");
+        }
+    }
+
+    #[test]
+    fn tagged_epoch_zero_memories_require_the_allowed_timeline() {
+        let store = ProviderStore::open(":memory:").unwrap();
+        store
+            .append_memory("ns", "tenant", "user", "slot", "seen", "legacy")
+            .unwrap();
+        store
+            .append_memory_for_epoch_and_timeline(
+                "ns",
+                "tenant",
+                "user",
+                "slot",
+                0,
+                "side-route",
+                "passive",
+                "hidden clue",
+            )
+            .unwrap();
+        assert_eq!(store.recall_for_epoch("ns", 0, 8), ["legacy"]);
+        assert_eq!(store.recall_for_epoch("ns", 7, 8), ["legacy"]);
+        assert_eq!(
+            store.recall_for_epoch_and_timelines("ns", 7, &["main-route".into()], 8),
+            ["legacy"]
+        );
+        let allowed = store.recall_for_epoch_and_timelines("ns", 7, &["side-route".into()], 8);
+        assert_eq!(allowed.len(), 2);
+        assert!(allowed[1].contains("hidden clue"));
+    }
+
+    #[test]
+    fn with_timeline_fast_path_matches_serde_value_across_edge_cases() {
+        let ref_with_timeline = |content: &str, tag: &str| -> String {
+            if tag.is_empty() {
+                return content.to_owned();
+            }
+            let mut observation = match serde_json::from_str::<Value>(content) {
+                Ok(value @ Value::Object(_)) => value,
+                _ => json!({"text": content}),
+            };
+            observation["timeline"] = json!(tag);
+            observation.to_string()
+        };
+        let cases = [
+            r#"{"rev":12,"seen":{"gate":"琥珀舱门","status":"locked"}}"#,
+            r#"{"entity_refresh":true,"rev":7,"seen":{"items":[1,2,true,false,null,-5,0]}}"#,
+            r#"{"rev":1,"seen":{"note":"a\"b\\c\nd"}}"#,
+            r#"{"rev":1,"timeline":"old"}"#,
+            r#"{"rev":1,"z_last":9}"#,
+            r#"{"b":1,"a":2}"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{"a":-0,"b":1.50}"#,
+            r#"{ "rev": 1 }"#,
+            r#"{}"#,
+            r#"[1,2,3]"#,
+            "plain text clue",
+        ];
+        assert!(can_append_timeline_in_place(cases[0].as_bytes()));
+        assert!(can_append_timeline_in_place(cases[1].as_bytes()));
+        assert!(!can_append_timeline_in_place(cases[2].as_bytes()));
+        assert!(!can_append_timeline_in_place(cases[3].as_bytes()));
+        assert!(!can_append_timeline_in_place(cases[4].as_bytes()));
+        for tag in ["", "main", "支线\"A\\B"] {
+            for sample in cases {
+                assert_eq!(
+                    with_timeline(sample, tag),
+                    ref_with_timeline(sample, tag),
+                    "sample={sample} tag={tag}"
+                );
+            }
         }
     }
 

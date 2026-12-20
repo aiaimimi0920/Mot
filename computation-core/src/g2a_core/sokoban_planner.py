@@ -16,6 +16,28 @@ SYMBOLS = frozenset("# .@+$*")
 State = tuple[int, tuple[int, ...]]
 
 
+_DIRECTION_ZH = {"up": "上", "right": "右", "down": "下", "left": "左"}
+_ZH_DIRECTION = {value: key for key, value in _DIRECTION_ZH.items()}
+# Only whole, unambiguous commands can submit movement. Hints and incidental mentions cannot.
+_NO_HINT_RE = re.compile(
+    r"(?:别|不要|不用|不需要|不必)(?:再|给我)?(?:提示|剧透)"
+    r"|\b(?:no (?:more )?(?:hints?|spoilers?)|(?:don't|do not) (?:give(?: me)? )?(?:hints?|spoil))\b"
+)
+_HINT_RE = re.compile(r"提示|怎么(?:走|推)|\b(?:hints?|next move|next step|how (?:can|do|should) i)\b")
+_STOP_RE = re.compile(
+    r"^(?:停|等|先等|暂停)(?:一下)?$|先别|别动"
+    r"|(?:停止|别|不要|不用|不需要|不必)(?:再|帮我|替我|代我)*(?:推|解|走|动|完成|操作|通关)"
+    r"|\b(?:stop|wait|skip for now|no moves|(?:don't|do not) (?:solve|move|push|play|touch))\b"
+)
+_PUSH_RE = re.compile(r"(?:请)?(?:帮我|替我)?(?:往|向|朝)([上下左右])推(?:一下|一格|一步)?箱子")
+_SOLVE_RE = re.compile(
+    r"(?:(?:请)?(?:帮我|替我|自动)?(?:完成(?:推箱子|本关|这关|这一关|整个关卡)|解完(?:本关|这关|这一关)|通关)"
+    r"|(?:请)?(?:帮我)?(?:将|把)所有箱子推到(?:目标位置|目标点|目标)"
+    r"|(?:please )?solve(?: (?:this level|(?:this )?sokoban(?: puzzle)?))?)"
+)
+_GAME_RE = re.compile(r"推箱|箱子|\b(?:box(?:es)?|crates?|sokoban|solve)\b")
+
+
 class SokobanBlocked(ValueError):
     """Only fixed, non-sensitive explanations cross the planner boundary."""
 
@@ -162,14 +184,51 @@ def plan_sokoban(capabilities: list[CapabilityEntry], context: ProjectedContext)
     """None means another game genre; an idle Sokoban context never falls through."""
     if "sokoban" not in context.state_brief and not any(cap.name == "sokoban_move" for cap in capabilities):
         return None
-    command = (context.player_command or "").lower()
-    if not ("推箱" in command or "箱子" in command or re.search(r"\b(?:sokoban|solve)\b", command)):
+    command = re.sub(r"\s+", " ", (context.player_command or "").strip().casefold()).replace("’", "'")
+    command = command.rstrip(" .!?。！？")
+    if _NO_HINT_RE.search(command):
+        return PlanDecision(reply_text="好，先不操作棋盘，也不提示。")
+    hint = bool(_HINT_RE.search(command))
+    if not hint and _STOP_RE.search(command):
+        return PlanDecision(reply_text="好，这次不操作棋盘。")
+    push = _PUSH_RE.fullmatch(command)
+    solve = bool(_SOLVE_RE.fullmatch(command))
+    if not (hint or push or solve):
+        if _GAME_RE.search(command):
+            return PlanDecision(
+                reply_text="这句不当作整关代解。可以说「给个提示」、「往右推箱子」或「请帮我完成推箱子」。",
+            )
         return PlanDecision()
+
     try:
         board = parse_board(context.state_brief.get("sokoban"))
         if frozenset(board.initial[1]) == board.goals:
             return PlanDecision(reply_text="棋盘已经完成，无需移动。")
+        if hint:
+            # The player can take this step manually; requesting text does not grant move permission.
+            direction = solve_board(board, tuple(name for name, _, _ in DIRECTIONS))[0]
+            player, boxes = board.initial
+            verb = "推箱子" if board.neighbors[player].get(direction) in boxes else "走一格"
+            return PlanDecision(reply_text=f"下一步可向{_DIRECTION_ZH[direction]}{verb}。只给这一步提示，不会替你操作。")
         capability, directions = _movement_capability(capabilities, context)
+        if push:
+            direction = _ZH_DIRECTION[push.group(1)]
+            if direction not in directions:
+                raise SokobanBlocked("当前没有这个方向的移动授权。")
+            player, boxes = board.initial
+            crate = board.neighbors[player].get(direction)
+            if crate not in boxes:
+                raise SokobanBlocked("这个方向没有紧邻的箱子，我不会改成走路或推其他箱子。")
+            destination = board.neighbors[crate].get(direction)
+            if destination is None or destination in boxes:
+                raise SokobanBlocked("这个箱子前面被挡住了，不能往这个方向推。")
+            if board.dead_corner(destination):
+                raise SokobanBlocked("这个方向会把箱子推入非目标死角，未提交动作。")
+            return PlanDecision(
+                intent_summary="只按玩家指定的方向推紧邻的箱子一步",
+                planned_steps=[QueueStep(0, capability.method_id, "player", {"direction": direction})],
+                reply_text=f"将请求向{_DIRECTION_ZH[direction]}推箱子一步，等待游戏回执。",
+            )
         path = solve_board(board, directions)
         return PlanDecision(
             intent_summary=f"参考规则根据实际棋盘求得完整推箱子路径，共 {len(path)} 步",

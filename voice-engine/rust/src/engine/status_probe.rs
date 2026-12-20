@@ -138,6 +138,7 @@ mod tests {
             seq: 0,
             timestamp_ms: 0,
             kind: "asr_final".into(),
+            capture_id: None,
             text: Some("已识别".into()),
             trigger_mode: Some("push_to_talk".into()),
             engine: None,

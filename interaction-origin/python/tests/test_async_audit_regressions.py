@@ -94,12 +94,15 @@ class TestAsyncAuditRegressions(unittest.IsolatedAsyncioTestCase):
             effects.append(True)
             return {"done": True}
 
-        self.transport.sync_errors.append(G2AOriginError("unavailable", 503, "offline"))
-        with self.assertRaises(G2AOriginError) as result:
-            await self.sdk.handle_origin_execute(request())
-        self.assertEqual((result.exception.code, result.exception.http_status), ("outcome_unknown", 504))
+        for _ in range(2):
+            self.transport.sync_errors.append(G2AOriginError("unavailable", 503, "offline"))
+            with self.assertRaises(G2AOriginError) as result:
+                await self.sdk.handle_origin_execute(request())
+            self.assertEqual((result.exception.code, result.exception.http_status), ("outcome_unknown", 504))
         self.assertEqual((await self.sdk.handle_origin_execute(request())).state, "succeeded")
         self.assertEqual(effects, [True])
+        self.assertEqual(self.sdk._core.current_rev, 1)
+        self.assertEqual(len(self.transport.posts), 3)
 
     async def test_http_rejects_missing_epoch_and_preserves_request_id(self):
         url = await self.sdk.start_loopback_execute_listener()

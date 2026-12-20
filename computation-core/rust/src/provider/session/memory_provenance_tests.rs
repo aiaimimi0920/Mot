@@ -70,6 +70,108 @@ fn memory_recall_preserves_identity_when_a_known_entity_changes() {
 }
 
 #[test]
+fn memory_recall_reopened_timeline_keeps_latest_observation_after_a_gap() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (service, session) = fixture(&listener);
+    let ns = session.lock().unwrap().namespace.clone();
+    let write = |epoch, timeline: &str, rev, pressure| {
+        service
+            .store
+            .append_memory_for_epoch_and_timeline(
+                &ns,
+                "t",
+                "p",
+                "s",
+                epoch,
+                timeline,
+                "entity_refresh",
+                &json!({"entity_refresh":true,"rev":rev,"seen":{
+                    "gauges":[{"id":"east","pressure":pressure}]
+                }})
+                .to_string(),
+            )
+            .unwrap();
+    };
+    // Durable chronology must follow writes, not rev numbers that reset on reopen.
+    write(2, "hall", 50, 17);
+    let mut ctx = context(3, 0);
+    ctx["epoch"] = json!(3);
+    ctx["state_brief"] = json!({});
+    ctx["allowed_timeline_tags"] = json!(["hall"]);
+    let read = || {
+        service
+            .compose_epoch_memories(
+                &session,
+                &ns,
+                3,
+                &ctx,
+                &[],
+                &HashSet::new(),
+                Some("east pressure"),
+            )
+            .into_iter()
+            .filter_map(|text| {
+                let item: Value = serde_json::from_str(&text).ok()?;
+                item["seen"]["gauges"][0]["pressure"].as_i64()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read(), [17]);
+    for rev in 2..20 {
+        service
+            .store
+            .append_memory_for_epoch_and_timeline(
+                &ns,
+                "t",
+                "p",
+                "s",
+                3,
+                "hall",
+                "note",
+                &format!("unrelated observation {rev}"),
+            )
+            .unwrap();
+    }
+    assert_eq!(read(), [17]);
+    write(3, "hall", 3, 42);
+    write(1, "unrelated-durable-route", 99, 999);
+    assert_eq!(read(), [17, 42]);
+
+    let outcome = r#"{"m":"claim_reward","st":"succeeded","eff":{"gold":100}}"#;
+    service
+        .store
+        .append_memory_for_epoch_and_timeline(&ns, "t", "p", "s", 3, "", "outcome", outcome)
+        .unwrap();
+    for rev in 4..(MEMORY_HISTORY_LIMIT as u64 + 19) {
+        service
+            .store
+            .append_memory_for_epoch_and_timeline(
+                &ns,
+                "t",
+                "p",
+                "s",
+                3,
+                "hall",
+                "passive",
+                &json!({"rev":rev,"seen":{"chests":[{"id":"golden","gold":100}]}}).to_string(),
+            )
+            .unwrap();
+    }
+    assert_eq!(read(), [17, 42], "repeated rewards erased known readings");
+    let kept = service.store.recall_for_epoch_and_timelines(
+        &ns,
+        3,
+        &["hall".into()],
+        MEMORY_HISTORY_LIMIT,
+    );
+    assert!(
+        kept.iter().any(|row| row == outcome),
+        "verified claim outcome was lost"
+    );
+    assert!(kept.iter().any(|row| row.contains(r#""id":"golden""#)));
+}
+
+#[test]
 fn memory_recall_keeps_quiet_refreshes_alongside_frequently_updated_fields() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (service, session) = fixture(&listener);

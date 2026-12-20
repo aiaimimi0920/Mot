@@ -169,14 +169,15 @@ pub(super) fn decide<'a>(legal: &'a [String], trial: &Value) -> Option<Option<Pi
             let deltas = [step(actions[0])?, step(actions[1])?];
             let pos = gauge(gauge_name)?;
             let budget = turns()?;
-            let allowed: Vec<_> = actions
-                .iter()
-                .zip(deltas)
-                .filter(|(a, _)| legal.iter().any(|s| s.as_str() == **a))
-                .collect();
-            let min = allowed.iter().map(|x| x.1).min()?;
-            let max = allowed.iter().map(|x| x.1).max()?;
-            for (a, d) in &allowed {
+            let allowed = std::array::from_fn::<_, 2, _>(|i| {
+                legal
+                    .iter()
+                    .find(|s| s.as_str() == actions[i])
+                    .map(|s| (s.as_str(), deltas[i]))
+            });
+            let min = allowed.iter().flatten().map(|x| x.1).min()?;
+            let max = allowed.iter().flatten().map(|x| x.1).max()?;
+            for (a, d) in allowed.into_iter().flatten() {
                 let left = target - pos - d;
                 // Only currently permitted increments enter this bounded check.
                 if left >= 0
@@ -189,7 +190,7 @@ pub(super) fn decide<'a>(legal: &'a [String], trial: &Value) -> Option<Option<Pi
                                 && extra / (max - min) <= k)
                     })
                 {
-                    return pick(a, "public_budget", (gauge_name, pos));
+                    return Some((a, "public_budget", (gauge_name, pos)));
                 }
             }
             None
@@ -206,26 +207,27 @@ pub(super) fn decide<'a>(legal: &'a [String], trial: &Value) -> Option<Option<Pi
         return Some((|| {
             let floor = number_after(text, "保留")?;
             let water = gauge("水")?;
-            let jobs = [("灌溉", "田"), ("发电", "电")];
-            let mut needs = Vec::new();
-            for (action, meter) in jobs {
-                let cost = number_after(text, &format!("{action}一次耗"))?;
-                if gauge(meter)? == 0 {
-                    needs.push((action, cost));
-                }
-            }
+            let job = |action, meter, cost_clause| {
+                let cost = number_after(text, cost_clause)?;
+                Some((gauge(meter)? == 0).then_some((action, cost)))
+            };
+            let needs = [
+                job("灌溉", "田", "灌溉一次耗")?,
+                job("发电", "电", "发电一次耗")?,
+            ];
             let time = turns()?;
-            let n = needs.len() as i64;
+            let n = needs.iter().flatten().count() as i64;
             if n == 0 || time < n {
                 return None;
             }
-            if water < floor + needs.iter().map(|x| x.1).sum::<i64>() {
+            if water < floor + needs.iter().flatten().map(|x| x.1).sum::<i64>() {
                 return (time > n)
                     .then(|| pick("接雨", "public_budget", ("水", water)))
                     .flatten();
             }
             needs
-                .iter()
+                .into_iter()
+                .flatten()
                 .find_map(|(a, _)| pick(a, "public_budget", ("水", water)))
         })());
     }
@@ -247,6 +249,81 @@ pub(super) fn decide<'a>(legal: &'a [String], trial: &Value) -> Option<Option<Pi
             }
         }
     }
+    // Exact nonlinear capacitor target: `+1` (`手摇`) and `*2` (`倍压`), then `点灯`
+    // once `电量` equals the stated target. Never fall through to menu order when
+    // already overcharged or short of turns.
+    if let Some(rest) = text.strip_prefix("电容要充至") {
+        return Some((|| {
+            let (target, tail) = digit(rest)?;
+            if tail != "再放电点亮信标。倍压器翻倍，手摇只加一。"
+                || target <= 0
+                || trial["status"] != "playing"
+            {
+                return None;
+            }
+            let charge = gauge("电量")?;
+            let lamp = gauge("灯")?;
+            let budget = turns()?;
+            if lamp != 0 || charge > target {
+                return None;
+            }
+            if charge == target {
+                return pick("点灯", "public_finish", ("电量", charge));
+            }
+            let can_add = legal.iter().any(|a| a == "手摇");
+            let can_mul = legal.iter().any(|a| a == "倍压");
+            let min_charge_steps = |start_c: i64| -> Option<i64> {
+                if start_c > target {
+                    return None;
+                }
+                if start_c == target {
+                    return Some(0);
+                }
+                let mut dist = [-1i8; 10];
+                let mut q = [0usize; 10];
+                dist[start_c as usize] = 0;
+                q[0] = start_c as usize;
+                let (mut head, mut tail_idx) = (0usize, 1usize);
+                while head < tail_idx {
+                    let cur = q[head];
+                    head += 1;
+                    let d = dist[cur];
+                    let nexts = [
+                        can_add.then_some(cur + 1),
+                        (can_mul && cur > 0).then_some(cur * 2),
+                    ];
+                    for nxt in nexts.into_iter().flatten() {
+                        if nxt <= target as usize && dist[nxt] < 0 {
+                            dist[nxt] = d + 1;
+                            if nxt == target as usize {
+                                return Some(i64::from(d + 1));
+                            }
+                            q[tail_idx] = nxt;
+                            tail_idx += 1;
+                        }
+                    }
+                }
+                None
+            };
+            let mut best: Option<(&str, i64)> = None;
+            for item in legal {
+                let next_c = match item.as_str() {
+                    "手摇" => charge + 1,
+                    "倍压" if charge > 0 => charge * 2,
+                    _ => continue,
+                };
+                if let Some(rem_steps) = min_charge_steps(next_c) {
+                    let total = 1 + rem_steps + 1;
+                    if total <= budget && best.is_none_or(|(_, b)| total < b) {
+                        best = Some((item.as_str(), total));
+                    }
+                }
+            }
+            let (choice, _) = best?;
+            Some((choice, "public_short_plan", ("电量", charge)))
+        })());
+    }
+
     // Public instrument -> next phase. Only interpret a binary reading
     // while the acquisition control itself is still offered. Do not predict
     // the later branch, interpret a forgotten reading, or name its answer.
@@ -276,7 +353,7 @@ pub(super) fn decide<'a>(legal: &'a [String], trial: &Value) -> Option<Option<Pi
 
 // These briefs use single-digit counts. Reject longer/unknown numerals;
 // do not silently interpret "二十" as two.
-pub(super) fn digit(s: &str) -> Option<(i64, &str)> {
+pub(crate) fn digit(s: &str) -> Option<(i64, &str)> {
     let c = s.chars().next()?;
     let n = match c {
         '两' => 2,
@@ -325,5 +402,40 @@ mod tests {
         assert_eq!(decide(&mask, &v).unwrap().unwrap().0, "接雨");
         v["state"]["田"] = json!(1);
         assert_eq!(decide(&mask, &v).unwrap().unwrap().0, "发电");
+    }
+
+    #[test]
+    fn capacitor_doubler_plans_exact_target_and_refuses_overcharge() {
+        let brief4 = "电容要充至四再放电点亮信标。倍压器翻倍，手摇只加一。";
+        let btns = ["倍压".into(), "手摇".into()];
+        let mk = |obj: &str, c: i64, rem: i64| json!({"objective": obj, "status": "playing", "remaining": rem, "state": {"电量": c, "灯": 0}});
+        // At 电量=2, rem=3 for target=4 -> 倍压 (2 turns) beats 手摇 (3 turns) regardless of order.
+        assert_eq!(
+            decide(&["手摇".into(), "倍压".into()], &mk(brief4, 2, 3))
+                .unwrap()
+                .unwrap()
+                .0,
+            "倍压"
+        );
+        // At 电量=3, rem=2 for target=4 -> uniquely 手摇 (avoids 倍压 -> 6 overcharge!).
+        assert_eq!(decide(&btns, &mk(brief4, 3, 2)).unwrap().unwrap().0, "手摇");
+        // At 电量=5 (overcharged) or insufficient turns -> abstains (`Some(None)`).
+        assert_eq!(decide(&btns, &mk(brief4, 5, 2)), Some(None));
+        assert_eq!(decide(&btns, &mk(brief4, 1, 2)), Some(None));
+        // At 电量=4 -> requires 点灯 in legal menu.
+        assert_eq!(decide(&btns, &mk(brief4, 4, 1)), Some(None));
+        assert_eq!(
+            decide(
+                &["倍压".into(), "手摇".into(), "点灯".into()],
+                &mk(brief4, 4, 1)
+            )
+            .unwrap()
+            .unwrap()
+            .0,
+            "点灯"
+        );
+        // Dynamic target=6 at 电量=2, rem=3 -> uniquely 手摇 (2->3->6->点灯 = 3 turns; 倍压 2->4 needs 4!).
+        let brief6 = "电容要充至六再放电点亮信标。倍压器翻倍，手摇只加一。";
+        assert_eq!(decide(&btns, &mk(brief6, 2, 3)).unwrap().unwrap().0, "手摇");
     }
 }

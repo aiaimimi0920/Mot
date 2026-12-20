@@ -18,6 +18,10 @@ func _init() -> void:
 func _process(delta: float) -> bool:
 	if not _booted:
 		_booted = true
+		var selected := _parse_requested_indices()
+		if _exit_code != 0:
+			quit(_exit_code)
+			return true
 		var packed := load("res://main.tscn") as PackedScene
 		if packed == null:
 			printerr("REGRESSION_FATAL: Failed to load res://main.tscn")
@@ -34,7 +38,6 @@ func _process(delta: float) -> bool:
 		var runner: MotMemoryNLTestRunner = _shell.get("memory_test_runner")
 		runner.suite_finished.connect(_on_suite_finished)
 
-		var selected := _parse_requested_indices()
 		if selected.is_empty():
 			runner.run_all()
 		else:
@@ -53,14 +56,31 @@ func _process(delta: float) -> bool:
 
 func _parse_requested_indices() -> Array[int]:
 	var indices: Array[int] = []
-	for arg in OS.get_cmdline_user_args():
+	var args := OS.get_cmdline_user_args()
+	for n in range(args.size()):
+		var arg := args[n]
+		if n == 0 and arg == "--visual":
+			continue
+		var raw := arg
 		if arg.begins_with("--case=") or arg.begins_with("--cases="):
-			var raw := arg.substr(arg.find("=") + 1).strip_edges()
-			for tok in raw.split(",", false):
-				var found := MotMemoryNLTestSuite.find_index_by_id(tok)
-				if found >= 0 and not indices.has(found):
-					indices.append(found)
+			raw = arg.substr(arg.find("=") + 1)
+		elif arg.begins_with("-"):
+			return _invalid_selector(arg)
+		for tok in raw.split(",", true):
+			var id := tok.strip_edges()
+			var found := MotMemoryNLTestSuite.find_index_by_id(id)
+			if id.is_empty() or found < 0:
+				return _invalid_selector(tok)
+			if not indices.has(found):
+				indices.append(found)
 	return indices
+
+
+func _invalid_selector(value: String) -> Array[int]:
+	printerr("REGRESSION_FATAL: Invalid memory case selector '%s'. Use MC03 or --cases=MC03,MC05." % value)
+	_exit_code = 2
+	return []
+
 
 func _on_suite_finished(passed_count: int, total: int, results: Array) -> void:
 	print("\n================== 16张记忆翻牌自然语言回归测试报告 ==================")

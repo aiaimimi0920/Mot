@@ -6,7 +6,7 @@ use serde_json::Value;
 struct Window {
     offset: i64,
     // Remaining prerequisites, in causal order (e.g. set before curtain).
-    prepare: Vec<&'static str>,
+    prepare: &'static [&'static str],
     wait: Option<&'static str>,
     finish: &'static str,
     basis: Basis,
@@ -69,7 +69,7 @@ fn gate(t: &Value, text: &str) -> Option<Window> {
     }
     Some(Window {
         offset,
-        prepare: vec![],
+        prepare: &[],
         wait: Some("候门"),
         finish: "穿门",
         basis: ("门窗", open as i64),
@@ -84,19 +84,20 @@ fn stage(t: &Value, text: &str) -> Option<Window> {
     if !rest.is_empty() || bit(t, "灯")? || bit(t, "穿帮")? {
         return None;
     }
-    let mut prepare = vec![];
-    if !bit(t, "景")? {
-        prepare.push("布景");
-    }
-    if !bit(t, "幕")? {
-        prepare.push("拉幕");
-    }
+    let scenery = bit(t, "景")?;
+    let curtain = bit(t, "幕")?;
+    let prepare: &[&str] = match (scenery, curtain) {
+        (false, false) => &["布景", "拉幕"],
+        (false, true) => &["布景"],
+        (true, false) => &["拉幕"],
+        (true, true) => &[],
+    };
     Some(Window {
         offset: offset(t, beat)?,
         prepare,
         wait: None,
         finish: "点亮",
-        basis: ("幕", meter(t, "幕")?),
+        basis: ("幕", curtain as i64),
     })
 }
 fn raft(t: &Value, text: &str) -> Option<Window> {
@@ -110,7 +111,7 @@ fn raft(t: &Value, text: &str) -> Option<Window> {
     let aboard = bit(t, "在排")?;
     Some(Window {
         offset: distance / rate,
-        prepare: if aboard { vec![] } else { vec!["登排"] },
+        prepare: if aboard { &[] } else { &["登排"] },
         wait: Some("观流"),
         finish: "靠岸",
         basis: ("漂位", pos),

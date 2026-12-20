@@ -2,7 +2,7 @@
 
 use g2a_companion_core::provider::http::serve;
 use g2a_companion_core::provider::llm::AiEndpointConfig;
-use g2a_companion_core::provider::session::ProviderService;
+use g2a_companion_core::provider::session::{AiSettings, ProviderService};
 use g2a_companion_core::provider::{MemorySearchConfig, PricingConfig, ProviderConfig};
 use std::env;
 use std::net::TcpListener;
@@ -41,6 +41,8 @@ fn run() -> Result<(), String> {
         .unwrap_or(90_000);
     let mut ai_profile = env_or("MOT_AI_PROFILE", "standard");
     let mut ai_style = env_or("MOT_AI_STYLE", "auto");
+    let mut ai_settings = AiSettings::Persistent;
+    let mut desktop_owner = None;
     let mut db_path = env_or("MOT_PROVIDER_DB", "provider-companion.sqlite");
     let mut base_credits: i64 = env_or("MOT_PRICE_PER_CALL", "2").parse().unwrap_or(2);
     let mut token_credits: i64 = env_or("MOT_PRICE_PER_1K_TOKENS", "5").parse().unwrap_or(5);
@@ -75,7 +77,15 @@ fn run() -> Result<(), String> {
             }
             "--ai-profile" => ai_profile = val.clone(),
             "--ai-style" => ai_style = val.clone(),
+            "--ai-settings" => {
+                ai_settings = match val.as_str() {
+                    "session" => AiSettings::Session,
+                    "persistent" => AiSettings::Persistent,
+                    _ => return Err("invalid --ai-settings".into()),
+                }
+            }
             "--db" => db_path = val.clone(),
+            "--desktop-billing-user" => desktop_owner = Some(val.clone()),
             "--price-per-call" => {
                 base_credits = val.parse().map_err(|_| "invalid --price-per-call")?
             }
@@ -148,7 +158,7 @@ fn run() -> Result<(), String> {
         &env_or("MOT_MEMORY_LOCAL_ADDRESS", ""),
         &env_or("MOT_MEMORY_LOCAL_MODEL", ""),
     )?;
-    let service = ProviderService::new_with_memory(cfg, memory)?;
+    let service = ProviderService::start(cfg, memory, ai_settings, desktop_owner)?;
     service.preload_local_memory_model();
     println!("MOT_PROVIDER_READY {bound}");
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -167,6 +177,7 @@ fn print_usage() {
          \x20 --planner <auto|llm|rules>     Planning mode (default auto)\n\
          \x20 --ai-url <URL>                 External OpenAI-compatible base URL (HTTP or HTTPS)\n\
          \x20 --ai-key <KEY>                 API key for external AI inference service\n\
+         \x20 --ai-settings <MODE>           persistent (default) or session (no AI settings on disk)\n\
          \x20 --ai-model <MODEL>             External AI model ID (default gpt-4o-mini)\n\
          \x20 --ai-timeout-ms <MS>           External AI timeout in ms (default 45000)\n\
          \x20 Memory retrieval: configure MOT_MEMORY_API_ORIGIN, MOT_MEMORY_API_KEY,\n\

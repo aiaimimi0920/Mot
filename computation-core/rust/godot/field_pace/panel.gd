@@ -106,11 +106,15 @@ func request(op:String) -> void:
 			reply.text="局面变了，刚才的建议不再显示。需要时可以再问。"
 		else:
 			if not result.get("choice"):
-				reply.text="当前没有可提供的下一步建议。"
+				var why = result.get("why")
+				reply.text=why if why is String and not why.is_empty() else "当前没有可提供的下一步建议。"
 			elif str(result.why).contains(str(result.choice)):
 				reply.text=str(result.why)
 			else:
 				reply.text="可以考虑「%s」。%s" % [result.choice,result.why]
+			var note = result.get("observed_change")
+			if note is String and not note.is_empty():
+				reply.text+="\n"+note
 	elif op=="presence_saved":
 		reply.text={"timely":"下次：适时陪伴。","key_only":"下次：仅胜负时提醒。"}.get(result.get("saved_mode"),"没有保存的提示偏好，下次只回答提问。")
 	else:

@@ -2,17 +2,12 @@
 //! real-time RMS/Peak metering, and `<15ms` atomic-cancelable speaker playback for Barge-In.
 //! Ported and extended from `Neuro\Talk\crates\talk-audio\src\lib.rs`.
 
-use crate::streaming_converter::{float_to_pcm16, pcm16_to_float, StreamingCaptureConverter};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::Sample;
-use crossbeam_queue::ArrayQueue;
+use crate::streaming_converter::pcm16_to_float;
+use cpal::traits::{DeviceTrait, HostTrait};
 use serde::Serialize;
 use std::borrow::Cow;
-use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 pub const TARGET_ASR_SAMPLE_RATE_HZ: u32 = 16_000;
 pub const MIC_FRAME_SAMPLES_16K: usize = 320; // 20ms @ 16kHz mono
@@ -137,181 +132,8 @@ macro_rules! build_stream_for_sample_format {
     };
 }
 
-/// Manages a background hardware microphone capture loop emitting `20ms` `16kHz` mono frames.
-/// Note: `cpal::Stream` is `!Send` on Windows WASAPI, so the stream lives on its dedicated audio
-/// host thread and stops cleanly when `stop_flag` is set.
-pub struct ContinuousMicHandle {
-    stop_flag: Arc<AtomicBool>,
-    pub device_name: String,
-}
-
-impl ContinuousMicHandle {
-    pub fn start(frame_tx: Sender<MicFrame20ms>) -> Result<Self, String> {
-        if std::env::var_os("MOT_VOICE_DISABLE_HW_AUDIO").is_some()
-            || std::env::var_os("MOT_VOICE_DISABLE_HW_MIC").is_some()
-        {
-            return Err("hardware_mic_disabled_by_env".to_string());
-        }
-
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_for_thread = Arc::clone(&stop_flag);
-        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<String, String>>();
-
-        std::thread::Builder::new()
-            .name("mot-voiced-mic-host".to_string())
-            .spawn(move || {
-                let host = cpal::default_host();
-                let Some(device) = host.default_input_device() else {
-                    let _ = init_tx.send(Err("no_default_input_device".to_string()));
-                    return;
-                };
-                let dev_name =
-                    describe_device(&device).unwrap_or_else(|| "default_microphone".to_string());
-                let supported = match device.default_input_config() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(format!("default_input_config_failed: {e}")));
-                        return;
-                    }
-                };
-                let sample_format = supported.sample_format();
-                let config: cpal::StreamConfig = supported.into();
-                let queue_cap = (config.sample_rate as usize)
-                    .saturating_mul(config.channels as usize)
-                    .saturating_mul(2)
-                    .max(8_192);
-                let queue = Arc::new(ArrayQueue::<f32>::new(queue_cap));
-                let stream_res =
-                    build_input_stream(&device, &config, sample_format, Arc::clone(&queue));
-                let stream = match stream_res {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e));
-                        return;
-                    }
-                };
-                if let Err(e) = stream.play() {
-                    let _ = init_tx.send(Err(format!("mic_stream_play_failed: {e}")));
-                    return;
-                }
-                let mut converter = match StreamingCaptureConverter::new(
-                    config.sample_rate,
-                    config.channels,
-                    TARGET_ASR_SAMPLE_RATE_HZ,
-                    1,
-                ) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e));
-                        return;
-                    }
-                };
-
-                let _ = init_tx.send(Ok(dev_name));
-
-                let mut raw_buf = Vec::with_capacity(4_096);
-                let mut converted = Vec::with_capacity(1_024);
-                let mut pending_16k = Vec::<f32>::with_capacity(1_024);
-
-                while !stop_for_thread.load(Ordering::Acquire) {
-                    raw_buf.clear();
-                    while raw_buf.len() < 4_096 {
-                        let Some(s) = queue.pop() else {
-                            break;
-                        };
-                        raw_buf.push(s);
-                    }
-                    if raw_buf.is_empty() {
-                        std::thread::sleep(Duration::from_millis(4));
-                        continue;
-                    }
-                    if converter.push_interleaved(&raw_buf, &mut converted).is_ok()
-                        && !converted.is_empty()
-                    {
-                        pending_16k.extend_from_slice(&converted);
-                        while pending_16k.len() >= MIC_FRAME_SAMPLES_16K {
-                            let slice = &pending_16k[..MIC_FRAME_SAMPLES_16K];
-                            let (peak, rms) = compute_peak_and_rms(slice);
-                            let samples_i16: Vec<i16> =
-                                slice.iter().copied().map(float_to_pcm16).collect();
-                            pending_16k.drain(..MIC_FRAME_SAMPLES_16K);
-                            if frame_tx
-                                .send(MicFrame20ms {
-                                    samples_i16,
-                                    peak,
-                                    rms,
-                                })
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                }
-                drop(stream);
-            })
-            .map_err(|e| format!("spawn_mic_thread_failed: {e}"))?;
-
-        match init_rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(device_name)) => Ok(Self {
-                stop_flag,
-                device_name,
-            }),
-            Ok(Err(e)) => Err(e),
-            Err(_) => {
-                stop_flag.store(true, Ordering::Release);
-                Err("mic_init_timeout".to_string())
-            }
-        }
-    }
-
-    pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::Release);
-    }
-}
-
-impl Drop for ContinuousMicHandle {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn build_input_stream(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    sample_format: cpal::SampleFormat,
-    queue: Arc<ArrayQueue<f32>>,
-) -> Result<cpal::Stream, String> {
-    build_stream_for_sample_format!(
-        sample_format,
-        "input",
-        build_input_stream_typed,
-        (device, config, queue)
-    )
-}
-
-fn build_input_stream_typed<T>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    queue: Arc<ArrayQueue<f32>>,
-) -> Result<cpal::Stream, String>
-where
-    T: cpal::SizedSample + Send + 'static,
-    f32: cpal::FromSample<T>,
-{
-    device
-        .build_input_stream(
-            config,
-            move |data: &[T], _| {
-                for s in data {
-                    let _ = queue.push(f32::from_sample(*s));
-                }
-            },
-            move |_err| {},
-            None,
-        )
-        .map_err(|e| format!("build_input_stream_failed: {e}"))
-}
+mod input;
+pub use input::ContinuousMicHandle;
 
 /// Speaker output player with lock-free generation checks in the audio callback.
 #[derive(Clone)]
@@ -344,7 +166,6 @@ impl CancelableSpeakerPlayer {
         self.active_tts_jobs.fetch_add(1, Ordering::AcqRel);
         ActiveTtsJobGuard {
             counter: Arc::clone(&self.active_tts_jobs),
-            last_stop_ms: Arc::clone(&self.last_stop_ms),
         }
     }
 
@@ -369,16 +190,15 @@ impl CancelableSpeakerPlayer {
     }
 
     pub fn next_generation(&self) -> u64 {
-        let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.last_stop_ms.store(now_epoch_ms(), Ordering::Release);
-        g
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Invalidates pending samples. Audio already handed to the device cannot be recalled here.
     pub fn stop_immediately(&self) -> bool {
         let was_speaking = self.is_speaking();
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        self.last_stop_ms.store(now_epoch_ms(), Ordering::Release);
+        // Always invalidate pending output. Only an active guard's completion
+        // can start the echo tail: an idle stop must not raise VAD thresholds.
+        self.next_generation();
         was_speaking
     }
 
@@ -394,137 +214,26 @@ impl CancelableSpeakerPlayer {
         }
     }
 
-    /// Plays `wav_bytes` synchronously on the caller's worker thread while checking `expected_gen`.
-    /// Returns `Ok(false)` if interrupted early by Barge-In or superseded by a newer TTS request.
+    /// Plays a single WAV and lets its final device buffer drain.
     pub fn play_wav_bytes_blocking(
         &self,
         wav_bytes: &[u8],
         expected_gen: u64,
     ) -> Result<bool, String> {
-        if self.is_muted() || self.generation.load(Ordering::Acquire) != expected_gen {
-            return Ok(false);
-        }
-        let source = decode_wav_to_buffer(wav_bytes)?;
-        if source.samples.is_empty() {
-            return Ok(true);
-        }
-
-        if std::env::var_os("MOT_VOICE_DISABLE_HW_AUDIO").is_some()
-            || std::env::var_os("MOT_VOICE_SILENT_SPEAKER").is_some()
-        {
-            // Simulated real-time pacing when running headless / silent speaker mode so
-            // mid-speech Barge-In timing tests behave identically to physical speakers!
-            let duration_ms = ((source.samples.len() as f64 / f64::from(source.channels.max(1)))
-                / f64::from(source.sample_rate_hz.max(1))
-                * 1000.0)
-                .clamp(40.0, 15_000.0) as u64;
-            let _guard = ActivePlaybackGuard::new(&self.active_streams, &self.last_stop_ms);
-            let started = Instant::now();
-            while started.elapsed() < Duration::from_millis(duration_ms) {
-                if self.generation.load(Ordering::Acquire) != expected_gen || self.is_muted() {
-                    return Ok(false);
-                }
-                std::thread::sleep(Duration::from_millis(8));
-            }
-            return Ok(true);
-        }
-
-        let host = cpal::default_host();
-        let Some(device) = host.default_output_device() else {
-            // Fall back to timed virtual playback if machine has no speaker plugged in
-            let duration_ms = ((source.samples.len() as f64 / f64::from(source.channels.max(1)))
-                / f64::from(source.sample_rate_hz.max(1))
-                * 1000.0)
-                .clamp(40.0, 15_000.0) as u64;
-            let _guard = ActivePlaybackGuard::new(&self.active_streams, &self.last_stop_ms);
-            let started = Instant::now();
-            while started.elapsed() < Duration::from_millis(duration_ms) {
-                if self.generation.load(Ordering::Acquire) != expected_gen || self.is_muted() {
-                    return Ok(false);
-                }
-                std::thread::sleep(Duration::from_millis(8));
-            }
-            return Ok(true);
-        };
-
-        let supported = device
-            .default_output_config()
-            .map_err(|e| format!("default_output_config_failed: {e}"))?;
-        let sample_format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.into();
-        let rendered = render_output_samples(&source, config.sample_rate, config.channels)?;
-        let target_len = rendered.len();
-        if target_len == 0 {
-            return Ok(true);
-        }
-
-        let cursor = Arc::new(AtomicUsize::new(0));
-        let gen_ref = Arc::clone(&self.generation);
-        let muted_ref = Arc::clone(&self.muted);
-        let stream_errors = Arc::new(Mutex::new(Vec::<String>::new()));
-
-        let _guard = ActivePlaybackGuard::new(&self.active_streams, &self.last_stop_ms);
-        let stream = build_output_stream(
-            &device,
-            &config,
-            sample_format,
-            rendered,
-            Arc::clone(&cursor),
-            gen_ref,
-            expected_gen,
-            muted_ref,
-            Arc::clone(&stream_errors),
-        )?;
-        stream
-            .play()
-            .map_err(|e| format!("output_stream_play_failed: {e}"))?;
-
-        let duration_secs = (source.samples.len() as f64 / f64::from(source.channels.max(1)))
-            / f64::from(source.sample_rate_hz.max(1));
-        let max_wait = Duration::from_secs_f64(duration_secs * 2.0 + 1.5);
-        let started = Instant::now();
-
-        loop {
-            if self.generation.load(Ordering::Acquire) != expected_gen || self.is_muted() {
-                drop(stream);
-                return Ok(false);
-            }
-            if cursor.load(Ordering::Relaxed) >= target_len {
-                break;
-            }
-            if let Ok(errs) = stream_errors.lock() {
-                if !errs.is_empty() {
-                    drop(stream);
-                    return Err(format!("speaker_stream_error: {}", errs.join("; ")));
-                }
-            }
-            if started.elapsed() > max_wait {
-                return Err("speaker_output_timeout".to_string());
-            }
-            std::thread::sleep(Duration::from_millis(6));
-        }
-        // Let the final ~30ms hardware DMA buffer drain unless interrupted
-        for _ in 0..5 {
-            if self.generation.load(Ordering::Acquire) != expected_gen || self.is_muted() {
-                drop(stream);
-                return Ok(false);
-            }
-            std::thread::sleep(Duration::from_millis(6));
-        }
-        drop(stream);
-        Ok(true)
+        let mut output = self.reply_output(expected_gen);
+        Ok(output.play_clause(wav_bytes, ClausePadding::Preserve)? && output.finish()?)
     }
 }
 
 pub struct ActiveTtsJobGuard {
     counter: Arc<AtomicUsize>,
-    last_stop_ms: Arc<AtomicU64>,
 }
 
 impl Drop for ActiveTtsJobGuard {
     fn drop(&mut self) {
+        // Pending synthesis can be canceled before any sound. Only the
+        // playback guard owns the acoustic echo tail.
         self.counter.fetch_sub(1, Ordering::AcqRel);
-        self.last_stop_ms.store(now_epoch_ms(), Ordering::Release);
     }
 }
 
@@ -545,78 +254,13 @@ impl<'a> ActivePlaybackGuard<'a> {
 
 impl Drop for ActivePlaybackGuard<'_> {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
         self.last_stop_ms.store(now_epoch_ms(), Ordering::Release);
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_output_stream(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    sample_format: cpal::SampleFormat,
-    samples: Arc<Vec<f32>>,
-    cursor: Arc<AtomicUsize>,
-    gen_ref: Arc<AtomicU64>,
-    expected_gen: u64,
-    muted_ref: Arc<AtomicBool>,
-    stream_errors: Arc<Mutex<Vec<String>>>,
-) -> Result<cpal::Stream, String> {
-    build_stream_for_sample_format!(
-        sample_format,
-        "output",
-        build_output_stream_typed,
-        (
-            device,
-            config,
-            samples,
-            cursor,
-            gen_ref,
-            expected_gen,
-            muted_ref,
-            stream_errors
-        )
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_output_stream_typed<T>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    samples: Arc<Vec<f32>>,
-    cursor: Arc<AtomicUsize>,
-    gen_ref: Arc<AtomicU64>,
-    expected_gen: u64,
-    muted_ref: Arc<AtomicBool>,
-    stream_errors: Arc<Mutex<Vec<String>>>,
-) -> Result<cpal::Stream, String>
-where
-    T: cpal::SizedSample + cpal::FromSample<f32> + Send + 'static,
-{
-    device
-        .build_output_stream(
-            config,
-            move |output: &mut [T], _| {
-                let idx = fill_output_while_current(
-                    output,
-                    &samples,
-                    cursor.load(Ordering::Relaxed),
-                    || {
-                        gen_ref.load(Ordering::Acquire) == expected_gen
-                            && !muted_ref.load(Ordering::Acquire)
-                    },
-                );
-                cursor.store(idx, Ordering::Relaxed);
-            },
-            move |err| {
-                if let Ok(mut errs) = stream_errors.lock() {
-                    errs.push(err.to_string());
-                }
-            },
-            None,
-        )
-        .map_err(|e| format!("build_output_stream_failed: {e}"))
-}
+mod speaker;
+pub(crate) use speaker::ClausePadding;
 
 fn fill_output_while_current<T: cpal::Sample + cpal::FromSample<f32>>(
     output: &mut [T],
@@ -777,139 +421,11 @@ pub fn compute_pcm16_peak_and_rms(samples: &[i16]) -> (f32, f32) {
     (peak, (sq / samples.len() as f32).sqrt())
 }
 
-/// Encodes mono 16kHz signed 16-bit PCM samples into a standard 44-byte RIFF WAVE file.
-pub fn encode_mono_16khz_wav(pcm_i16: &[i16]) -> Vec<u8> {
-    encode_pcm16_wav(pcm_i16, TARGET_ASR_SAMPLE_RATE_HZ, 1)
-}
-
-pub fn encode_pcm16_wav(pcm_i16: &[i16], sample_rate_hz: u32, channels: u16) -> Vec<u8> {
-    let data_size = (pcm_i16.len() * 2) as u32;
-    let block_align = channels.saturating_mul(2);
-    let byte_rate = sample_rate_hz.saturating_mul(u32::from(block_align));
-    let riff_size = 36_u32.saturating_add(data_size);
-
-    let mut bytes = Vec::with_capacity(44 + data_size as usize);
-    bytes.extend_from_slice(b"RIFF");
-    bytes.extend_from_slice(&riff_size.to_le_bytes());
-    bytes.extend_from_slice(b"WAVE");
-    bytes.extend_from_slice(b"fmt ");
-    bytes.extend_from_slice(&16_u32.to_le_bytes());
-    bytes.extend_from_slice(&1_u16.to_le_bytes());
-    bytes.extend_from_slice(&channels.to_le_bytes());
-    bytes.extend_from_slice(&sample_rate_hz.to_le_bytes());
-    bytes.extend_from_slice(&byte_rate.to_le_bytes());
-    bytes.extend_from_slice(&block_align.to_le_bytes());
-    bytes.extend_from_slice(&16_u16.to_le_bytes());
-    bytes.extend_from_slice(b"data");
-    bytes.extend_from_slice(&data_size.to_le_bytes());
-    for &s in pcm_i16 {
-        bytes.extend_from_slice(&s.to_le_bytes());
-    }
-    bytes
-}
-
-pub fn decode_wav_to_buffer(wav_bytes: &[u8]) -> Result<AudioBuffer, String> {
-    let mut reader = hound::WavReader::new(Cursor::new(wav_bytes))
-        .map_err(|e| format!("invalid_wav_header: {e}"))?;
-    let spec = reader.spec();
-    if spec.sample_rate == 0 || spec.channels == 0 {
-        return Err("wav_zero_rate_or_channels".to_string());
-    }
-    // The sample count comes from the WAV header; do not reserve storage
-    // for bytes that cannot possibly be present in a truncated input.
-    let sample_bytes = usize::from(spec.bits_per_sample.div_ceil(8).max(1));
-    let mut samples =
-        Vec::with_capacity((reader.len() as usize).min(wav_bytes.len() / sample_bytes));
-    match spec.sample_format {
-        hound::SampleFormat::Float => collect_wav_samples(
-            reader.samples::<f32>(),
-            &mut samples,
-            |v| v.clamp(-1.0, 1.0),
-            "float",
-        )?,
-        hound::SampleFormat::Int => {
-            let bits = spec.bits_per_sample;
-            if bits <= 8 {
-                // 8-bit WAV is unsigned [0..255] in RIFF PCM, hound reads as i8 centered around 0
-                collect_wav_samples(
-                    reader.samples::<i8>(),
-                    &mut samples,
-                    |v| (f32::from(v) / 128.0).clamp(-1.0, 1.0),
-                    "i8",
-                )?;
-            } else if bits <= 16 {
-                collect_wav_samples(reader.samples::<i16>(), &mut samples, pcm16_to_float, "i16")?;
-            } else {
-                let scale = ((1_u64 << (bits.min(31) - 1)) as f64).max(1.0);
-                collect_wav_samples(
-                    reader.samples::<i32>(),
-                    &mut samples,
-                    |v| ((f64::from(v) / scale) as f32).clamp(-1.0, 1.0),
-                    "i32",
-                )?;
-            }
-        }
-    }
-    Ok(AudioBuffer {
-        sample_rate_hz: spec.sample_rate,
-        channels: spec.channels,
-        samples,
-    })
-}
-
-fn collect_wav_samples<T>(
-    input: impl Iterator<Item = Result<T, hound::Error>>,
-    out: &mut Vec<f32>,
-    convert: impl Fn(T) -> f32,
-    format: &str,
-) -> Result<(), String> {
-    for sample in input {
-        out.push(convert(
-            sample.map_err(|e| format!("wav_{format}_read_error: {e}"))?,
-        ));
-    }
-    Ok(())
-}
-
-/// Converts any WAV byte buffer (e.g., 22.05kHz Windows SAPI WAV, 24kHz OpenAI WAV, 48kHz mic WAV)
-/// into normalized `16kHz` mono `i16` PCM ready for Sherpa-ONNX or VAD streaming!
-pub fn decode_wav_to_mono_16khz_pcm16(wav_bytes: &[u8]) -> Result<Vec<i16>, String> {
-    let buf = decode_wav_to_buffer(wav_bytes)?;
-    if buf.samples.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut conv = StreamingCaptureConverter::new(
-        buf.sample_rate_hz,
-        buf.channels,
-        TARGET_ASR_SAMPLE_RATE_HZ,
-        1,
-    )?;
-    let mut out_f32 = Vec::new();
-    let mut chunk_out = Vec::new();
-    let step = (usize::from(buf.channels) * 1024).max(usize::from(buf.channels));
-    for chunk in buf.samples.chunks(step) {
-        conv.push_interleaved(chunk, &mut chunk_out)?;
-        out_f32.extend_from_slice(&chunk_out);
-    }
-    conv.finish(&mut chunk_out)?;
-    out_f32.extend_from_slice(&chunk_out);
-
-    // Apply gentle bounded gain lift (same philosophy as Talk's `normalized_capture_gain`)
-    let peak = out_f32
-        .iter()
-        .copied()
-        .map(f32::abs)
-        .fold(0.0_f32, f32::max);
-    let gain = if (0.04..0.85).contains(&peak) {
-        (0.85 / peak).min(3.5)
-    } else {
-        1.0
-    };
-    Ok(out_f32
-        .into_iter()
-        .map(|s| float_to_pcm16((s * gain).clamp(-1.0, 1.0)))
-        .collect())
-}
+mod wav;
+pub(crate) use wav::wav_duration_and_rate;
+pub use wav::{
+    decode_wav_to_buffer, decode_wav_to_mono_16khz_pcm16, encode_mono_16khz_wav, encode_pcm16_wav,
+};
 
 pub fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -975,19 +491,6 @@ mod tests {
     }
 
     #[test]
-    fn decoder_keeps_pcm_clamping_and_rejects_truncated_payload() {
-        let mut wav = encode_pcm16_wav(&[i16::MIN, 0, i16::MAX, 8192], 24_000, 2);
-        let buffer = decode_wav_to_buffer(&wav).unwrap();
-        assert_eq!(buffer.channels, 2);
-        assert_eq!(buffer.samples, [-1.0, 0.0, 1.0, pcm16_to_float(8192)]);
-        // The header can claim a much larger buffer; the actual payload is small.
-        wav[40..44].copy_from_slice(&0x7000_0000_u32.to_le_bytes());
-        assert!(decode_wav_to_buffer(&wav)
-            .unwrap_err()
-            .starts_with("wav_i16_read_error:"));
-    }
-
-    #[test]
     #[ignore = "manual paired release benchmark"]
     fn perf_module_two_decode_and_render_wav() {
         let pcm: Vec<i16> = (0..120_000).map(|i| (i * 193 - 29_000) as i16).collect();
@@ -998,19 +501,5 @@ mod tests {
             assert_eq!(out.len(), 480_000);
             std::hint::black_box(out);
         });
-    }
-
-    #[test]
-    fn encodes_and_decodes_wav_round_trip_to_16khz_mono() {
-        let mut src_24k = Vec::with_capacity(24_000);
-        for i in 0..24_000 {
-            let s = ((i as f32 * 2.0 * std::f32::consts::PI * 300.0) / 24_000.0).sin() * 0.6;
-            src_24k.push(float_to_pcm16(s));
-        }
-        let wav = encode_pcm16_wav(&src_24k, 24_000, 1);
-        let pcm_16k = decode_wav_to_mono_16khz_pcm16(&wav).unwrap();
-        assert!((pcm_16k.len() as isize - 16_000).abs() <= 8);
-        let (peak, rms) = compute_pcm16_peak_and_rms(&pcm_16k);
-        assert!(peak > 0.5 && rms > 0.3, "peak={peak} rms={rms}");
     }
 }

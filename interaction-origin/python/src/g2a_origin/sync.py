@@ -11,14 +11,17 @@ def flush_sync(sdk, full: bool, significant_event: bool = False) -> bool:
         return False
 
     def snapshot():
+        # A handler that finishes during projection collection belongs to a
+        # later snapshot, even if its ledger entry is ready by the time we send.
+        effects = sdk._unsynced_effects.copy()
         brief, grants = sdk.collect_current_view()
         return deepcopy((
             brief, {key: value.to_dict() for key, value in grants.items()},
             sdk.latest_visual_ref, sdk.latest_audio_ref,
             sdk.allowed_timeline_tags, sdk.extensions_data,
-        )), list(sdk.pending_settled_executions)
+        )), list(sdk.pending_settled_executions), effects
 
-    (brief, grants, visual, audio, tags, extensions), settled = sdk.engine_dispatcher.run_on_game_thread(snapshot)
+    (brief, grants, visual, audio, tags, extensions), settled, effects = sdk.engine_dispatcher.run_on_game_thread(snapshot)
     digest = jcs_sha256("g2a.brief.v1", {
         "brief": brief, "visual": visual, "audio": audio,
         "timelines": tags, "extensions": extensions or None,
@@ -31,6 +34,9 @@ def flush_sync(sdk, full: bool, significant_event: bool = False) -> bool:
         for method, actor in sdk.last_sent_methods if (method, actor) not in grants
     ]
     if not full and digest == sdk.last_sent_brief_digest and not upserted and not removed and not settled:
+        # The acknowledged baseline already represents the effect.
+        if effects:
+            sdk.engine_dispatcher.run_on_game_thread(lambda: sdk._unsynced_effects.difference_update(effects))
         sdk.metrics.zero_change_skips += 1
         return False
     frame = {
@@ -60,6 +66,7 @@ def flush_sync(sdk, full: bool, significant_event: bool = False) -> bool:
         sdk.current_rev = frame["rev"]
         sdk.last_sent_brief_digest = digest
         sdk.last_sent_methods = grants
+        sdk._unsynced_effects.difference_update(effects)
         # Completion may append new items during network I/O. Remove only this batch.
         delivered = {id(value) for value in settled}
         sdk.pending_settled_executions[:] = [

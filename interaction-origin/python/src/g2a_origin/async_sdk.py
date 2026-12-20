@@ -279,7 +279,10 @@ class AsyncOriginSDK:
             return rep
 
         if req.execution_id in self._core.execution_ledger:
-            return self._core.execution_ledger[req.execution_id]
+            cached = self._core.execution_ledger[req.execution_id]
+            if req.execution_id in self._core._unsynced_effects:
+                await asyncio.to_thread(self._core._sync_after_effect, cached, req.epoch, True)
+            return cached
         if req.epoch != self._core.current_epoch:
             raise G2AOriginError("stale_context", 409, f"Epoch mismatch: {req.epoch} != {self._core.current_epoch}")
         if not req.method_id or req.method_id not in self._core.capabilities:
@@ -308,13 +311,13 @@ class AsyncOriginSDK:
 
         if isinstance(outcome, ImmediateSucceeded):
             rep = OriginExecuteReply(req.execution_id, "succeeded", effect_summary=outcome.effect_summary)
-            self._core._store_ledger_reply(rep)
-            await self._sync_after_effect()
+            self._core._store_ledger_reply(rep, needs_sync=True)
+            await asyncio.to_thread(self._core._sync_after_effect, rep, req.epoch, True)
             return rep
         if isinstance(outcome, ImmediateFailed):
             rep = OriginExecuteReply(req.execution_id, "failed", failure_reason=outcome.reason)
-            self._core._store_ledger_reply(rep)
-            await self._sync_after_effect()
+            self._core._store_ledger_reply(rep, needs_sync=True)
+            await asyncio.to_thread(self._core._sync_after_effect, rep, req.epoch, True)
             return rep
         if isinstance(outcome, StartedExecuting):
             self._core.in_flight_steps[req.execution_id] = outcome.cancel_fn
@@ -325,12 +328,6 @@ class AsyncOriginSDK:
         rep = OriginExecuteReply(req.execution_id, "failed", failure_reason="invalid_effect_result")
         self._core._store_ledger_reply(rep)
         return rep
-
-    async def _sync_after_effect(self) -> None:
-        try:
-            await self.flush_dirty_sync(False)
-        except Exception as exc:
-            raise G2AOriginError("outcome_unknown", 504, "Effect completed but state sync failed; reconcile execution_id") from exc
 
     async def start_loopback_execute_listener(self, host: str = "127.0.0.1", port: int = 0) -> str:
         async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

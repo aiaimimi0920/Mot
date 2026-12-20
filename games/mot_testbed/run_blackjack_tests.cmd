@@ -10,7 +10,6 @@ if not exist "%MIDOT_EXE%" (
 )
 
 set "HEADLESS_FLAG=--headless"
-set "CASES_ARG="
 
 :parse_args
 if "%~1"=="" goto run_now
@@ -24,15 +23,10 @@ if /I "%~1"=="--headless" (
     shift
     goto parse_args
 )
-set "FIRST_CH=%~1"
-if "%FIRST_CH:~0,2%"=="--" (
-    set "CASES_ARG=%CASES_ARG% %~1"
-) else (
-    set "CASES_ARG=--cases=%~1"
-)
+rem SHIFT scans display flags only. Forward the original command tail intact.
 shift
 goto parse_args
 
 :run_now
-"%MIDOT_EXE%" %HEADLESS_FLAG% --path "%PROJ_DIR%" --script "res://tests/run_blackjack_nl_regression.gd" -- %CASES_ARG%
+"%MIDOT_EXE%" %HEADLESS_FLAG% --path "%PROJ_DIR%" --script "res://tests/run_blackjack_nl_regression.gd" -- %*
 exit /b %ERRORLEVEL%

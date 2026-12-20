@@ -1,0 +1,82 @@
+{
+  "builds": {
+    "A": "bb8b5b7dc89e82914f45ce580e5d9365ed09b27aeadf2238dd5496e03e318a34",
+    "B": "a3d7c8db364cf0aa4c83a63903766aac8befb54be1859e4e8d5490e6d49b312e"
+  },
+  "statistics": {
+    "A": {
+      "first_partial_ms": {
+        "n": 36,
+        "p50": 1143.9517500000002,
+        "p90": 1620.8892
+      },
+      "receive_to_event_ms": {
+        "n": 36,
+        "p50": 0.0207,
+        "p90": 0.0431
+      },
+      "worker_stop_ms": {
+        "n": 36,
+        "p50": 36.155,
+        "p90": 48.43
+      },
+      "release_reply_ms": {
+        "n": 36,
+        "p50": 37.025,
+        "p90": 50.48
+      },
+      "release_event_ms": {
+        "n": 36,
+        "p50": 37.055,
+        "p90": 50.52
+      },
+      "release_outside_worker_ms": {
+        "n": 36,
+        "p50": 0.8049999999999962,
+        "p90": 3.25
+      }
+    },
+    "B": {
+      "first_partial_ms": {
+        "n": 36,
+        "p50": 1142.5482,
+        "p90": 1620.4429
+      },
+      "receive_to_event_ms": {
+        "n": 36,
+        "p50": 0.02055,
+        "p90": 0.0303
+      },
+      "worker_stop_ms": {
+        "n": 36,
+        "p50": 30.795,
+        "p90": 39.87
+      },
+      "release_reply_ms": {
+        "n": 36,
+        "p50": 31.965,
+        "p90": 41.81
+      },
+      "release_event_ms": {
+        "n": 36,
+        "p50": 31.924999999999997,
+        "p90": 41.84
+      },
+      "release_outside_worker_ms": {
+        "n": 36,
+        "p50": 0.8450000000000024,
+        "p90": 1.629999999999999
+      }
+    }
+  },
+  "checks": {
+    "same_final": true,
+    "same_first_text": true,
+    "same_engine": true,
+    "same_packets": true,
+    "first_p50_earlier": true,
+    "first_p90_earlier": true,
+    "release_reply_p90_not_worse": true
+  },
+  "passed": true
+}

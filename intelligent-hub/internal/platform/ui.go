@@ -1,23 +1,13 @@
 package platform
 
-import (
-	"html"
-	"strings"
-)
-
-func RenderPlatformHTML(originAddr, coreAddr string) string {
-	out := strings.ReplaceAll(platformHTMLTemplate, "__ORIGIN_ADDR__", html.EscapeString(originAddr))
-	out = strings.ReplaceAll(out, "__CORE_ADDR__", html.EscapeString(coreAddr))
-	return out
-}
-
 const platformHTMLTemplate = `<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-mode="__PLATFORM_MODE__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mot 本地商业化伴玩聚合平台 (G2A V0.0.1)</title>
 <style>
+  html[data-mode="session"] .general-only { display:none }
   :root {
     --bg: #EBF1F8;
     --card: #FFFFFF;
@@ -71,7 +61,7 @@ const platformHTMLTemplate = `<!DOCTYPE html>
     <span id="user-bar" style="display:none" class="row">
       <span class="pill" id="user-name"></span>
       <span class="pill balance" id="user-credits"></span>
-      <button class="ok" onclick="topUp(100)">+100 充值</button>
+      <button class="ok general-only" onclick="topUp()">兑换凭证</button>
       <button class="secondary" onclick="logout()">退出登录</button>
     </span>
   </div>
@@ -81,17 +71,19 @@ const platformHTMLTemplate = `<!DOCTYPE html>
   <div id="global-msg" class="msg"></div>
 
   <div id="auth-view" class="auth-wrap">
-    <h2 style="margin-top:0">账户登录 / 注册</h2>
+    <h2 id="auth-title" style="margin-top:0">账户登录 / 注册</h2>
+    <p id="auth-note"></p>
     <p style="font-size:13px;color:var(--muted)">登录后可接入多家服务商伴玩智能体端点，统一汇总本地游戏信息并按实际调用与 Token 计费。</p>
     <label>用户名</label>
-    <input id="auth-user" placeholder="例如 player01" value="player01">
+    <input id="auth-user" placeholder="例如 player01" autocomplete="username">
     <label>密码（至少 6 位）</label>
-    <input id="auth-pass" type="password" placeholder="••••••" value="secret123">
+    <input id="auth-pass" type="password" placeholder="••••••" autocomplete="current-password">
+    <button id="retry-logout" class="secondary" hidden onclick="retryLogout()">重试保存注销</button>
     <label>显示昵称（注册时可选）</label>
     <input id="auth-disp" placeholder="资深玩家">
     <div class="row" style="margin-top:16px">
       <button onclick="doAuth('login')">登录平台</button>
-      <button class="secondary" onclick="doAuth('register')">注册新账户（赠体验额度）</button>
+      <button class="secondary general-only" onclick="doAuth('register')">注册新账户（赠体验额度）</button>
     </div>
   </div>
 
@@ -113,7 +105,9 @@ const platformHTMLTemplate = `<!DOCTYPE html>
       <section class="card">
         <h2>2. 服务商伴玩智能体目录（聚合端点管理）</h2>
         <div id="providers-list" style="margin-bottom:14px"></div>
-        <details>
+        <p id="management-note">添加服务商、更改费率与本机语音设置需设备管理账户。启动时以 MOT_PLATFORM_OPERATOR_USER_ID 指定账户 ID 后，请退出再登录。</p>
+        <div id="management-controls" hidden>
+        <details class="general-only">
           <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--primary)">+ 添加 / 更新服务商伴玩智能体端点</summary>
           <div style="margin-top:10px">
             <label>服务商端点 URL（本地或云端）</label>
@@ -184,10 +178,11 @@ const platformHTMLTemplate = `<!DOCTYPE html>
             <div id="voice-status-banner" style="padding:8px 10px;border-radius:8px;background:#F1F5F9;font-size:12px;margin-bottom:8px">正在探测本地语音引擎 <code>mot-voiced (127.0.0.1:19450)</code>…</div>
             <div class="row">
               <div style="flex:1">
-                <label>游戏内收音交互模式（默认两种同时支持）</label>
+                <label>本局收音模式（游戏断开后自动关闭，重新连接需再次授权）</label>
                 <select id="voice-interaction-mode">
-                  <option value="dual_active">双模同时支持（自由麦 VAD 自动检测 + 按住 V 说话 + 开口随时打断）</option>
-                  <option value="push_to_talk_only">仅按住说话（按住 V 键或游戏内麦克风按钮）</option>
+                  <option value="">保持当前收音模式</option>
+                  <option value="dual_active" disabled>自由麦 + 按住说话（自动检测语音，可打断播报）</option>
+                  <option value="push_to_talk_only" disabled>仅按住说话（设备保持开启，保留 160 ms 预录）</option>
                   <option value="off">关闭麦克风收音</option>
                 </select>
               </div>
@@ -228,7 +223,8 @@ const platformHTMLTemplate = `<!DOCTYPE html>
               </div>
               <div style="width:165px">
                 <label>云端 STT API Key</label>
-                <input id="voice-stt-key" type="password" placeholder="可选 Bearer Key">
+                <input id="voice-stt-key" type="password" placeholder="留空保留原密钥" autocomplete="off">
+                <label><input id="voice-stt-clear" type="checkbox" style="width:auto"> 清除 STT 密钥</label>
               </div>
             </div>
             <div class="row">
@@ -242,15 +238,18 @@ const platformHTMLTemplate = `<!DOCTYPE html>
               </div>
               <div style="width:165px">
                 <label>云端 TTS API Key</label>
-                <input id="voice-tts-key" type="password" placeholder="可选 Bearer Key">
+                <input id="voice-tts-key" type="password" placeholder="留空保留原密钥" autocomplete="off">
+                <label><input id="voice-tts-clear" type="checkbox" style="width:auto"> 清除 TTS 密钥</label>
               </div>
             </div>
             <div class="row" style="margin-top:10px">
               <button onclick="saveVoiceConfig()">保存语音模式配置</button>
+              <button class="secondary" onclick="disableVoiceInput()">立即关麦</button>
               <button class="secondary" onclick="refreshVoiceStatus(true)">刷新语音引擎状态</button>
             </div>
           </div>
         </details>
+        </div>
       </section>
     </div>
 
@@ -265,8 +264,8 @@ const platformHTMLTemplate = `<!DOCTYPE html>
       <h2>
         <span>4. 账户计费与消费流水账单</span>
         <div class="row">
-          <button class="secondary" onclick="topUp(50)">充值 +50 点</button>
-          <button class="ok" onclick="topUp(200)">充值 +200 点</button>
+          <span id="credit-account"></span>
+          <button class="ok general-only" onclick="topUp()">兑换充值凭证</button>
         </div>
       </h2>
       <div id="ledger-table"></div>
@@ -275,86 +274,18 @@ const platformHTMLTemplate = `<!DOCTYPE html>
 </main>
 
 <script>
-let authToken = localStorage.getItem('mot_platform_token') || '';
+const desktopMode = document.documentElement.dataset.mode;
+let authToken = desktopMode ? '' : localStorage.getItem('mot_platform_token') || '';
+if (desktopMode) {
+  document.getElementById('auth-title').textContent = desktopMode === 'setup' ? '创建或查询本机账户' : '登录本次指定的设备管理账户';
+  document.getElementById('auth-note').textContent = desktopMode === 'setup' ? '登录或注册后可查看账户 ID。此模式不会启动游戏或语音。' : '登录后请手动绑定游戏槽位，使用伴玩将消耗试用点数。';
+}
 let cachedProviders = [];
 let voiceConfigHydrated = false;
+let operator = false;
+let failedLogout = '';
 
-async function refreshVoiceStatus(forceHydrateForm) {
-  if (!authToken) return;
-  const banner = document.getElementById('voice-status-banner');
-  if (!banner) return;
-  try {
-    const headers = authToken ? { 'Authorization': 'Bearer ' + authToken } : {};
-    const resp = await fetch('/api/v1/voice/status', { headers });
-    const data = await resp.json().catch(() => ({ ok: false }));
-    if (!data || data.ok === false) {
-      banner.innerHTML = '⚠️ 本地语音引擎未就绪：' + esc((data && data.error) || '离线');
-      return;
-    }
-    const modeLabel = data.interaction_mode === 'dual_active'
-      ? '双模全开（自由麦 VAD + 按住 V 说话 + 开口打断）'
-      : (data.interaction_mode === 'push_to_talk_only' ? '仅按住说话 (V)' : '已关闭收音');
-    banner.innerHTML = '🟢 <strong>语音引擎在线</strong> ｜ 收音: <code>' + esc(modeLabel)
-      + '</code> ｜ ASR: <code>' + esc(data.active_asr_route || '-')
-      + '</code> ｜ TTS: <code>' + esc(data.active_tts_route || '-')
-      + '</code> ｜ 累计识别 ' + (data.total_utterances || 0) + ' 句 · 打断 ' + (data.total_barge_ins || 0) + ' 次';
-    if ((!voiceConfigHydrated || forceHydrateForm) && data.config) {
-      voiceConfigHydrated = true;
-      document.getElementById('voice-interaction-mode').value = data.interaction_mode || 'dual_active';
-      document.getElementById('voice-tts-enabled').value = String(data.tts_enabled !== false);
-      if (data.config.asr) {
-        document.getElementById('voice-asr-provider').value = data.config.asr.provider || 'auto';
-        document.getElementById('voice-stt-url').value = data.config.asr.cloud_base_url || '';
-        document.getElementById('voice-stt-model').value = data.config.asr.cloud_model || 'whisper-1';
-      }
-      if (data.config.tts) {
-        document.getElementById('voice-tts-provider').value = data.config.tts.provider || 'auto';
-        document.getElementById('voice-tts-url').value = data.config.tts.cloud_base_url || '';
-        document.getElementById('voice-tts-model').value = data.config.tts.cloud_model || 'gpt-4o-mini-tts';
-      }
-    }
-  } catch (e) {
-    banner.textContent = '⚠️ 语音引擎状态获取异常: ' + e.message;
-  }
-}
-
-async function saveVoiceConfig() {
-  try {
-    const mode = document.getElementById('voice-interaction-mode').value;
-    const ttsEnabled = document.getElementById('voice-tts-enabled').value === 'true';
-    const sttKey = document.getElementById('voice-stt-key').value;
-    const ttsKey = document.getElementById('voice-tts-key').value;
-    await api('/api/v1/voice/config', {
-      method: 'POST',
-      body: JSON.stringify({
-        asr: {
-          provider: document.getElementById('voice-asr-provider').value,
-          cloud_base_url: document.getElementById('voice-stt-url').value.trim(),
-          cloud_model: document.getElementById('voice-stt-model').value.trim(),
-          cloud_api_key: sttKey === '' ? '__KEEP__' : sttKey
-        },
-        tts: {
-          provider: document.getElementById('voice-tts-provider').value,
-          enabled: ttsEnabled,
-          cloud_base_url: document.getElementById('voice-tts-url').value.trim(),
-          cloud_model: document.getElementById('voice-tts-model').value.trim(),
-          cloud_api_key: ttsKey === '' ? '__KEEP__' : ttsKey
-        },
-        vad: {
-          voice_input_enabled: mode !== 'off',
-          hands_free_enabled: mode === 'dual_active',
-          barge_in_enabled: true
-        }
-      })
-    });
-    document.getElementById('voice-stt-key').value = '';
-    document.getElementById('voice-tts-key').value = '';
-    showMsg('伴玩语音模式配置已保存并热生效', false);
-    await refreshVoiceStatus(true);
-  } catch (e) {
-    showMsg('保存语音配置失败：' + e.message, true);
-  }
-}
+/* VOICE_SETTINGS */
 
 function showMsg(text, isErr) {
   const el = document.getElementById('global-msg');
@@ -364,18 +295,21 @@ function showMsg(text, isErr) {
 }
 
 async function api(path, opts = {}) {
+  const token = authToken;
   const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
   if (authToken) headers['Authorization'] = 'Bearer ' + authToken;
   const resp = await fetch(path, Object.assign({}, opts, { headers }));
   const data = await resp.json().catch(() => ({ ok: false, error: 'Invalid JSON' }));
+  if (token !== authToken) throw new Error('账户已切换，已忽略旧回执');
   if (!resp.ok || data.ok === false) {
-    throw new Error(data.error || ('HTTP ' + resp.status));
+    throw Object.assign(new Error(data.error || ('HTTP ' + resp.status)), {status: resp.status});
   }
   return data;
 }
 
 async function doAuth(kind) {
   try {
+    if (failedLogout) return showMsg('请先重试保存注销', true);
     const username = document.getElementById('auth-user').value;
     const password = document.getElementById('auth-pass').value;
     const display_name = document.getElementById('auth-disp').value;
@@ -383,45 +317,89 @@ async function doAuth(kind) {
       method: 'POST',
       body: JSON.stringify({ username, password, display_name })
     });
+    document.getElementById('auth-pass').value = '';
+    if (desktopMode === 'setup') {
+      document.getElementById('auth-note').textContent = '账户 ID：' + res.user.user_id + '。请关闭设置进程，使用 --operator 和该 ID 重新启动。';
+      return;
+    }
+    if (desktopMode && !res.operator) return showMsg('请使用本次启动指定的管理账户', true);
     authToken = res.token;
-    localStorage.setItem('mot_platform_token', authToken);
-    enterApp(res.user);
+    if (res.operator) localStorage.removeItem('mot_platform_token');
+    else localStorage.setItem('mot_platform_token', authToken);
+    enterApp(res.user, res.operator);
   } catch (e) {
     showMsg(e.message, true);
   }
 }
 
 async function logout() {
-  try { await api('/api/v1/auth/logout', { method: 'POST' }); } catch (_) {}
+  if (!authToken) return;
+  failedLogout = authToken;
   authToken = '';
+  operator = false;
+  voiceConfigHydrated = false;
+  bindVoiceController(null);
+  voiceRefresh++;
+  document.getElementById('voice-interaction-mode').value = '';
+  clearVoiceSecrets();
+  cachedProviders = [];
+  pendingCommands.clear();
+  for (const id of ['slots-container','ledger-table','pending-queues','providers-list','ai-prov-id','voice-status-banner','credit-account','user-name','user-credits']) {
+    document.getElementById(id).replaceChildren();
+  }
+  document.getElementById('management-controls').hidden = true;
+  for (const el of document.querySelectorAll('#management-controls input')) {
+    el.value = el.defaultValue;
+    el.checked = el.defaultChecked;
+  }
+  document.getElementById('last-invoke-output').textContent = '等待触发伴玩服务请求…';
   localStorage.removeItem('mot_platform_token');
   document.getElementById('auth-view').style.display = 'block';
   document.getElementById('app-view').style.display = 'none';
   document.getElementById('user-bar').style.display = 'none';
+  await retryLogout();
+}
+
+async function retryLogout() {
+  const token = failedLogout;
+  if (!token) return;
+  try {
+    await api('/api/v1/auth/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
+    if (token === failedLogout) failedLogout = '';
+  } catch (e) {
+    if (token === failedLogout) showMsg('本地已退出，但尚未确认服务端注销，请在重启前重试：' + e.message, true);
+  }
+  document.getElementById('retry-logout').hidden = !failedLogout;
 }
 
 function updateHeaderUser(u) {
   if (!u) return;
   document.getElementById('user-bar').style.display = 'flex';
   document.getElementById('user-name').textContent = u.display_name + ' (@' + u.username + ')';
+  document.getElementById('credit-account').textContent = '账户 ID：' + u.user_id;
   document.getElementById('user-credits').textContent = '余额: ' + u.credit_balance + ' 点 (累计消费 ' + u.total_consumed + ' 点)';
 }
 
-function enterApp(user) {
+function enterApp(user, canManage) {
+  operator = canManage === true;
+  document.getElementById('management-controls').hidden = !operator;
+  document.getElementById('management-note').hidden = operator;
   document.getElementById('auth-view').style.display = 'none';
   document.getElementById('app-view').style.display = 'block';
   updateHeaderUser(user);
   refreshAll();
 }
 
-async function topUp(amount) {
+async function topUp() {
+  const voucher = window.prompt('请输入签发给当前账户的充值凭证')?.trim();
+  if (!voucher) return;
   try {
     const res = await api('/api/v1/billing/topup', {
       method: 'POST',
-      body: JSON.stringify({ amount })
+      body: JSON.stringify({ voucher })
     });
     updateHeaderUser(res.user);
-    showMsg('充值成功：+' + amount + ' 点，当前余额 ' + res.user.credit_balance + ' 点', false);
+    showMsg((res.replayed ? '凭证已兑换，未重复入账' : '充值成功：+' + res.entry.delta_credits + ' 点') + '，当前余额 ' + res.user.credit_balance + ' 点', false);
     refreshAll();
   } catch (e) {
     showMsg(e.message, true);
@@ -439,6 +417,7 @@ async function addProvider() {
       method: 'POST',
       body: JSON.stringify({ base_url, api_key, base_credits_per_call, credits_per_1k_tokens, allow_insecure_http })
     });
+    document.getElementById('prov-key').value = '';
     showMsg('已接入服务商：' + res.provider.name + ' (' + res.provider.provider_id + ')', false);
     refreshAll();
   } catch (e) {
@@ -477,13 +456,14 @@ async function saveProviderAI(verifyConn) {
   }
 }
 
-async function bindSlot(slotId) {
+async function bindSlot(slotId, proactive = false) {
   const sel = document.getElementById('sel-' + slotId);
   if (!sel || !sel.value) { showMsg('请先添加并选择伴玩服务商', true); return; }
+  if (proactive && !window.confirm('开启后，重要游戏事件可在没有玩家指令时调用模型和执行伴玩动作，按实际用量扣点。确认开启？')) return;
   try {
     await api('/api/v1/games/bind', {
       method: 'POST',
-      body: JSON.stringify({ slot_id: slotId, provider_id: sel.value })
+      body: JSON.stringify({ slot_id: slotId, provider_id: sel.value, allow_proactive: proactive })
     });
     showMsg('槽位 ' + slotId + ' 已与服务商建立双向伴玩会话', false);
     refreshAll();
@@ -505,44 +485,7 @@ async function unbindSlot(slotId) {
   }
 }
 
-async function invokeSlot(slotId) {
-  const inp = document.getElementById('cmd-' + slotId);
-  const command = inp ? inp.value : '';
-  if (inp) inp.value = '';
-  const outEl = document.getElementById('last-invoke-output');
-  const t0 = Date.now();
-  outEl.textContent = '⚡ [边做边想实时流式执行中] 指令已下发，伴玩智能体正在流式开口并同步走步（请观察游戏画面实时动作）…';
-  const livePoller = setInterval(() => {
-    if (authToken) refreshAll();
-  }, 750);
-  try {
-    const res = await api('/api/v1/games/invoke', {
-      method: 'POST',
-      body: JSON.stringify({ slot_id: slotId, command })
-    });
-    outEl.textContent = JSON.stringify({
-      elapsed_ms: Date.now() - t0,
-      rounds_executed: res.result.rounds_executed,
-      goal_status: res.result.goal_status,
-      companion_reply: res.result.reply_text,
-      intent: res.result.intent_summary,
-      queue_id: res.result.queue_id,
-      queue_state: res.result.queue_state,
-      steps_count: (res.result.steps || []).length,
-      steps: res.result.steps,
-      usage: res.result.usage,
-      charged_credits: -res.billing.delta_credits,
-      balance_after: res.billing.balance_after
-    }, null, 2);
-    updateHeaderUser(res.user);
-    refreshAll();
-  } catch (e) {
-    outEl.textContent = '⚠️ 执行异常: ' + e.message;
-    showMsg(e.message, true);
-  } finally {
-    clearInterval(livePoller);
-  }
-}
+/* PAID_COMMANDS */
 
 async function decideQueue(sessionId, queueId, queueDigest, fingerprint, approved) {
   try {
@@ -572,13 +515,16 @@ slotsContainer.addEventListener('click', event => {
   if (!btn) return;
   const slot = btn.closest('[data-slot-id]').dataset.slotId;
   if (btn.dataset.action === 'bind') bindSlot(slot);
+  if (btn.dataset.action === 'proactive') bindSlot(slot, true);
   if (btn.dataset.action === 'unbind') unbindSlot(slot);
-  if (btn.dataset.action === 'invoke') invokeSlot(slot);
+  if (btn.dataset.action === 'invoke' || btn.dataset.action === 'receipt') {
+    invokeSlot(btn.closest('[data-slot-id]').dataset, btn.dataset.action === 'receipt');
+  }
 });
 slotsContainer.addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.isComposing && event.target.matches('input[data-slot-command]')) {
     event.preventDefault();
-    invokeSlot(event.target.closest('[data-slot-id]').dataset.slotId);
+    invokeSlot(event.target.closest('[data-slot-id]').dataset);
   }
 });
 
@@ -656,6 +602,9 @@ async function refreshAll() {
 
     const bindingsBySlot = Object.create(null);
     for (const b of (gameRes.bindings || [])) bindingsBySlot[b.slot_id] = b;
+    for (const [session, pending] of pendingCommands) {
+      if (bindingsBySlot[pending.body.slot_id]?.provider_session_id !== session) pendingCommands.delete(session);
+    }
     const slots = gameRes.slots || [];
     if (slots.length === 0) {
       document.getElementById('slots-container').innerHTML = '暂无游戏接入。引擎插件向 <code>' + esc(gameRes.origin_addr) + '</code> 发送数据后将在此自动标准化汇总。';
@@ -664,20 +613,23 @@ async function refreshAll() {
         const b = bindingsBySlot[sl.slot_id];
         const chosenProv = savedProviderSelects['sel-' + sl.slot_id] || (b && b.provider_id) || '';
         const opts = cachedProviders.map(p => '<option value="' + esc(p.provider_id) + '"' + (p.provider_id === chosenProv ? ' selected' : '') + '>' + esc(p.name) + ' (' + p.base_credits_per_call + '点/次)</option>').join('');
-        return '<div class="slot-box" data-slot-id="' + esc(sl.slot_id) + '">'
+        return '<div class="slot-box" data-slot-id="' + esc(sl.slot_id) + '" data-provider-session-id="' + esc(b?.provider_session_id) + '">'
           + '<div class="row" style="justify-content:space-between">'
           + '<div><strong>槽位 <code>' + esc(sl.slot_id) + '</code></strong> · Epoch ' + sl.epoch + ' / Rev ' + sl.rev + ' · 能力数 ' + sl.capabilities.length + '</div>'
           + '<span class="pill">' + (b ? ('已绑定: ' + esc(b.provider_id) + ' [' + esc(b.state) + ']') : '未绑定服务商') + '</span>'
           + '</div>'
+          + (b?.metering_error ? '<p>计费待核对：' + esc(b.metering_error) + '，已确认至序号 ' + esc(String(b.last_metered_seq)) + '，请勿重复提交。</p>' : '')
           + '<pre>' + esc(JSON.stringify({ state_brief: sl.state_brief, active_methods: sl.active_methods }, null, 2)) + '</pre>'
           + '<div class="row">'
           + '<select id="sel-' + esc(sl.slot_id) + '" style="max-width:240px">' + opts + '</select>'
-          + '<button data-action="bind">' + (b ? '切换/重绑伴玩' : '开启伴玩绑定') + '</button>'
+          + '<button data-action="bind">' + (b?.proactive_enabled ? '改为仅响应指令' : '绑定 · 仅响应指令') + '</button>'
+          + (b?.proactive_enabled ? '<span class="pill">主动协助已开启 · 按量扣点</span>' : '<button class="secondary" data-action="proactive">绑定并开启主动协助（按量扣点）</button>')
           + (b ? '<button class="secondary" data-action="unbind">断开</button>' : '')
           + '</div>'
           + (b ? ('<div class="row" style="margin-top:10px">'
             + '<input id="cmd-' + esc(sl.slot_id) + '" data-slot-command placeholder="向伴玩智能体发送指令（如：将所有箱子推到目标位置 / 往上推箱子）" style="flex:1">'
             + '<button class="ok" data-action="invoke">请求伴玩服务</button>'
+            + (pendingCommands.has(b.provider_session_id) ? '<button class="secondary" data-action="receipt">仅查上次回执</button>' : '')
             + '</div>') : '')
           + '</div>';
       }).join('');
@@ -716,7 +668,7 @@ async function refreshAll() {
       document.getElementById('ledger-table').innerHTML = lhtml;
     }
   } catch (e) {
-    if (generation === refreshGeneration && authToken === tokenAtStart && String(e.message).includes('登录')) logout();
+    if (generation === refreshGeneration && authToken === tokenAtStart && e.status === 401) logout();
   }
 }
 
@@ -724,9 +676,10 @@ async function refreshAll() {
   if (authToken) {
     try {
       const me = await api('/api/v1/auth/me');
-      enterApp(me.user);
-    } catch (_) {
-      logout();
+      enterApp(me.user, me.operator);
+    } catch (e) {
+      if (e.status === 401) logout();
+      else showMsg('暂时无法确认登录状态，请刷新重试', true);
     }
   }
   setInterval(() => { if (authToken) refreshAll(); }, 3000);

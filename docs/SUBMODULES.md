@@ -31,4 +31,24 @@ git submodule update --init --recursive
 
 `.gitmodules` 描述路径和远程地址；真正固定的版本是主仓库树中 mode `160000` 的 gitlink。没有配置自动追随分支，不默认将各子项目最新提交当作兼容组合。
 
+## Talk 基础语音服务
+
+**Talk 不属于子模块。** `Talk/` 是 Mot 主仓库直接管理的普通源码目录，
+与 Mot 的调用代码一起开发、测试、提交和评审，不再维护另一条分支或更新 gitlink。
+初始源码来源为 Talk 提交 `e37d183a3c1cd4a3783218c127bacf4807a46276`；
+该 SHA 仅是导入溯源，后续版本以 Mot 提交为准。
+
+```powershell
+# 在 Mot 根目录执行；应列出普通文件，而不是 mode 160000 的 Talk gitlink。
+git ls-files --stage -- Talk
+cargo metadata --manifest-path Talk/Cargo.toml --no-deps --locked --offline
+```
+
+原 Neuro/Talk 开发目录及其未提交改动保留，不自动迁移、同步或覆盖。
+后续 Mot/Talk 功能以本仓库为唯一开发入口；旧目录仅用于已有工作的核对和显式迁入，
+不作为第二个同步开发源。本次不复制旧目录的缓存、模型或凭据，
+不更换安装版 worker、模型路径或语音时序。
+来源、保全边界和复跑命令见 [Talk 合仓说明](../Talk/docs/MOT_SOURCE_IMPORT.md)；
+职责和当前未完成项见 [基础语音服务](VOICE_SERVICE.md)。
+
 当前初始组合仅表示结构迁移完成，不表示客户端与插件已经通过运行联调。

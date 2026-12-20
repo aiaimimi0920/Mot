@@ -1,11 +1,25 @@
 package platform
 
 import (
+	"math"
 	"path/filepath"
 	"testing"
 
 	"github.com/aiaimimi0920/g2a-intelligent-hub/internal/providerbridge"
 )
+
+func TestChargeOverflowAndExactIntegerRounding(t *testing.T) {
+	for _, tc := range []struct{ base, rate, calls, tokens, want int64 }{
+		{3, 10, 3, 750, 17}, {0, 1000, 1, 1<<53 + 1, 1<<53 + 1}, {0, 1000, 1, math.MaxInt64, math.MaxInt64},
+		{1, 1000, 1, math.MaxInt64, -1}, {math.MaxInt64, 0, 2, 0, -1}, {0, math.MaxInt64, 1, math.MaxInt64, -1},
+		{-1, 0, 1, 0, -1}, {0, -1, 1, 2, -1}, {0, 0, 1, -1, -1}, {0, 0, -1, 0, -1},
+	} {
+		cost, err := CalculateTurnCost(tc.base, tc.rate, providerbridge.UsageMetrics{BillableCalls: tc.calls, TotalTokens: tc.tokens})
+		if (tc.want < 0) != (err != nil) || (err == nil && cost != tc.want) {
+			t.Errorf("%+v: %d %v", tc, cost, err)
+		}
+	}
+}
 
 func TestStoreAuthAndBillingLifecycle(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "platform.json")
@@ -71,6 +85,31 @@ func TestStoreAuthAndBillingLifecycle(t *testing.T) {
 	// Remaining balance 3 < BaseCreditsPerCall 5 -> CheckBalanceForProvider must reject
 	if _, _, err := st.CheckBalanceForProvider(user.UserID, "prov-1"); err == nil {
 		t.Fatalf("expected insufficient_credits error")
+	}
+}
+
+func TestProviderChangeDoesNotCarryCredentialsToAnotherOrigin(t *testing.T) {
+	s, err := OpenStore("", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := RegisteredProvider{ProviderID: "p", BaseURL: "https://one.example.invalid", APIKey: "test-key"}
+	if _, err := s.UpsertProvider(p); err != nil {
+		t.Fatal(err)
+	}
+	p.APIKey = ""
+	kept, err := s.UpsertProvider(p)
+	if err != nil || !kept.HasAPIKey || kept.APIKey != "" {
+		t.Fatal("same endpoint lost its key or exposed it")
+	}
+	p.BaseURL = "https://two.example.invalid"
+	changed, err := s.UpsertProvider(p)
+	if err != nil || changed.HasAPIKey {
+		t.Fatal("credentials transferred across provider URLs")
+	}
+	p.BaseCreditsPerCall = -1
+	if _, err := s.UpsertProvider(p); err == nil {
+		t.Fatal("negative rate accepted")
 	}
 }
 

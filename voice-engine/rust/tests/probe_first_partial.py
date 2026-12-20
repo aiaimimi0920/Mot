@@ -25,20 +25,19 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def probe_scope(child):
+    from sherpa_children import probe_job
+    return probe_job(child)
+
+
 def run_probe(command, env, log):
-    # Kill only this owned process tree on timeout/cancel; killing the parent
-    # alone would bypass Rust Drop and leave the model worker behind on Windows.
+    # Cancel only the private Job, not a PID tree containing historical children.
     with subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT,
                           creationflags=subprocess.CREATE_NO_WINDOW) as child:
-        try:
+        with probe_scope(child):
             code = child.wait(timeout=600)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt):
-            if child.poll() is None:
-                subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"],
-                               stdout=log, stderr=subprocess.STDOUT, check=True)
-            raise
-        if code:
-            raise subprocess.CalledProcessError(code, command)
+            if code:
+                raise subprocess.CalledProcessError(code, command)
 
 
 def summarize(values):
@@ -49,7 +48,26 @@ def summarize(values):
             "p90": values[math.ceil(.9 * len(values)) - 1]}
 
 
-def read_stages(path, wire_only=False):
+def check_live_window(where, t):
+    # Older frozen logs predate explicit release observations. New probes
+    # preserve all three boundaries, including for unsuccessful live trials.
+    markers = ("release_ticks", "tail_ticks", "stop_ticks")
+    if not any(k in t for k in markers):
+        return
+    times = [t["feed_ticks"], *(t.get(k) for k in markers)]
+    if any(type(x) is not int for x in times) or times != sorted(times):
+        raise ValueError(f"{where}: incomplete or reversed release anchors")
+    _, release, tail, stop = times
+    received = t.get("received_ticks")
+    event = t.get("event_ticks")
+    if type(received) is int and received >= release:
+        phase = "stop read" if received >= stop else "tail poll" if received >= tail else "release queue"
+        raise ValueError(f"{where}: no nonempty partial before release; first received in {phase}")
+    if type(event) is int and event >= release:
+        raise ValueError(f"{where}: first subtitle emitted after release")
+
+
+def read_anchors(path):
     timings = {}
     pending = None
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -58,18 +76,30 @@ def read_stages(path, wire_only=False):
                 raise ValueError(f"{path}: duplicate stages")
             pending = json.loads(line.split("=", 1)[1])
         elif match := re.match(r"(.+\.wav) reply_ms=", line):
-            if pending is None:
-                raise ValueError(f"{path}: no first-result stages")
+            if pending is None or match[1] in timings:
+                raise ValueError(f"{path}: missing or repeated first-result stages")
             timings[match[1]] = pending
             pending = None
+    if pending is not None:
+        raise ValueError(f"{path}: trailing first-result stages")
+    return timings
+
+
+def read_stages(path, wire_only=False):
+    timings = read_anchors(path)
     rows = read_run(path, require_feedback=True)
-    if timings.keys() != rows.keys() or pending is not None:
+    if timings.keys() != rows.keys():
         raise ValueError(f"{path}: incomplete first-result stages")
     result = {}
     for name, row in rows.items():
         t = timings[name]
         if t["clock"] != "QueryPerformanceCounter" or t["frequency"] <= 0:
             raise ValueError(f"{path}/{name}: invalid engine clock")
+        check_live_window(f"{path}/{name}", t)
+        if t.get("received_ticks") is None:
+            raise ValueError(f"{path}/{name}: no nonempty partial received")
+        if t.get("event_ticks") is None:
+            raise ValueError(f"{path}/{name}: nonempty partial received but no live subtitle emitted")
         base_anchors = [t["feed_ticks"], t["received_ticks"], t["event_ticks"]]
         if any(type(x) is not int for x in base_anchors) or base_anchors != sorted(base_anchors):
             raise ValueError(f"{path}/{name}: invalid engine timestamp order")
@@ -201,6 +231,8 @@ def main():
                 "clock": "QueryPerformanceCounter", "quantiles": "P50 median; P90 nearest-rank"}
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     env = os.environ.copy()
+    # Model-type comparisons have their own harness and per-utterance checks.
+    env.pop("MOT_PTT_PROBE_MODEL_TYPE", None)
     env.update(MOT_PTT_PROBE_WAV_DIR=str(args.wavs), MOT_PTT_PROBE_TAIL_MS="360",
                MOT_PTT_PROBE_FIRST_STAGES="1", MOT_SHERPA_WORKER_EXE=str(args.worker),
                MOT_PTT_PROBE_WORKER_TAIL_MS=str(args.worker_tail_ms),

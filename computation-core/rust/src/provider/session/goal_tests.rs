@@ -1,6 +1,7 @@
 use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::channel;
 
 fn accept_plan(listener: &TcpListener, mode: &str) -> TcpStream {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -64,6 +65,7 @@ fn finish_plan(mut stream: TcpStream, text: &str) {
 
 fn context(rev: u64, phase: u64, second_ready: bool) -> Value {
     json!({
+        "slot_id": "s1",
         "epoch": 2, "rev": rev, "state_brief": {"phase": phase},
         "active_methods": [
             {"method_id": "#01", "actor": "player", "readiness": "ready"},
@@ -175,6 +177,7 @@ fn scripted_goal(effect: Value, verify: bool, staged: bool, noop: bool) {
                     release.send(()).unwrap();
                 }
                 json!({
+                    "queue_id": payload["queue_id"],
                     "queue_state": "completed",
                     "step_receipts": [{"step_index": 0, "method_id": expected, "actor": "player",
                         "state": "succeeded", "effect_summary": effect}],

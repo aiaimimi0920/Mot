@@ -1,100 +1,7 @@
-use super::ProviderSession;
 use crate::provider::{PlanOutput, PlannedStep};
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-
-pub(super) struct GoalFence<'a> {
-    session: &'a Arc<Mutex<ProviderSession>>,
-    generation: u64,
-    epoch: u64,
-}
-
-impl<'a> GoalFence<'a> {
-    pub(super) fn new(
-        session: &'a Arc<Mutex<ProviderSession>>,
-        generation: u64,
-        epoch: u64,
-    ) -> Self {
-        Self {
-            session,
-            generation,
-            epoch,
-        }
-    }
-
-    fn matches(&self, s: &ProviderSession) -> bool {
-        s.state == "active"
-            && s.goal_generation == self.generation
-            && (self.epoch == 0 || s.memory_epoch == self.epoch)
-    }
-
-    pub(super) fn is_live(&self) -> bool {
-        self.session.lock().is_ok_and(|s| self.matches(&s))
-    }
-
-    pub(super) fn fenced_send(
-        &self,
-        send: impl FnOnce() -> bool + Send + 'static,
-    ) -> JoinHandle<bool> {
-        let session = Arc::clone(self.session);
-        let (generation, epoch) = (self.generation, self.epoch);
-        std::thread::spawn(move || GoalFence::new(&session, generation, epoch).is_live() && send())
-    }
-
-    pub(super) fn set_queue(&self, queue_id: String) -> bool {
-        let Ok(mut s) = self.session.lock() else {
-            return false;
-        };
-        if !self.matches(&s) {
-            return false;
-        }
-        s.active_goal_queue_id = Some(queue_id);
-        true
-    }
-
-    pub(super) fn settle_queue(&self, cancelled: bool) -> bool {
-        let Ok(mut s) = self.session.lock() else {
-            return false;
-        };
-        if !self.matches(&s) {
-            return false;
-        }
-        if cancelled {
-            interrupt_goal(&mut s);
-            return false;
-        }
-        s.active_goal_queue_id = None;
-        true
-    }
-}
-
-pub(super) fn interrupt_goal(s: &mut ProviderSession) {
-    s.goal_generation += 1;
-    s.active_goal_round = 0;
-    s.active_goal_objective = None;
-    s.active_goal_queue_id = None;
-}
-
-// Confirmation can overlap the original goal's final cleanup. Its ownership
-// must not be erased by that goal's flight guard or clear a newer player's goal.
-pub(super) struct ConfirmationFlightGuard {
-    pub(super) arc_s: Arc<Mutex<ProviderSession>>,
-    pub(super) queue_id: String,
-}
-
-impl Drop for ConfirmationFlightGuard {
-    fn drop(&mut self) {
-        if let Ok(mut s) = self.arc_s.lock() {
-            s.active_goals_in_flight = s.active_goals_in_flight.saturating_sub(1);
-            if s.confirmation_queue_id.as_deref() == Some(&self.queue_id) {
-                s.confirmation_queue_id = None;
-            }
-            s.last_active_ms = super::now_ms();
-        }
-    }
-}
 
 #[derive(Default)]
 pub(super) struct ChatDeliveries {
@@ -139,16 +46,23 @@ impl ChatDeliveries {
     }
 }
 
-#[derive(PartialEq)]
 pub(super) struct EvidenceSignature {
     pub(super) observation_count: u64,
     pub(super) cold_entry_count: usize,
     pub(super) active_methods: Value,
 }
 
+impl PartialEq for EvidenceSignature {
+    fn eq(&self, other: &Self) -> bool {
+        self.observation_count == other.observation_count
+            && self.cold_entry_count == other.cold_entry_count
+            && super::reaction_grants::same_grants(&self.active_methods, &other.active_methods)
+    }
+}
+
 struct SettledTransition {
     before_brief: Value,
-    first_step: PlannedStep,
+    steps: Vec<PlannedStep>,
     after_brief: Value,
     evidence_sig: EvidenceSignature,
     unproductive: bool,
@@ -163,13 +77,15 @@ impl GoalProgress {
     pub(super) fn repeats_stall(
         &self,
         brief: &Value,
-        first_step: &PlannedStep,
+        steps: &[PlannedStep],
         sig: &EvidenceSignature,
     ) -> bool {
+        // Only the settled sequence is known to stall. A corrected route may
+        // share its first step, but appending work after a known loop is not a fix.
         self.settled.iter().any(|t| {
             t.unproductive
                 && &t.before_brief == brief
-                && &t.first_step == first_step
+                && steps.starts_with(&t.steps)
                 && &t.evidence_sig == sig
         })
     }
@@ -177,11 +93,11 @@ impl GoalProgress {
     pub(super) fn record_settlement(
         &mut self,
         before: Value,
-        first_step: &PlannedStep,
+        steps: &[PlannedStep],
         after: &Value,
         before_sig: EvidenceSignature,
         after_sig: &EvidenceSignature,
-        soft_noop: bool,
+        outcomes: &[Value],
     ) -> Option<&'static str> {
         if &before_sig != after_sig || !before.is_object() || !after.is_object() {
             self.settled.clear();
@@ -209,9 +125,22 @@ impl GoalProgress {
         if self.settled.len() == 8 {
             self.settled.pop_front();
         }
+        // Only a direct first-step obstruction implicates the prefix alone.
+        // Receipts are correlated by step_index, not their arrival order.
+        let mut soft_noop = false;
+        let mut path = steps;
+        for item in outcomes {
+            if soft_blocked(&item["effect_summary"]) {
+                soft_noop = true;
+                if item["step_index"] == 0 {
+                    path = &steps[..1];
+                    break;
+                }
+            }
+        }
         self.settled.push_back(SettledTransition {
             before_brief: before,
-            first_step: first_step.clone(),
+            steps: path.to_vec(),
             after_brief: after.clone(),
             evidence_sig: before_sig,
             unproductive,
@@ -229,7 +158,15 @@ impl GoalProgress {
 }
 
 pub(super) fn has_complete_receipts(receipts: &[Value], steps: &[PlannedStep]) -> bool {
-    if receipts.len() != steps.len() {
+    receipts.len() == steps.len()
+        && receipts_match_steps(receipts, steps)
+        && receipts.iter().all(|r| r["state"] == "succeeded")
+}
+
+// A failed queue may stop early. Still require a unique, exact association
+// with a submitted step before attributing even a negative outcome.
+pub(super) fn receipts_match_steps(receipts: &[Value], steps: &[PlannedStep]) -> bool {
+    if receipts.len() > steps.len() {
         return false;
     }
     let mut seen = 0u32;
@@ -242,9 +179,10 @@ pub(super) fn has_complete_receipts(receipts: &[Value], steps: &[PlannedStep]) -
         };
         let bit = 1 << index;
         if seen & bit != 0
-            || receipt["state"].as_str() != Some("succeeded")
             || receipt["method_id"].as_str() != Some(step.method_id.as_str())
             || receipt["actor"].as_str() != Some(step.actor.as_str())
+            || !matches!(receipt["effect_summary"], Value::Null | Value::Object(_))
+            || !matches!(receipt["failure_reason"], Value::Null | Value::String(_))
         {
             return false;
         }
@@ -328,10 +266,12 @@ mod tests {
             cold_entry_count: entries,
             active_methods: json!([grant]),
         };
-        let step = |amount| PlannedStep {
-            method_id: "#01".into(),
-            actor: "player".into(),
-            args: json!({"amount": amount}),
+        let step = |amount| {
+            [PlannedStep {
+                method_id: "#01".into(),
+                actor: "player".into(),
+                args: json!({"amount": amount}),
+            }]
         };
         let (a, b) = (json!({"state": "a"}), json!({"state": "b"}));
         let mut progress = GoalProgress::default();
@@ -342,7 +282,7 @@ mod tests {
                 &b,
                 sig(0, 0, "ready"),
                 &sig(0, 0, "ready"),
-                false
+                &[]
             )
             .is_none());
         assert!(progress
@@ -352,7 +292,7 @@ mod tests {
                 &a,
                 sig(0, 0, "ready"),
                 &sig(0, 0, "ready"),
-                false
+                &[]
             )
             .is_some());
         assert!(progress.repeats_stall(&a, &step(1), &sig(0, 0, "ready")));
@@ -361,6 +301,7 @@ mod tests {
         for changed in [sig(1, 0, "ready"), sig(0, 1, "ready"), sig(0, 0, "staged")] {
             assert!(!progress.repeats_stall(&a, &step(1), &changed));
         }
+        let blocked = [json!({"step_index":0,"effect_summary":{"blocked":true}})];
         assert!(progress
             .record_settlement(
                 a.clone(),
@@ -368,7 +309,7 @@ mod tests {
                 &a,
                 sig(0, 0, "ready"),
                 &sig(1, 0, "ready"),
-                true
+                &blocked
             )
             .is_none());
         assert!(progress
@@ -378,7 +319,7 @@ mod tests {
                 &a,
                 sig(1, 0, "ready"),
                 &sig(1, 0, "ready"),
-                true
+                &blocked
             )
             .is_some());
         assert!(progress.repeats_stall(&a, &step(3), &sig(1, 0, "ready")));
@@ -389,11 +330,41 @@ mod tests {
                 &a,
                 sig(1, 0, "ready"),
                 &sig(1, 0, "ready"),
-                false,
+                &[],
             );
         }
         assert_eq!(progress.settled.len(), 8);
         assert!(!progress.repeats_stall(&a, &step(0), &sig(1, 0, "ready")));
+    }
+
+    #[test]
+    fn stall_matches_the_settled_prefix_including_arguments_and_actor() {
+        let evidence = || EvidenceSignature {
+            observation_count: 0,
+            cold_entry_count: 0,
+            active_methods: json!([]),
+        };
+        let step = |actor: &str, n| PlannedStep {
+            method_id: "#01".into(),
+            actor: actor.to_owned(),
+            args: json!({"n":n}),
+        };
+        let state = json!({"phase": 1});
+        let mut progress = GoalProgress::default();
+        let batch = [step("player", 1), step("companion", 2)];
+        assert!(progress
+            .record_settlement(state.clone(), &batch, &state, evidence(), &evidence(), &[],)
+            .is_some());
+        let stalls = |steps: &[PlannedStep]| progress.repeats_stall(&state, steps, &evidence());
+        assert!(stalls(&batch));
+        assert!(stalls(&[
+            batch[0].clone(),
+            batch[1].clone(),
+            step("player", 3)
+        ]));
+        assert!(!stalls(&[batch[0].clone(), step("companion", 3)]));
+        assert!(!stalls(&[batch[0].clone(), step("player", 2)]));
+        assert!(!stalls(&batch[..1]));
     }
 
     #[test]
@@ -439,6 +410,8 @@ mod tests {
             ("method_id", json!("#other")),
             ("step_index", json!(1)),
             ("state", json!("failed")),
+            ("effect_summary", json!("success")),
+            ("failure_reason", json!({})),
         ] {
             let mut mismatched = receipts.clone();
             mismatched[0][field] = value;

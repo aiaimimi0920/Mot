@@ -260,13 +260,16 @@ fn memory_local_cache_reuses_only_current_namespace_and_clear_discards_it() {
     wire.join().unwrap();
 }
 
+#[track_caller]
 fn respond(mut stream: TcpStream, value: Value) {
     let text = value.to_string();
-    write!(
-        stream,
+    // Send headers and the small JSON payload together. Formatting directly to
+    // TcpStream can split one fixture response into several delayed writes.
+    let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
         text.len()
-    ).unwrap();
+    );
+    stream.write_all(response.as_bytes()).unwrap();
 }
 
 #[test]
@@ -490,4 +493,168 @@ fn memory_hybrid_explicit_goal_sends_only_authorized_data_to_remote_then_planner
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(matches!(remote.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn lexical_streaming_matches_token_reference_across_multilingual_corpus() {
+    let ref_lexical = |records: &[String], routes: &[HashSet<String>], clause_count: usize| {
+        let terms: HashSet<_> = routes.iter().flatten().map(String::as_str).collect();
+        if terms.is_empty() || records.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let docs: Vec<_> = records
+            .iter()
+            .map(|text| {
+                let words = memory_rank::tokens(text, 4096, 512);
+                let n = words.len();
+                let mut counts = HashMap::new();
+                for word in words {
+                    if terms.contains(word.as_str()) {
+                        *counts.entry(word).or_insert(0usize) += 1;
+                    }
+                }
+                let mut counts: Vec<_> = counts.into_iter().collect();
+                counts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                (n, counts)
+            })
+            .collect();
+        let average =
+            (docs.iter().map(|(n, _)| n).sum::<usize>() as f64 / docs.len() as f64).max(1.0);
+        let mut frequencies = HashMap::new();
+        for (_, words) in &docs {
+            for (word, _) in words {
+                *frequencies.entry(word.as_str()).or_insert(0usize) += 1;
+            }
+        }
+        let mut anchors = Vec::new();
+        let rankings: Vec<Vec<usize>> = routes
+            .iter()
+            .enumerate()
+            .map(|(lane, terms)| {
+                let mut ranked = Vec::new();
+                let is_clause = (1..=clause_count).contains(&lane);
+                let strong_at = 2.max(terms.len().div_ceil(2));
+                for (index, (length, counts)) in docs.iter().enumerate() {
+                    let mut matched = 0;
+                    let score: f64 = counts
+                        .iter()
+                        .filter(|(term, _)| terms.contains(term))
+                        .map(|(term, count)| {
+                            matched += 1;
+                            let df = frequencies[term.as_str()] as f64;
+                            let idf = (1.0 + (docs.len() as f64 - df + 0.5) / (df + 0.5)).ln();
+                            let tf = *count as f64;
+                            idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * *length as f64 / average))
+                        })
+                        .sum();
+                    if score > 0.0 {
+                        ranked.push((index, score, matched >= strong_at));
+                    }
+                }
+                ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+                if is_clause {
+                    if let Some(&(anchor, _, _)) = ranked.iter().find(|row| row.2) {
+                        if !anchors.contains(&anchor) {
+                            anchors.push(anchor);
+                        }
+                    }
+                }
+                ranked.into_iter().map(|(index, _, _)| index).collect()
+            })
+            .collect();
+        if anchors.len() < 2 {
+            anchors.clear();
+        }
+        (rankings, anchors)
+    };
+
+    let mut records: Vec<String> = (0..128)
+        .map(|i| {
+            format!(
+                "记录#{i}：琥珀舱门与白铜铃 seal_{}，北侧走廊 copper_latch UPPER_KEY_{} café_{} abc中文 状态={}，İstanbul Βήτα 𠀀𠀁。",
+                i % 7,
+                i % 5,
+                i % 4,
+                if i % 3 == 0 { "open" } else { "locked" }
+            )
+        })
+        .collect();
+    records.push(format!("{} tail_beyond_limit", "长文本_token ".repeat(420)));
+    for (q, ref_state) in [
+        (
+            "先检查琥珀舱门与白铜铃；再核对 copper_latch，用它开门",
+            "copper_latch seal_3",
+        ),
+        ("İstanbul Βήτα 𠀀𠀁 café_2 UPPER_KEY_3 abc中文", ""),
+        ("长文本_token tail_beyond_limit", ""),
+        ("不存在的词条 xyz_none", ""),
+    ] {
+        let routes = memory_rank::query_routes(q, ref_state);
+        assert_eq!(
+            memory_rank::lexical(&records, &routes.terms, routes.clause_count),
+            ref_lexical(&records, &routes.terms, routes.clause_count),
+            "query={q}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "manual paired release benchmark"]
+fn perf_memory_hybrid_recall_384() {
+    let mut candidates = Vec::with_capacity(384);
+    for i in 0..384usize {
+        let rec = match i % 6 {
+            0 => json!({
+                "rev": i + 1,
+                "timeline": "main",
+                "seen": {
+                    "hall": {
+                        "door_id": format!("gate_{}", i % 12),
+                        "name": if i == 18 { "琥珀舱门" } else { "玄铁偏门" },
+                        "note": format!("巡检记录 {i}：北侧走廊气压稳定，封条完好。")
+                    }
+                }
+            })
+            .to_string(),
+            1 => json!({
+                "rev": i + 1,
+                "timeline": "main",
+                "seen": {
+                    "relic": {
+                        "item_id": format!("bell_{}", i % 9),
+                        "label": if i == 73 { "白铜铃" } else { "青铜铎" },
+                        "detail": if i == 199 {
+                            "copper latch linked to north corridor seal"
+                        } else {
+                            "ordinary resonance fixture in storage"
+                        }
+                    }
+                }
+            })
+            .to_string(),
+            2 => json!({"assistant_note": format!("第 {i} 轮阶段小结：玩家仍在探索大厅东翼机关与排水阀。")})
+                .to_string(),
+            _ => format!(
+                "环境观测 #{i}：水位 {} 刻度，风向偏北，蒸汽管道阀门处于常规闭合位置，未见异常声响。",
+                (i * 7) % 40
+            ),
+        };
+        candidates.push(rec);
+    }
+    // Include realistic exact repeats so deduplication + representative narrowing are exercised too.
+    candidates[300] = candidates[120].clone();
+    candidates[350] = candidates[180].clone();
+
+    let query = "先检查琥珀舱门与白铜铃的封印状态；再去北侧走廊核对 copper latch，用它打开通道";
+    let ref_state = "azure conduit copper latch";
+    let out = memory_recall::select_hybrid(candidates.clone(), query, ref_state, None);
+    assert!(!out.is_empty() && out.len() <= 24);
+    crate::provider::perf::measure("memory-hybrid-recall-384", 120, || {
+        std::hint::black_box(memory_recall::select_hybrid(
+            std::hint::black_box(candidates.clone()),
+            std::hint::black_box(query),
+            std::hint::black_box(ref_state),
+            None,
+        ));
+    });
 }

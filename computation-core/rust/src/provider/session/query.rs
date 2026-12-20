@@ -63,17 +63,19 @@ impl QueryRound {
 
     pub(super) fn take_or_run(&self, specs: &[ContextQuerySpec]) -> QueryResult {
         let prefetched = self.result.lock().unwrap().take();
-        prefetched.unwrap_or_else(|| self.run(specs))
+        prefetched.unwrap_or_else(|| self.run(specs, || true))
     }
 
     // Called by the planner worker before it publishes Done; streamed steps can
     // already be executing on the session worker. Never hold a lock across RPC.
-    pub(super) fn prefetch(&self, specs: &[ContextQuerySpec]) {
-        let batch = self.run(specs);
-        *self.result.lock().unwrap() = Some(batch);
+    pub(super) fn prefetch(&self, specs: &[ContextQuerySpec], wanted: impl Fn() -> bool) {
+        let batch = self.run(specs, &wanted);
+        if wanted() && self.is_live() {
+            *self.result.lock().unwrap() = Some(batch);
+        }
     }
 
-    fn run(&self, specs: &[ContextQuerySpec]) -> QueryResult {
+    fn run(&self, specs: &[ContextQuerySpec], wanted: impl Fn() -> bool) -> QueryResult {
         let mut result = QueryResult::default();
         let mut attempts = 0;
         for spec in specs {
@@ -82,7 +84,7 @@ impl QueryRound {
             }
             {
                 let mut budget = self.budget.lock().unwrap();
-                if !result.started && budget.batches >= 4 {
+                if !wanted() || (!result.started && budget.batches >= 4) {
                     break;
                 }
                 if !budget.attempted.insert(spec.dedup_signature()) {
@@ -100,7 +102,7 @@ impl QueryRound {
                 Some(&self.session_id),
                 spec.to_wire_json(),
             );
-            if !self.is_live() {
+            if !wanted() || !self.is_live() {
                 break;
             }
             match reply {

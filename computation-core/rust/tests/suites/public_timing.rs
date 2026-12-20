@@ -73,7 +73,9 @@ fn public_timing_legacy_withdrawal_replay_and_epoch_boundary() {
             json!({"mode":"read_only","epoch":1,"rev":3,
             "turn":4,"status":"Playing","suggestion":null,"companion":null,"chat_delivered":false})
         );
-        for rev in [2, 3, 3] {
+        snapshot(h, 1, 2, p.clone());
+        assert_eq!(a.command(&op), Err("stale_context"));
+        for rev in [3, 3] {
             snapshot(h, 1, rev, p.clone());
             assert!(a.command(&op).unwrap().get("local_note").is_none());
         }

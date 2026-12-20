@@ -98,7 +98,7 @@ class SokobanPlannerTests(unittest.TestCase):
                 decision = plan_sokoban([capability()], context(LEVEL_A, command))
                 self.assertFalse(decision.planned_steps)
                 self.assertIsNone(decision.reply_text)
-        for command in ("solve", "SOKOBAN", "移动箱子", "推箱"):
+        for command in ("solve", "solve Sokoban", "将所有箱子推到目标位置", "请帮我完成推箱子"):
             with self.subTest(command=command):
                 self.assertTrue(plan_sokoban([capability()], context(LEVEL_A, command)).planned_steps)
 
@@ -181,7 +181,7 @@ class SokobanPlannerTests(unittest.TestCase):
         result = HeuristicReferencePlanner().plan([], legacy, [])
         self.assertEqual([step.method_id for step in result.planned_steps], ["#05", "#06"])
         legacy.state_brief["sokoban"] = None
-        legacy.player_command = "推箱子"
+        legacy.player_command = "请帮我完成推箱子"
         result = HeuristicReferencePlanner().plan([], legacy, [])
         self.assertEqual(result.goal_status, "blocked")
         self.assertFalse(result.planned_steps)

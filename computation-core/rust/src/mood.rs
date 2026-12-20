@@ -4,6 +4,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpStream},
@@ -161,41 +162,64 @@ impl Round {
         prior_win: bool,
         model: Option<&dyn CompanionModel>,
     ) -> Result<Value> {
-        self.validate(&f)?;
+        self.observe_cow(Cow::Owned(f), now, voice, prior_win, model)
+    }
+
+    pub(crate) fn observe_ref(
+        &mut self,
+        f: &Frame,
+        now: Instant,
+        voice: Voice,
+        prior_win: bool,
+        model: Option<&dyn CompanionModel>,
+    ) -> Result<Value> {
+        self.observe_cow(Cow::Borrowed(f), now, voice, prior_win, model)
+    }
+
+    fn observe_cow(
+        &mut self,
+        f: Cow<'_, Frame>,
+        now: Instant,
+        voice: Voice,
+        prior_win: bool,
+        model: Option<&dyn CompanionModel>,
+    ) -> Result<Value> {
+        let f_ref = f.as_ref();
+        self.validate(f_ref)?;
         if let Some(old) = self.current() {
-            if f == *old {
+            if *f_ref == *old {
                 return Ok(Value::Null);
             }
             // A lease/availability refresh with identical public content isn't
             // a new turn. Keep the adjacent frame that explains a new choice.
-            if old.epoch == f.epoch
-                && old.turn == f.turn
-                && old.status == f.status
-                && old.legal == f.legal
-                && old.reason == f.reason
+            if old.epoch == f_ref.epoch
+                && old.turn == f_ref.turn
+                && old.status == f_ref.status
+                && old.legal == f_ref.legal
+                && old.reason == f_ref.reason
             {
-                self.history.back_mut().expect("current frame").0 = f;
+                self.history.back_mut().expect("current frame").0.rev = f_ref.rev;
                 return Ok(Value::Null);
             }
-            if f.epoch != old.epoch {
+            if f_ref.epoch != old.epoch {
                 *self = Self::default();
             }
         }
-        if !f.legal.is_empty() {
+        if !f_ref.legal.is_empty() {
             self.explained_stop = false;
         }
-        let stop = f
+        let stop = f_ref
             .reason
-            .filter(|r| f.legal.is_empty() && crate::sokoban::explanation(r).is_some());
+            .filter(|r| f_ref.legal.is_empty() && crate::sokoban::explanation(r).is_some());
         let prev = self.history.back().map(|entry| &entry.0);
-        let cue = match f.status {
+        let cue = match f_ref.status {
             Status::Playing if stop.is_some() || self.explained_stop => {
                 stop.filter(|_| !self.explained_stop).map(Cue::AdviceStop)
             }
-            Status::Won if witnessed(prev, &f) => Some(Cue::Win),
-            Status::Lost if witnessed(prev, &f) => Some(Cue::Retry),
+            Status::Won if witnessed(prev, f_ref) => Some(Cue::Win),
+            Status::Lost if witnessed(prev, f_ref) => Some(Cue::Retry),
             Status::Playing if prev.is_none() => Some(Cue::Welcome),
-            Status::Playing if prev.is_some_and(|p| p.turn.checked_add(1) == Some(f.turn)) => {
+            Status::Playing if prev.is_some_and(|p| p.turn.checked_add(1) == Some(f_ref.turn)) => {
                 Some(Cue::Progress)
             }
             _ => None,
@@ -248,8 +272,9 @@ impl Round {
                 }
                 (Cue::Retry, _) if prev.is_none() => "这局已经结束了。不着急开始下一局。",
                 (Cue::Progress, _)
-                    if f.reason.is_none()
-                        && prev.is_some_and(|p| f.legal.iter().any(|s| !p.legal.contains(s))) =>
+                    if f_ref.reason.is_none()
+                        && prev
+                            .is_some_and(|p| f_ref.legal.iter().any(|s| !p.legal.contains(s))) =>
                 {
                     [
                         "现在多了一个可选走法。你来决定要不要试。",
@@ -267,7 +292,7 @@ impl Round {
         if self.history.len() == 16 {
             self.history.pop_front();
         }
-        self.history.push_back((f, speak));
+        self.history.push_back((f.into_owned(), speak));
         Ok(msg)
     }
 }

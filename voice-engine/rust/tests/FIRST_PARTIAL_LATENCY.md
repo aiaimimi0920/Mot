@@ -52,7 +52,7 @@ worker `stop` 到收到真实非空 `final`。这些都不等于实体键盘到�
 
 ```powershell
 $mot = 'C:/Users/Public/Project/Mot/voice-engine/rust'
-$talk = 'C:/Users/Public/nas_home/AI/GameEditor/Neuro/Talk'
+$talk = 'C:/Users/Public/Project/Mot/Talk'
 $installed = 'C:/Users/vmjcv/AppData/Local/Talk/runtime/0893aebd04fc43e3769007bf4ef725ec8056f20b918a322098d585a9521b7aec'
 $model = 'C:/Users/vmjcv/AppData/Local/Talk/models/sherpa-onnx/zipformer-zh-en-punct-int8-480ms'
 $out = 'C:/Users/Public/nas_home/AI/GameEditor/linshi/mot-first-' + (Get-Date -Format yyyyMMdd-HHmmss)

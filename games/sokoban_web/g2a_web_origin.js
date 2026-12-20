@@ -130,6 +130,8 @@ export class WebOriginSDK {
     this.modules = new Map();
     this.inFlight = new Map();
     this.ledger = new Map();
+    // Payload bindings expire with their bounded execution receipts.
+    this.chatFingerprints = new WeakMap();
     this.pendingSettled = [];
     this.lastSentMethods = new Map();
     this.lastBriefDigest = "";
@@ -290,11 +292,30 @@ export class WebOriginSDK {
 
   async handleOriginExecute(req) {
     if (req.kind === "cancel") return this.cancelInFlightStep(req.execution_id);
+    const cached = this.ledger.get(req.execution_id);
     if (req.kind === "deliver_chat") {
-      this.onChatDelivered?.(String(req.args?.audience ?? "player_only"), String(req.args?.text ?? ""));
-      return { execution_id: req.execution_id, state: "succeeded" };
+      const fail = (failure_reason) => ({ execution_id: req.execution_id, state: "failed", failure_reason });
+      if (typeof req.execution_id !== "string" || !req.execution_id.trim() ||
+          req.slot_id !== this.slotId || req.epoch !== this.currentEpoch) return fail("invalid_chat_context");
+      if (typeof req.args?.text !== "string" || !req.args.text.trim()) return fail("invalid_chat_text");
+      const fingerprint = canonicalizeJcs(req);
+      if (cached) return this.chatFingerprints.get(cached) === fingerprint ? cached : fail("execution_id_conflict");
+      let reply;
+      try {
+        if (!this.onChatDelivered) throw new Error("chat_handler_missing");
+        this.onChatDelivered(String(req.args.audience ?? "player_only"), req.args.text);
+        reply = { execution_id: req.execution_id, state: "succeeded" };
+      } catch {
+        // If a renderer failed after displaying, a retry must not print the line again.
+        reply = fail("chat_handler_error");
+      }
+      this.chatFingerprints.set(reply, fingerprint);
+      this.storeLedgerReply(reply);
+      return reply;
     }
-    if (this.ledger.has(req.execution_id)) return this.ledger.get(req.execution_id);
+    if (cached) return this.chatFingerprints.has(cached)
+      ? { execution_id: req.execution_id, state: "failed", failure_reason: "execution_id_conflict" }
+      : cached;
 
     const reg = req.method_id ? this.capabilities.get(req.method_id) : null;
     if (req.epoch !== this.currentEpoch || !reg || !req.actor || !this.actors.has(req.actor)) {

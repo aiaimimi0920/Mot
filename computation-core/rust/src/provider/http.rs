@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod downlink;
 
 const HEADER_LIMIT: u64 = 32 * 1024;
 const BODY_LIMIT: usize = 4 << 20;
@@ -152,7 +153,10 @@ fn handle_request(
                 &json!({"ok": false, "error": "hub_id_required"}),
             );
         };
-        return serve_relay_downlink(stream, service, hub_id, stop_flag);
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .map_err(|e| format!("sse_write_timeout: {e}"))?;
+        return downlink::serve(stream, &service.relay, hub_id, stop_flag);
     }
 
     if req.path == "/g2a/v1/relay/up" && req.method == "POST" {
@@ -191,6 +195,11 @@ fn handle_request(
         return write_json_response(&mut stream, 200, &service.info_json());
     }
 
+    if req.path == "/mot/v1/desktop/charges" {
+        let (status, body) = service.store.billing_response(&req.method, &req.body);
+        return write_json_response(&mut stream, status, &body);
+    }
+
     if req.method == "GET" && req.path == "/mot/v1/memory_stats" {
         return write_json_response(&mut stream, 200, &service.memory_stats_json());
     }
@@ -217,13 +226,7 @@ fn handle_request(
     }
 
     if req.method == "POST" && req.path == "/mot/v1/memories/clear" {
-        let body = if req.body.is_empty() {
-            json!({})
-        } else {
-            parse_json_body(&req.body)?
-        };
-        let slot_id = body["slot_id"].as_str().unwrap_or("");
-        return match service.clear_slot_memories(slot_id) {
+        return match clear_selected_slot(&service, &req.body) {
             Ok(res) => write_json_response(&mut stream, 200, &json!({"ok": true, "result": res})),
             Err(e) => write_json_response(&mut stream, 400, &json!({"ok": false, "error": e})),
         };
@@ -281,6 +284,11 @@ fn handle_request(
                     return write_json_response(&mut stream, 404, &json!({"ok": false, "error": e}))
                 }
             },
+            ("POST", [psid, op @ ("commands" | "command-receipt")]) => {
+                let (status, response) =
+                    service.command_response(psid, &req.body, *op == "command-receipt");
+                return write_json_response(&mut stream, status, &response);
+            }
             ("POST", [psid, "invoke"]) | ("POST", [psid, "events"]) => {
                 let body = if req.body.is_empty() {
                     json!({})
@@ -363,55 +371,6 @@ fn handle_request(
     )
 }
 
-fn serve_relay_downlink(
-    mut stream: &TcpStream,
-    service: &ProviderService,
-    hub_id: &str,
-    stop_flag: &AtomicBool,
-) -> Result<(), String> {
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let headers = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: text/event-stream\r\n",
-        "Cache-Control: no-cache\r\n",
-        "Connection: close\r\n",
-        "Access-Control-Allow-Origin: *\r\n",
-        "\r\n",
-        ": mot-provider-relay-ready\n\n"
-    );
-    stream
-        .write_all(headers.as_bytes())
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("sse_init_error: {e}"))?;
-
-    let rx = service.relay.subscribe_downlink(hub_id);
-    while !stop_flag.load(Ordering::Relaxed) {
-        match rx.recv_timeout(Duration::from_secs(15)) {
-            Ok(payload) => {
-                let frame = format!("data: {payload}\n\n");
-                if stream
-                    .write_all(frame.as_bytes())
-                    .and_then(|_| stream.flush())
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if stream
-                    .write_all(b": keepalive\n\n")
-                    .and_then(|_| stream.flush())
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    Ok(())
-}
-
 fn check_bearer(req: &HttpRequest, expected: &str) -> bool {
     let expected = expected.trim();
     if expected.is_empty() {
@@ -429,6 +388,17 @@ fn check_bearer(req: &HttpRequest, expected: &str) -> bool {
         return constant_time_eq(tok.trim().as_bytes(), expected.as_bytes());
     }
     false
+}
+
+fn clear_selected_slot(service: &ProviderService, raw: &[u8]) -> Result<Value, String> {
+    let body = parse_json_body(raw)?;
+    let slot_id = body
+        .get("slot_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|slot_id| !slot_id.is_empty())
+        .ok_or_else(|| "slot_id_required".to_string())?;
+    service.clear_slot_memories(slot_id)
 }
 
 fn parse_json_body(raw: &[u8]) -> Result<Value, String> {
@@ -609,6 +579,7 @@ fn write_json_response(
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         _ => "Error",
@@ -710,6 +681,54 @@ mod tests {
         }
         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_memory_clear_scope_preserves_all_save_slots() {
+        let service = ProviderService::new(crate::provider::ProviderConfig {
+            provider_id: "fixture".into(),
+            provider_name: "Fixture".into(),
+            listen_addr: "127.0.0.1:0".into(),
+            api_key: String::new(),
+            relay_token: String::new(),
+            planner_mode: "llm".into(),
+            db_path: ":memory:".into(),
+            ai: None,
+            pricing: Default::default(),
+            heartbeat_interval_sec: 5,
+            idle_evict_ms: 0,
+        })
+        .unwrap();
+        for (namespace, slot) in [("ns-one", "save-one"), ("ns-two", "save-two")] {
+            service
+                .store
+                .append_memory(namespace, "tenant", "player", slot, "seen", slot)
+                .unwrap();
+        }
+        for invalid in [
+            "",
+            "{",
+            "{}",
+            "[]",
+            r#"{"slot_id":null}"#,
+            r#"{"slot_id":7}"#,
+            r#"{"slot_id":false}"#,
+            r#"{"slot_id":[]}"#,
+            r#"{"slot_id":""}"#,
+            r#"{"slot_id":"  "}"#,
+            r#"{"all":true}"#,
+        ] {
+            assert!(
+                clear_selected_slot(&service, invalid.as_bytes()).is_err(),
+                "{invalid:?}"
+            );
+            assert_eq!(service.store.recall_recent("ns-one", 5), ["save-one"]);
+            assert_eq!(service.store.recall_recent("ns-two", 5), ["save-two"]);
+        }
+        let result = clear_selected_slot(&service, br#"{"slot_id":" save-one "}"#).unwrap();
+        assert_eq!(result["deleted_rows"], 1);
+        assert!(service.store.recall_recent("ns-one", 5).is_empty());
+        assert_eq!(service.store.recall_recent("ns-two", 5), ["save-two"]);
     }
 
     #[test]

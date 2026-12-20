@@ -178,30 +178,48 @@ func _read_loopback_reply(peer: StreamPeerTCP, listener: G2ALoopbackServer) -> D
 
 class FixtureVoiceController extends MotVoiceCompanionController:
 	func _ready() -> void:
+		_voice_token = "ab".repeat(32)
 		_trigger_status_poll()
 
 class VoiceLoopbackFixture extends G2ALoopbackServer:
 	var status_peers: Array[StreamPeerTCP] = []
+	var status_paths: Array[String] = []
 	var command_peers: Array[StreamPeerTCP] = []
 	var command_paths: Array[String] = []
 	var drop_next_stop := false
+	var authorized := true
 
 	func _parse_content_length(header_block: String) -> int:
 		return 0 if header_block.begins_with("GET ") else super._parse_content_length(header_block)
 
 	func _dispatch_http_request(peer: StreamPeerTCP, header_block: String, _body_text: String, _close_conn: bool) -> void:
+		authorized = authorized and header_block.contains("Authorization: Bearer " + "ab".repeat(32))
 		var request_line := header_block.get_slice("\r\n", 0)
 		var path := request_line.get_slice(" ", 1)
 		var reply := {"ok": true}
 		if request_line.begins_with("GET "):
+			reply["interaction_mode"] = "dual_active"
+			reply["vad_valid_after_seq"] = 0
+			reply["controller_epoch"] = 1
 			status_peers.append(peer)
+			status_paths.append(path)
 			# Leave the third poll parked until the test drops this reused connection.
-			if status_peers.size() == 3 or status_peers.size() > 4:
+			if status_peers.size() == 3 or status_peers.size() > 5:
 				return
 			reply["latest_seq"] = 0
+			if status_peers.size() == 2:
+				reply["capturing"] = true
+				reply["capture_mode"] = "hands_free_vad"
 			if status_peers.size() == 4:
-				reply["latest_seq"] = 2
-				reply["events"] = [{"seq": 1, "kind": "barge_in"}, {"seq": 2, "kind": "asr_final", "text": "已识别"}]
+				reply["latest_seq"] = 3
+				reply["events"] = [
+					{"seq": 1, "kind": "barge_in"},
+					{"seq": 2, "kind": "asr_partial", "text": "旧字幕", "trigger_mode": "push_to_talk"},
+					{"seq": 3, "kind": "asr_final", "text": "已识别"},
+				]
+			if status_peers.size() == 5:
+				reply["latest_seq"] = 4
+				reply["events"] = [{"seq": 4, "kind": "asr_partial", "text": "新一轮", "trigger_mode": "hands_free_vad"}]
 		else:
 			command_paths.append(path)
 			command_peers.append(peer)
@@ -210,7 +228,8 @@ class VoiceLoopbackFixture extends G2ALoopbackServer:
 					drop_next_stop = false
 					peer.disconnect_from_host()
 					return
-				reply.merge({"text": "已识别", "event_seq": 2, "asr_engine": "fixture", "barge_in_triggered": true})
+				var request: Dictionary = JSON.parse_string(_body_text)
+				reply.merge({"capture_id": request["capture_id"], "text": "已识别", "event_seq": 3, "asr_engine": "fixture", "barge_in_triggered": true})
 		var packet := JSON.stringify(reply).to_utf8_buffer()
 		var response := ("HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n" % packet.size()).to_ascii_buffer()
 		response.append_array(packet)
@@ -227,13 +246,17 @@ func _test_voice_keep_alive() -> void:
 		ctrl.voice_url = "http://127.0.0.1:%d/prefix/" % listener._bound_port
 		var commits: Array = []
 		var barge_ins: Array[bool] = []
+		var partials: Array[String] = []
 		ctrl.utterance_committed.connect(func(text, mode, engine, barged):
 			commits.append([text, mode, engine, barged, ctrl.dispatching_fast_ptt_commit]))
 		ctrl.barge_in_triggered.connect(func(_reason): barge_ins.append(ctrl.barge_in_precedes_fast_commit))
+		ctrl.partial_subtitle_changed.connect(func(text, _mode): partials.append(text))
 		root.add_child(ctrl)
 		var parked := await _wait_for_fixture(func(): return listener.status_peers.size() == 3)
 		_check(parked, "voice status did not start an independent long poll")
 		if parked:
+			_check(listener.status_paths[2] == "/prefix/voice/v1/controller?since_seq=0&wait_ms=70",
+				"active capture must keep a short event wait in flight")
 			_check(listener.status_peers[0] == listener.status_peers[1] and listener.status_peers[1] == listener.status_peers[2],
 				"voice status did not reuse its TCP connection")
 			ctrl.start_push_to_talk()
@@ -244,9 +267,10 @@ func _test_voice_keep_alive() -> void:
 			_check(listener.command_peers.size() == 2 and listener.command_peers[0] == listener.command_peers[1]
 				and listener.command_peers[0] != listener.status_peers[2], "voice commands did not reuse an independent TCP connection")
 			listener.status_peers[2].disconnect_from_host()
-			var recovered := await _wait_for_fixture(func(): return ctrl._latest_seq == 2)
+			var recovered := await _wait_for_fixture(func(): return ctrl._latest_seq == 4)
 			_check(recovered and listener.status_peers[3] != listener.status_peers[2]
 				and commits.size() == 1 and barge_ins == [true], "lost GET reply did not reconnect or replay-safe event dispatch changed")
+			_check(partials == ["新一轮"], "late partial overwrote the final or the next utterance was suppressed")
 
 			listener.drop_next_stop = true
 			ctrl.start_push_to_talk()
@@ -259,15 +283,25 @@ func _test_voice_keep_alive() -> void:
 				"/prefix/voice/v1/ptt/start", "/prefix/voice/v1/ptt/stop",
 				"/prefix/voice/v1/ptt/start", "/prefix/voice/v1/ptt/stop", "/prefix/voice/v1/ptt/cancel",
 			] and listener.command_peers[3] != listener.command_peers[4], "lost POST reply replayed a mutation or failed to cancel")
+			_check(listener.authorized, "voice credential missing on a command or long poll")
 		ctrl.free()
 	listener.stop_listener()
 	listener.origin_sdk.free()
 	listener.free()
 
 func _test_voice_boundary() -> void:
+	_test_voice_consent()
+	preload("res://tests/voice_scene_fence.gd").verify(_check)
 	var shell := Shell.new()
 	var ctrl := MotVoiceCompanionController.new()
 	shell.voice_ctrl = ctrl
+	ctrl._voice_token = "01".repeat(32)
+	ctrl.voice_url = "https://example.test/voice"
+	_check(ctrl._get_voice_endpoint().is_empty(), "voice credential allowed outside loopback")
+	ctrl.online = true
+	ctrl.start_push_to_talk()
+	_check(not ctrl.ptt_held and ctrl._cmd_queue.is_empty(), "PTT bypassed disabled microphone")
+	ctrl.interaction_mode = "push_to_talk_only"
 	shell._key_v_ptt_active = true
 	ctrl.start_push_to_talk()
 	shell.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
@@ -278,6 +312,55 @@ func _test_voice_boundary() -> void:
 	_check(ctrl._cmd_queue.size() == 1 and ctrl._cmd_queue[0]["attempt"] == 1, "failed cancel not queued for bounded retry")
 	ctrl.free()
 	shell.free()
+
+func _test_voice_consent() -> void:
+	var ctrl := MotVoiceCompanionController.new()
+	var delivered: Array = []
+	ctrl.utterance_committed.connect(func(text, _mode, _engine, _barged): delivered.append(text))
+	ctrl.partial_subtitle_changed.connect(func(text, _mode): delivered.append(text))
+	ctrl.barge_in_triggered.connect(func(reason): delivered.append(reason))
+	var poll := func(seq: int, fence: int, events: Array):
+		var data := {"ok":true, "controller_epoch":1, "interaction_mode":"dual_active", "latest_seq":seq,
+			"vad_valid_after_seq":fence, "events":events}
+		ctrl._on_poll_completed(true, 200, JSON.stringify(data).to_utf8_buffer())
+	var final := func(seq: int, text: String):
+		return {"seq":seq, "kind":"asr_final", "text":text, "trigger_mode":"hands_free_vad"}
+	poll.call(1, 0, [])
+	for i in range(32):
+		ctrl.speak_companion_reply("积压播报")
+	ctrl.set_interaction_mode("off")
+	ctrl.set_interaction_mode("dual_active")
+	ctrl.start_push_to_talk()
+	_check(not ctrl.ptt_held and ctrl._cmd_queue[0].get("input_mode") == "off" \
+		and ctrl._cmd_queue[1].get("input_mode") == "dual_active", "full command queue bypassed microphone off")
+	poll.call(2, 0, [final.call(2, "撤销中")])
+	ctrl._cmd_inflight = ctrl._cmd_queue.pop_front()
+	ctrl._on_cmd_completed(true, 200, JSON.stringify({"ok":true,"vad_valid_after_seq":5}).to_utf8_buffer())
+	ctrl._cmd_inflight = ctrl._cmd_queue.pop_front()
+	ctrl._on_cmd_completed(true, 200, JSON.stringify({"ok":true,"vad_valid_after_seq":6}).to_utf8_buffer())
+	poll.call(5, 0, [
+		{"seq":3, "kind":"barge_in", "trigger_mode":"hands_free_barge_in"},
+		{"seq":4, "kind":"asr_partial", "text":"旧预览", "trigger_mode":"hands_free_vad"},
+		final.call(5, "旧指令")])
+	poll.call(9, 8, [final.call(7, "平台已切换"), final.call(8, "上一轮"), final.call(9, "新指令")])
+	poll.call(9, 8, [final.call(9, "新指令")])
+	_check(delivered == ["新指令"], "old automatic input replayed across consent: " + str(delivered))
+	ctrl.set_interaction_mode("off")
+	ctrl.set_interaction_mode("dual_active")
+	ctrl._handle_failed_cmd(ctrl._cmd_queue.pop_front())
+	_check(ctrl._cmd_queue[0].get("input_mode") == "off" and ctrl._cmd_queue[0].get("attempt") == 1 \
+		and ctrl._cmd_queue.size() == 33, "unconfirmed microphone shutdown followed by automatic reopen")
+	ctrl.online = true
+	ctrl.set_interaction_mode("dual_active")
+	var reopen: Dictionary = JSON.parse_string(ctrl._cmd_queue[1]["body"])
+	_check(reopen.get("controller_epoch") == 1, "queued opening has no controller identity")
+	ctrl._on_poll_completed(true, 200, JSON.stringify({"ok":true, "controller_epoch":2,
+		"interaction_mode":"off", "latest_seq":10, "vad_valid_after_seq":9, "events":[final.call(10, "断线前")]}).to_utf8_buffer())
+	_check(delivered == ["新指令"] and ctrl._cmd_queue.size() == 33 and ctrl._controller_epoch == 2,
+		"replacement controller inherited old input or a queued reopening")
+	ctrl._on_poll_completed(true, 200, JSON.stringify({"ok":true, "interaction_mode":"dual_active"}).to_utf8_buffer())
+	_check(not ctrl.online and ctrl.interaction_mode == "off", "controller accepted status without an epoch")
+	ctrl.free()
 
 func _test_origin_boundary() -> void:
 	var sdk := G2AOriginSDK.new()
@@ -423,6 +506,33 @@ func _test_voice_visual_cache() -> void:
 	shell._set_feedback("ready", false)
 	_check(shell._ptt_btn.get_theme_stylebox(&"normal") == normal
 		and shell._feedback_panel.get_theme_stylebox(&"panel") == card, "returning to idle did not reuse resources")
+	shell.voice_ctrl.online = true
+	shell.voice_ctrl.active_asr_route = "local-sherpa/not-ready"
+	shell._refresh_voice_ui()
+	_check(shell._voice_status_label.text.begins_with("麦克风已关闭"), "boot state hid microphone revocation")
+	shell.voice_ctrl.interaction_mode = "push_to_talk_only"
+	shell._begin_ptt_interaction()
+	shell._set_feedback("已经显示的临时字幕", false, "push_to_talk")
+	shell._end_ptt_interaction()
+	_check(shell._voice_status_label.text.contains("未就绪") and shell._ptt_btn.text == "等待识别…",
+		"cold release incorrectly asked to release again or advertised ready ASR")
+	_check(shell._feedback_label.text == "已经显示的临时字幕", "release hid the partial subtitle")
+	shell._cancel_scene_ptt()
+	_check(shell._feedback_label.text == "本次收音已结束", "canceled partial left on screen")
+	shell._begin_ptt_interaction()
+	shell.voice_ctrl._dispatch_voice_event({"kind":"ptt_expired", "capture_id":shell.voice_ctrl._held_id})
+	shell._refresh_voice_ui()
+	_check(not shell.voice_ctrl.ptt_held and shell._feedback_label.text == "本次收音已结束",
+		"expired PTT still advertised recording")
+	shell._set_feedback("其他操作反馈", false)
+	shell._refresh_voice_ui()
+	_check(shell._feedback_label.text == "其他操作反馈", "idle voice refresh erased unrelated feedback")
+	var labels := {"local-sherpa/fixture": "Sherpa", "cloud-openai/fixture": "云端 STT",
+		"local-windows-sapi/zh-CN": "本地 SAPI", "": "状态未知"}
+	for route in labels:
+		shell.voice_ctrl.active_asr_route = route
+		shell._refresh_voice_ui()
+		_check(shell._voice_status_label.text.contains(labels[route]), "voice route mislabeled: " + route)
 	shell.free()
 	fixture.free()
 

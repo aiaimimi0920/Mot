@@ -220,3 +220,61 @@ fn memory_recall_paired_quality_and_latency_report() {
         percentile(&candidate_us, 50), percentile(&candidate_us, 95),
     );
 }
+
+#[test]
+fn memory_recall_indexes_isolated_single_cjk_gauges_and_subsumes_progressive_assistant_notes() {
+    // 1) Isolated 1-char CJK gauge names (`"阀"`, `"压"`, `"灯"`) surrounded by JSON quotes or punctuation
+    //    must be lexically indexed without perturbing >=2-char CJK bigrams!
+    assert_eq!(tokens("琥珀舱门", 2048, 64), ["琥珀", "珀舱", "舱门"]);
+    assert_eq!(
+        tokens(r#"{"阀":1,"压":9}"#, 2048, 64),
+        ["阀", "1", "压", "9"]
+    );
+    let valve_clue = json!({"rev": 1, "seen": {"阀": 1, "压": 9}}).to_string();
+    let mut records = vec![valve_clue.clone()];
+    records.extend((2..60).map(|rev| {
+        json!({"rev": rev, "seen": {"room": format!("sector_{rev}"), "status": "idle"}}).to_string()
+    }));
+    let hit = select(records, Some("刚才「阀」的「压」读数是多少？"));
+    assert!(
+        hit.contains(&valve_clue),
+        "isolated 1-char CJK gauge observation missed by lexical recall"
+    );
+
+    // 2) Progressive cumulative `assistant_note` drafts under the 4-note mixed quota:
+    //    older prefix summaries in the same timeline yield slots to distinct earlier notes,
+    //    while numeric suffixes (`draft 1` vs `draft 10`) are never falsely subsumed.
+    let distinct_old_note =
+        json!({"assistant_note": "西侧蓄电池已充满备用", "timeline": "main"}).to_string();
+    let draft_v1 = json!({"assistant_note": "东翼水阀已开启", "timeline": "main"}).to_string();
+    let draft_v2 =
+        json!({"assistant_note": "东翼水阀已开启，北廊压力恢复", "timeline": "main"}).to_string();
+    let draft_v3 = json!({
+        "assistant_note": "东翼水阀已开启，北廊压力恢复，主闸解锁",
+        "timeline": "main"
+    })
+    .to_string();
+    let other_note_a =
+        json!({"assistant_note": "南塔信号灯保持常亮", "timeline": "main"}).to_string();
+    let other_note_b =
+        json!({"assistant_note": "地下排水渠水位稳定", "timeline": "main"}).to_string();
+    let mut mixed = vec![distinct_old_note.clone()];
+    mixed.extend((1..30).map(|rev| json!({"rev": rev, "seen": {"tick": rev}}).to_string()));
+    mixed.extend([
+        other_note_a.clone(),
+        other_note_b.clone(),
+        draft_v1.clone(),
+        draft_v2.clone(),
+        draft_v3.clone(),
+    ]);
+    let recalled = select(mixed, Some("西侧蓄电池与东翼水阀"));
+    assert!(
+        recalled.contains(&draft_v3),
+        "newest superset note must remain"
+    );
+    assert!(
+        recalled.contains(&distinct_old_note),
+        "older distinct note was crowded out by superseded prefix drafts"
+    );
+    assert!(!recalled.contains(&draft_v1) && !recalled.contains(&draft_v2));
+}

@@ -1,21 +1,80 @@
 //! Bounded retrieval priority for a literal name on a directly observed entity.
+#[cfg(test)]
 use crate::provider::memory_observation::entity_key;
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use crate::{
+    fx::{FxHashMap, FxHashSet},
+    provider::{
+        memory_mentions::IndependentMentions,
+        memory_observation::{seen_entity_key, seen_get, SeenVal},
+    },
+};
+#[cfg(test)]
+use serde_json::{Map, Value};
+use std::{borrow::Cow, sync::Arc};
 
 const MAX_NAMES_PER_RECORD: usize = 16;
 const MAX_AMBIGUITY: usize = 2;
 const MAX_ANCHORS: usize = 4;
 
 pub(super) struct Name {
-    identity: String,
+    identity: Arc<str>,
     text: String,
 }
 
-pub(super) fn collect(fields: &Map<String, Value>, path: &[String], out: &mut Vec<Name>) {
+pub(super) fn collect_seen(
+    fields: &[(Cow<'_, str>, SeenVal<'_>)],
+    path: &[&str],
+    out: &mut Vec<Name>,
+) {
+    if out.len() == MAX_NAMES_PER_RECORD {
+        return;
+    }
+    let Some((id_field, id)) = seen_entity_key(fields) else {
+        return;
+    };
+    let mut shared_id: Option<Arc<str>> = None;
+    for text in [
+        seen_get(fields, "name"),
+        seen_get(fields, "label"),
+        Some(id),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(SeenVal::as_str)
+    .filter(|text| text.len() <= 96 && text.trim().chars().count() >= 2)
+    {
+        if out.len() == MAX_NAMES_PER_RECORD {
+            return;
+        }
+        let identity = shared_id
+            .get_or_insert_with(|| {
+                serde_json::to_string(&(path, id_field, id))
+                    .expect("serializable entity identity")
+                    .into()
+            })
+            .clone();
+        let trimmed = text.trim();
+        let lowered = if trimmed.is_ascii() {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_lowercase()
+        };
+        out.push(Name {
+            identity,
+            text: lowered,
+        });
+    }
+}
+
+#[cfg(test)]
+pub(super) fn collect(fields: &Map<String, Value>, path: &[&str], out: &mut Vec<Name>) {
+    if out.len() == MAX_NAMES_PER_RECORD {
+        return;
+    }
     let Some((id_field, id)) = entity_key(fields) else {
         return;
     };
+    let mut shared_id: Option<Arc<str>> = None;
     for text in [fields.get("name"), fields.get("label"), Some(id)]
         .into_iter()
         .flatten()
@@ -25,24 +84,69 @@ pub(super) fn collect(fields: &Map<String, Value>, path: &[String], out: &mut Ve
         if out.len() == MAX_NAMES_PER_RECORD {
             return;
         }
+        let identity = shared_id
+            .get_or_insert_with(|| {
+                serde_json::to_string(&(path, id_field.as_str(), id))
+                    .expect("serializable entity identity")
+                    .into()
+            })
+            .clone();
+        let trimmed = text.trim();
+        let lowered = if trimmed.is_ascii() {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_lowercase()
+        };
         out.push(Name {
-            identity: json!([path, id_field, id]).to_string(),
-            text: text.trim().to_lowercase(),
+            identity,
+            text: lowered,
         });
     }
 }
 
-fn mentions<'a>(query: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
-    let same_word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
-    query.match_indices(name).filter_map(move |(start, hit)| {
-        let end = start + hit.len();
-        let boundary = |neighbor: Option<char>, edge: Option<char>| {
-            !edge.is_some_and(same_word) || !neighbor.is_some_and(same_word)
-        };
-        (boundary(query[..start].chars().next_back(), hit.chars().next())
-            && boundary(query[end..].chars().next(), hit.chars().next_back()))
-        .then_some(start)
-    })
+struct IdentityGroup<'a> {
+    items: [((&'a str, &'a str), usize); MAX_AMBIGUITY],
+    len: u8, // 0..=2 valid items; 3 = exceeded MAX_AMBIGUITY
+}
+
+impl<'a> Default for IdentityGroup<'a> {
+    fn default() -> Self {
+        Self {
+            items: [(("", ""), 0); MAX_AMBIGUITY],
+            len: 0,
+        }
+    }
+}
+
+impl<'a> IdentityGroup<'a> {
+    #[inline]
+    fn insert_first(&mut self, key: (&'a str, &'a str), index: usize) {
+        let n = usize::from(self.len);
+        if n > MAX_AMBIGUITY {
+            return;
+        }
+        for &(existing, _) in &self.items[..n] {
+            if existing == key {
+                return;
+            }
+        }
+        if n < MAX_AMBIGUITY {
+            self.items[n] = (key, index);
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    fn sorted_slice(&mut self) -> Option<&[((&'a str, &'a str), usize)]> {
+        let n = usize::from(self.len);
+        if n > MAX_AMBIGUITY {
+            return None;
+        }
+        if n == 2 && self.items[0].0 > self.items[1].0 {
+            self.items.swap(0, 1);
+        }
+        Some(&self.items[..n])
+    }
 }
 
 pub(super) fn anchors<'a>(
@@ -59,7 +163,8 @@ pub(super) fn anchors<'a>(
         return Vec::new();
     }
     let evidence: Vec<_> = evidence.into_iter().collect();
-    let mut groups = BTreeMap::new();
+    let mut groups: FxHashMap<&str, IdentityGroup<'_>> =
+        FxHashMap::with_capacity_and_hasher(32, Default::default());
     // Choose the strongest already-ranked observation per scoped identity;
     // still allow a literal match when the lexical lane had no ranking.
     for index in ranked.iter().copied().chain((0..evidence.len()).rev()) {
@@ -69,47 +174,31 @@ pub(super) fn anchors<'a>(
         for name in names {
             groups
                 .entry(name.text.as_str())
-                .or_insert_with(BTreeMap::new)
-                .entry((timeline, name.identity.as_str()))
-                .or_insert(index);
+                .or_default()
+                .insert_first((timeline, name.identity.as_ref()), index);
         }
     }
     // A short name can occur inside a different, longer name. It counts only
     // if it also has an occurrence not fully covered by a longer one. Record
     // coverage before filtering ambiguous names: ambiguity in a full mention
     // is not evidence that the player meant the shorter name instead.
-    let mut longest_end = vec![0; query.len()];
-    for name in groups.keys().copied() {
-        for offset in mentions(&query, name) {
-            longest_end[offset] = longest_end[offset].max(offset + name.len());
-        }
-    }
-    let mut earlier_end = 0;
-    for end in &mut longest_end {
-        let next_end = earlier_end.max(*end);
-        if *end <= earlier_end {
-            *end = 0;
-        }
-        earlier_end = next_end;
-    }
+    let mentions = IndependentMentions::new(&query, groups.keys().copied());
     let mut independent: Vec<_> = groups
-        .into_iter()
-        .filter(|(_, identities)| identities.len() <= MAX_AMBIGUITY)
-        .filter_map(|(name, identities)| {
-            mentions(&query, name)
-                .find(|&offset| longest_end[offset] == offset + name.len())
-                .map(|offset| (offset, identities))
+        .iter_mut()
+        .filter_map(|(&name, group)| {
+            let items = group.sorted_slice()?;
+            mentions.first(name).map(|offset| (offset, items))
         })
         .collect();
     independent.sort_unstable_by_key(|(offset, _)| *offset);
 
-    let mut covered = HashSet::new();
-    let mut picked = HashSet::new();
+    let mut covered = FxHashSet::default();
+    let mut picked = FxHashSet::default();
     let mut primary = Vec::new();
     let mut additional = Vec::new();
-    for (identity, index) in independent
+    for &(identity, index) in independent
         .into_iter()
-        .flat_map(|(_, identities)| identities)
+        .flat_map(|(_, identities)| identities.iter())
     {
         if !covered.insert(identity) {
             // A second name can point to a different sighting of the same
@@ -136,10 +225,11 @@ pub(super) fn anchors<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn names(raw: Value) -> Vec<Name> {
         let mut out = Vec::new();
-        collect(raw.as_object().unwrap(), &["belt".into()], &mut out);
+        collect(raw.as_object().unwrap(), &["belt"], &mut out);
         out
     }
 
@@ -237,7 +327,7 @@ mod tests {
             let mut out = Vec::new();
             collect(
                 json!({"id":"hatch_a","name":"渡讯牌"}).as_object().unwrap(),
-                &["exhibits".into()],
+                &["exhibits"],
                 &mut out,
             );
             out

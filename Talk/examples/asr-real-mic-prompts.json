@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "samples": [
+    {
+      "sampleId": "short-search-001",
+      "referenceText": "你好呀",
+      "captureSeconds": 2
+    },
+    {
+      "sampleId": "mixed-english-001",
+      "referenceText": "打开 Talk 的 local first ASR 测试",
+      "captureSeconds": 5
+    },
+    {
+      "sampleId": "mixed-english-japanese-001",
+      "referenceText": "请帮我打开 Talk 的 local first ASR テスト 页面。",
+      "captureSeconds": 6
+    },
+    {
+      "sampleId": "proper-nouns-001",
+      "referenceText": "请把 Neuro Talk 的 qwen3 asr flash 结果保存到 C:\\Users\\Public\\Talk\\logs。",
+      "captureSeconds": 6
+    },
+    {
+      "sampleId": "punctuation-001",
+      "referenceText": "今天下午三点开会，请提醒我准备资料。",
+      "captureSeconds": 5
+    },
+    {
+      "sampleId": "punctuation-longform-001",
+      "referenceText": "今天下午三点半我们先开项目例会，确认 Talk 的默认识别模型，然后把多语言测试结果同步给 Neuro 团队。",
+      "captureSeconds": 9
+    },
+    {
+      "sampleId": "natural-noise-001",
+      "referenceText": "这是一段普通语音输入测试，背景里可能会有一点噪音。",
+      "captureSeconds": 6
+    },
+    {
+      "sampleId": "noise-realistic-001",
+      "referenceText": "现在办公室里有一点空调和键盘声，请继续记录 Talk 的多语言识别测试结果。",
+      "captureSeconds": 7
+    }
+  ]
+}

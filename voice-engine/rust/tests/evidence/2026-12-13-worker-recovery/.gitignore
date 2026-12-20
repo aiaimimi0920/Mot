@@ -1,0 +1,5 @@
+# Measured ABBA fixtures consumed by paired_ptt_builds.py --analyze.
+!/A1/00-threads2.log
+!/A2/00-threads2.log
+!/B1/00-threads2.log
+!/B2/00-threads2.log

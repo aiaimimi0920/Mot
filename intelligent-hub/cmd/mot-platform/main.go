@@ -44,7 +44,11 @@ func run() error {
 	noRuntimeFile := flag.Bool("no-runtime-file", false, "Disable writing local Hub discovery manifest")
 	runtimeFile := flag.String("runtime-file", discovery.DefaultRuntimeFilePath(), "Hub discovery manifest path")
 	printJSON := flag.Bool("print-ports-json", false, "Print bound addresses as JSON line on startup")
+	desktop := flag.String("desktop", "", "Private companion launcher mode: setup or session")
 	flag.Parse()
+	if *desktop != "" {
+		return runDesktop(*desktop, *platformDB)
+	}
 
 	persistence, err := store.NewPersistencePort(*ledgerPath)
 	if err != nil {
@@ -87,6 +91,17 @@ func run() error {
 	coreHandler := server.NewCoreHandler(engine, auth)
 	bridge := providerbridge.NewManager(engine, coreHandler)
 	defer bridge.Close()
+	defer originLn.Close()
+	defer coreLn.Close()
+	defer uiLn.Close()
+
+	gw := platform.NewGateway(engine, bridge, platStore, originLn.Addr().String(), coreLn.Addr().String(), *hubID)
+	if err := gw.ConfigureOperator(os.Getenv("MOT_PLATFORM_OPERATOR_USER_ID")); err != nil {
+		return err
+	}
+	if err := gw.ConfigureCreditIssuer(os.Getenv("MOT_CREDIT_ISSUER_PUBLIC_KEY")); err != nil {
+		return err
+	}
 
 	if strings.TrimSpace(*defaultProviderURL) != "" {
 		info, probeErr := bridge.ProbeProvider(*defaultProviderURL, *defaultProviderKey, *allowInsecure)
@@ -106,7 +121,7 @@ func run() error {
 			tokRate = info.Pricing.CreditsPer1KTokens
 			planner = info.PlannerMode
 		}
-		_, _ = platStore.UpsertProvider(platform.RegisteredProvider{
+		_, err := platStore.UpsertProvider(platform.RegisteredProvider{
 			ProviderID:         pid,
 			Name:               pname,
 			BaseURL:            strings.TrimRight(strings.TrimSpace(*defaultProviderURL), "/"),
@@ -119,6 +134,9 @@ func run() error {
 			AIModel:            info.AIModel,
 			Online:             probeErr == nil,
 		})
+		if err != nil {
+			return fmt.Errorf("save default provider: %w", err)
+		}
 	}
 
 	if !*noRuntimeFile && *runtimeFile != "" {
@@ -130,7 +148,6 @@ func run() error {
 	defer close(stopCh)
 	engine.StartBackgroundLeaseReaper(stopCh, 2*time.Second)
 
-	gw := platform.NewGateway(engine, bridge, platStore, originLn.Addr().String(), coreLn.Addr().String(), *hubID)
 	gw.StartMeteringWorker(stopCh)
 
 	originSrv := &http.Server{Handler: originHandler}

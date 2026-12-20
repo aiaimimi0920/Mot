@@ -5,14 +5,162 @@ mod constraints;
 #[cfg(test)]
 mod evidence_tests;
 mod exchange;
+mod final_beat;
 mod finish;
 mod recipe;
 mod repair;
 mod routing;
+pub(crate) mod salt;
 mod short_plan;
 mod standby;
 mod transfer;
+pub(crate) use constraints::digit;
 pub(crate) use repair::RepairWatch;
+pub(crate) use short_plan::estimate::{Estimate, Forecast};
+pub(crate) use short_plan::pair::{
+    declared_route, observation as pair_observation, recognizes as declared_pair, retry_tail,
+    route as pair_route, Gap, Goal, PanelProjection, PlanKind, Residual, Risk,
+};
+pub(crate) use short_plan::priority::declared_cap;
+pub(crate) use transfer::stages::{read as stage_plan, Checkpoint};
+
+// Explain only refusals we can identify from the same public predicates as
+// the selector. A missing grant or terminal board is not a missing effect.
+pub(crate) fn uncertainty(f: &Frame, t: &Value) -> Option<String> {
+    let text = t["objective"].as_str()?;
+    if f.legal.is_empty() || t["status"] != "playing" || t["remaining"].as_u64()? == 0 {
+        return None;
+    }
+    let only_jump = matches!(f.legal.as_slice(), [choice] if choice == "起跳");
+    if only_jump || transfer::unknown_adjustment(&f.legal, t, text) {
+        if let Some((lo, hi)) = transfer::platform(text) {
+            let adjustment = if only_jump {
+                ""
+            } else {
+                "；题面没标明各按钮会改变多少力度"
+            };
+            match transfer::grounded_force(t) {
+                Some(force) if force < lo => {
+                    return Some(format!(
+                    "当前力度是 {force}，平台范围是 {lo}–{hi}，至少还差 {}。先别起跳{adjustment}。",
+                    lo - force
+                ))
+                }
+                Some(force) if force > hi => {
+                    return Some(format!(
+                    "当前力度是 {force}，平台范围是 {lo}–{hi}，至少要减 {}。先别起跳{adjustment}。",
+                    force - hi
+                ))
+                }
+                None => {
+                    return Some(format!(
+                        "平台范围是 {lo}–{hi}，但当前力度或落地状态无法确认，先别起跳。"
+                    ))
+                }
+                _ => {}
+            }
+        }
+    }
+    if f.legal.iter().any(|a| a == "封缸") {
+        if let Some(reason) = finish::excess_dose(t, text) {
+            return Some(reason);
+        }
+    }
+    if finish::missing_dose(t, text) {
+        let (water, pigment) = finish::order(text)?;
+        let w = t["state"]["水"].as_i64()?;
+        let p = t["state"]["色素"].as_i64()?;
+        return Some(format!(
+            "离订单还差 {} 份水、{} 份色素，先别封缸。题面没标明各配料会增加多少，不能确定该加哪种。",
+            water - w,
+            pigment - p
+        ));
+    }
+    if let Some(reason) = short_plan::priority::cabin_hold(&f.legal, t, text) {
+        return Some(reason);
+    }
+    if let Some(Err(reason)) = transfer::stages::plan(&f.legal, t, text) {
+        return Some(reason.to_owned());
+    }
+    if let Some(rest) = text.strip_prefix("电容要充至") {
+        if let Some((target, "再放电点亮信标。倍压器翻倍，手摇只加一。")) = constraints::digit(rest)
+        {
+            if let (Some(charge), Some(0), Some(left)) = (
+                t["state"]["电量"]
+                    .as_i64()
+                    .filter(|n| (0..=999).contains(n)),
+                t["state"]["灯"].as_i64(),
+                t["remaining"].as_u64(),
+            ) {
+                if charge > target {
+                    return Some(format!(
+                        "当前电量是 {charge}，已超过题面要求的 {target}，且没有降压手段，先不建议继续操作。"
+                    ));
+                }
+                if charge == target && !f.legal.iter().any(|a| a == "点灯") {
+                    return Some(format!(
+                        "当前电量已达 {target}，但「点灯」当前不可用，先不建议继续蓄电。"
+                    ));
+                }
+                return Some(format!(
+                    "当前电量是 {charge}，剩余 {left} 回合内按当前可用按钮无法凑准 {target} 并点亮信标，先不建议操作。"
+                ));
+            }
+        }
+    }
+    if text.starts_with("擦亮碑面读路标(") && t["state"]["雾"].as_i64() == Some(1) {
+        return Some(
+            "穿雾后碑文已不可见；当前缺少可核实的碑文读数或对应岔路不可用，不能盲选岔路。".into(),
+        );
+    }
+    if text.starts_with("管路有一处漏点。隔离左路后测压：")
+        && t["state"]["隔离"].as_i64() == Some(0)
+        && t["state"]["压力"].as_i64() == Some(-1)
+    {
+        return Some(
+            "当前压力读数未显示；缺少可核实的测压依据或剩余回合不足以重新隔左测压，不能盲目维修。"
+                .into(),
+        );
+    }
+    if text.contains("气压表") && text.contains("偏差") && text.contains("绳长") {
+        if t["state"]["站"].as_i64() == Some(1) {
+            if let (Some(n), Some(rope)) = (
+                t["state"]["表"].as_i64().filter(|n| (0..=999).contains(n)),
+                t["state"]["绳长"]
+                    .as_i64()
+                    .filter(|n| (0..=999).contains(n)),
+            ) {
+                return Some(format!(
+                    "山站表值是 {n}，当前绳长为 {rope}。题面没标明基站偏差的增减方向及单次加绳长度，不能单凭山站读数确定绳长。"
+                ));
+            }
+        }
+    }
+    if text.contains("一次试曝显示底片是否偏暗") && text.contains("正式曝光可选")
+    {
+        if let Some(exp) = t["state"]["曝光"].as_i64().filter(|n| *n >= 1) {
+            return Some(format!(
+                "当前曝光为 {exp} 档，灰卡读数已不再显示；题面没标明灰卡数值与偏暗的对应关系，不能确定继续开快门还是直接冲洗。"
+            ));
+        }
+        return Some("当前无法完成试曝核对底片明暗，先不建议盲目曝光。".into());
+    }
+    if text.contains("校准台能看出罗盘是否反向") && text.contains("离台后按罗盘行进")
+    {
+        if t["state"]["出发"].as_i64() == Some(1) {
+            return Some(
+                "离台后倒向读数已不可见，且题面没标明倒向数值与循正、循反的对应关系，不能盲选行进方向。"
+                    .into(),
+            );
+        }
+        return Some("当前无法在校准台核实罗盘方向，先不建议盲目离台。".into());
+    }
+    last_beat(t).then(|| "只剩最后一拍。题面没给足结算依据，我不能确认按哪个能完成目标。".into())
+}
+
+fn last_beat(trial: &Value) -> bool {
+    trial["status"] == "playing" && trial["remaining"].as_u64() == Some(1)
+}
 
 /// Local, session-only: never infer a preference or write it to the memory DB.
 #[derive(Default)]
@@ -50,7 +198,11 @@ pub(crate) fn select<'a>(
         return decision.map(|choice| {
             (
                 choice,
-                if objective.contains(&format!("须先{choice}；")) {
+                if objective.match_indices("须先").any(|(idx, prefix)| {
+                    objective[idx + prefix.len()..]
+                        .strip_prefix(choice)
+                        .is_some_and(|tail| tail.starts_with('；'))
+                }) {
                     "public_standby_prime"
                 } else {
                     "public_standby_ready"
@@ -95,6 +247,9 @@ pub(crate) fn select<'a>(
     if let Some(decision) = routing::select(&f.legal, trial, objective) {
         return decision;
     }
+    if let Some(decision) = short_plan::priority::select(&f.legal, trial, objective) {
+        return decision.map(|(choice, reason, gauge)| (choice, reason, Some(gauge)));
+    }
     if let Some(decision) = short_plan::approach::select(&f.legal, trial, objective) {
         return decision.map(|(action, basis)| (action, "public_approach", Some(basis)));
     }
@@ -138,24 +293,36 @@ pub(crate) fn select<'a>(
     if trial["objective"]
         .as_str()
         .is_some_and(|s| s.contains("气压表") && s.contains("偏差") && s.contains("绳长"))
-        && trial["state"]["站"].as_i64() == Some(0)
     {
-        if let Some(n) = trial["state"]["表"]
-            .as_i64()
-            .filter(|n| (-1..=999).contains(n))
-        {
-            let (name, why) = if n < 0 {
-                ("校表", "public_calibration")
-            } else {
-                ("登站", "public_reference")
-            };
-            if let Some(choice) = f.legal.iter().find(|s| s.as_str() == name) {
-                return Some((choice, why, Some(("表", n))));
+        if trial["state"]["站"].as_i64() == Some(0) {
+            if let Some(n) = trial["state"]["表"]
+                .as_i64()
+                .filter(|n| (-1..=999).contains(n))
+            {
+                let (name, why) = if n < 0 {
+                    ("校表", "public_calibration")
+                } else {
+                    ("登站", "public_reference")
+                };
+                if let Some(choice) = f.legal.iter().find(|s| s.as_str() == name) {
+                    return Some((choice, why, Some(("表", n))));
+                }
             }
         }
+        return None;
+    }
+    if (objective.contains("一次试曝显示底片是否偏暗") && objective.contains("正式曝光可选"))
+        || (objective.contains("校准台能看出罗盘是否反向")
+            && objective.contains("离台后按罗盘行进"))
+    {
+        return None;
     }
     // Only a fallback remains. Neither list order, unlocking nor a label
     // overlap establishes an action's effect relative to a stated bound.
+    if last_beat(trial) {
+        return final_beat::choose(&f.legal, trial, objective)
+            .map(|(choice, reason, reading)| (choice, reason, Some(reading)));
+    }
     if f.legal.len() > 1 && has_quantity_bound(objective) {
         return None;
     }
@@ -193,6 +360,43 @@ mod tests {
     use super::*;
     use crate::context::Status;
     use serde_json::json;
+
+    #[test]
+    fn incomplete_public_rules_explain_the_gap_without_inventing_action_effects() {
+        let mut f = Frame {
+            epoch: 1,
+            rev: 1,
+            turn: 1,
+            status: Status::Playing,
+            reason: None,
+            legal: vec!["起跳".into(), "微调".into(), "蓄力".into()],
+        };
+        let mut t = json!({"objective":"起跳时蓄力决定落点，三至四为平台，落空结束。",
+            "remaining":3,"status":"playing","state":{"力":2}});
+        let low = uncertainty(&f, &t).unwrap();
+        assert!(low.contains("还差 1") && low.contains("先别起跳"));
+        f.legal.reverse();
+        assert_eq!(uncertainty(&f, &t).unwrap(), low);
+        t["state"]["力"] = json!(6);
+        assert!(uncertainty(&f, &t).unwrap().contains("至少要减 2"));
+        t["state"]["力"] = json!(4);
+        assert!(uncertainty(&f, &t).is_none());
+        t["state"]["力"] = Value::Null;
+        assert!(uncertainty(&f, &t).unwrap().contains("无法确认"));
+
+        f.legal = vec!["封缸".into(), "底液".into(), "浓浆".into()];
+        t = json!({"objective":"染料浓度是色素与水的比例，订单需要两份水配四份色素。",
+            "remaining":3,"status":"playing","state":{"水":0,"色素":3,"封缸":0}});
+        let incomplete = uncertainty(&f, &t).unwrap();
+        assert!(incomplete.contains("还差 2 份水、1 份色素") && incomplete.contains("先别封缸"));
+        f.legal.reverse();
+        assert_eq!(uncertainty(&f, &t).unwrap(), incomplete);
+        t["state"]["水"] = json!(2);
+        t["state"]["色素"] = json!(4);
+        assert!(uncertainty(&f, &t).is_none());
+        t["state"]["水"] = Value::Null;
+        assert!(uncertainty(&f, &t).is_none());
+    }
 
     #[test]
     fn cleared_review_mark_releases_only_the_identified_batch() {
@@ -373,11 +577,32 @@ pub(crate) fn explain(
         return format!("备用泵还没引水；趁主泵仍可用，可以先「{choice}」。");
     }
     if let Some((label, n)) = gauge {
+        if let Some(note) = transfer::journey::explain(reason, label, n, choice) {
+            return note;
+        }
         let basis = match reason {
+            "public_heat_ready" => "当前炉火已到烧制下限，等下去还会降温",
+            "public_heat_low" => "还没到烧制下限，有煤可补，添完再核对火候",
+            "public_heat_margin" => "只算每拍散热，余热能覆盖待做的板数；焊接本身是否耗热还要核对",
+            "public_heat_reserve" => "按待做板数扣完散热就守不住温度下限，先留出余量",
+            "public_soil_moist" => "已有这回合生长需要的水，不必冒险再浇",
+            "public_soil_dry" => "现在缺水，先确认一次浇水不会超过烂根上限",
+            "public_keep_stock" => "还没超过留种下限，先别急着捕",
+            "public_stock_surplus" => "扣除留种数后的余量已覆盖捕获缺口，先确认单次捕量不超过余量",
+            "public_move_first" => "还没到目标格，冻结只管这一拍；先移动再核对位置",
+            "public_at_marker" => "正好到了要标定的格子，不必继续移动",
+            "public_peak_gap" => "按当前水位加上洪峰涨幅，堤还不够高；这拍加固未必就能挡住",
+            "public_required_load" => "还有必需品没装，先核对单件重量，确认不超重再动手",
+            "public_load_complete" => "两项数量都已备齐，当前总重没有超限",
+            "public_required_exhibit" => "要保护的展品还没入柜，先核对它的重量，确认不超重再动手",
             "public_buffer_empty" => "缓冲区没有可排出的存量；先确认单次进量能放下",
             "public_buffer_full" => "缓冲区已到题面容量，继续进料没有空位，先向下游排出",
             "public_buffer_stock" => "缓冲区已经有存量，可以先向下游排出，不用猜一次能进多少",
             "public_finish" => "当前读数已满足题面给的收尾条件，不必继续准备",
+            "public_final_floor" => "升降台已到题面要求的楼层，现在可以下台",
+            "public_final_mark" => "另一座封印已经解除，脉冲已冷却，先处理剩下的封印",
+            "public_final_medicine" => "水已够配药，只剩一拍，不必继续收露",
+            "public_final_return" => "货已经卸空，题面还要求把同一个空箱送回仓库",
             "public_retrieval" if n == 0 => "还没拿到要带回的东西，现在不宜空手返程",
             "public_retrieval" => "要带回的东西已经拿到了，不必再取一次",
             "public_fill" => "可以按公开桶容量先备水，再按新读数核对封桶条件",
@@ -393,6 +618,15 @@ pub(crate) fn explain(
             "public_route_open" => "按公开时刻，车头先到站，旧线才封闭，不必为这次封线改道",
             "public_route_selected" => "已经选了新线，不必再拨一次道岔",
             "public_unweighed" => "还没有左箱读数，先称重再决定送哪一箱",
+            "public_short_plan" if label == "左" && matches!(choice, "双联" | "单联") => {
+                "按题面的翻板规则，剩余回合内有办法让两块板按要求一明一暗"
+            }
+            "public_short_plan" if label == "左" => {
+                "按当前库存和每次能运的箱数，剩余回合内有办法让两仓均衡"
+            }
+            "public_short_plan" if label == "电量" => {
+                "按题面的手摇加一与倍压翻倍规则，剩余回合内能凑准目标电量点亮信标"
+            }
             "public_short_plan" => "按题面的等待和消耗算，剩余回合还容得下收尾",
             "public_delayed_meeting" => {
                 "你已经在目标格；按当前题面，若影子下一拍照原样复制这个增量，就会与你会合"

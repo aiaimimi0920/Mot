@@ -14,6 +14,28 @@ sys.path.insert(0, str(HERE.parent))
 from desktop_delivery_support import OwnedProcesses, PlayerHarness, records, read_json, wait_for
 
 
+def verify_outcome(queues, effects, final):
+    # A queue ACK alone does not prove gameplay. Check the acknowledged turns
+    # against the two independently recorded Godot effects and final board.
+    if len(queues) != 2 or len({r.get("queue") for r in queues if r.get("queue")}) != 2:
+        raise AssertionError("expected two distinct queue receipts")
+    if len(effects) != 2 or len({r.get("execution_id") for r in effects if r.get("execution_id")}) != 2:
+        raise AssertionError("expected two distinct Godot executions")
+    for turn, choice, status, resources, queue, effect in zip(
+        (1, 2), ("固定索桥", "过桥"), ("playing", "won"),
+        ((0, 1, 0, 3), (2, 1, 0, 2)), queues, effects,
+    ):
+        world = effect["world"]
+        state = world["state"]
+        actual = tuple(state.get(k) for k in ("岸位", "索桥", "绳", "体力"))
+        if (queue.get("state"), queue.get("choice"), queue.get("applied_turn")) != ("completed", choice, turn):
+            raise AssertionError(f"queue receipt does not confirm turn {turn}")
+        if (world["id"], world["turn"], world["status"], actual) != ("01-01", turn, status, resources):
+            raise AssertionError(f"Godot board does not confirm turn {turn}")
+    if final != [effects[-1]["world"]]:
+        raise AssertionError("observer and Godot disagree on the final board")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--godot", required=True, type=Path)
@@ -66,9 +88,7 @@ def main():
         effects = records(game_log, "TRIAL_EFFECT ")
         final = records(agent_log, "TRIAL_FINAL ")
         queues = records(agent_log, "TRIAL_RECEIPT ")
-        assert len(effects) == len({r["execution_id"] for r in effects}) == 2
-        assert len(queues) == len({r["queue"] for r in queues}) == 2
-        assert [r["world"]["turn"] for r in effects] == [1,2] and final == [effects[-1]["world"]]
+        verify_outcome(queues, effects, final)
         (game / "stop.fixture").touch()
         assert origin.wait(timeout=10) == 0
         assert not [s for s in game_log.read_text(encoding="utf-8").splitlines()

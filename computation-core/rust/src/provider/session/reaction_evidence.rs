@@ -10,6 +10,7 @@ pub(super) struct ReactionBaseline {
     rev: u64,
     leaves: Vec<(String, Value)>,
     grants: Option<super::reaction_grants::GrantSnapshot>,
+    exact_surface: Option<Vec<u8>>,
 }
 
 impl ReactionBaseline {
@@ -32,8 +33,42 @@ impl ReactionBaseline {
             rev,
             leaves,
             grants: super::reaction_grants::snapshot(&context["active_methods"]),
+            exact_surface: exact_surface(context),
         })
     }
+
+    pub(super) fn returned_to_surface(&self, current: &Value) -> bool {
+        current["epoch"].as_u64() == Some(self.epoch)
+            && current["rev"].as_u64().is_some_and(|rev| rev > self.rev)
+            && self
+                .exact_surface
+                .as_ref()
+                .is_some_and(|before| exact_surface(current).as_ref() == Some(before))
+    }
+}
+
+// Only a complete observation proves a revert. Do not use the partial feedback sample.
+fn exact_surface(context: &Value) -> Option<Vec<u8>> {
+    struct Bounded(Vec<u8>);
+    impl std::io::Write for Bounded {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > MAX_BYTES.saturating_sub(self.0.len()) {
+                return Err(std::io::Error::other("reaction surface exceeds budget"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let brief = context.get("state_brief").filter(|v| v.is_object())?;
+    let grants = context.get("active_methods").filter(|v| v.is_array())?;
+    let mut result = Bounded(Vec::new());
+    serde_json::to_writer(&mut result, &(brief, grants)).ok()?;
+    Some(result.0)
 }
 
 // Arrays are deliberately not aligned by position: a moved entity is not a

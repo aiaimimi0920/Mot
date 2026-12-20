@@ -75,7 +75,20 @@ fn extract(prev: &Value, curr: &Value, depth: usize, change: Change) -> Option<V
                 return None;
             }
             if cm.len() > pm.len() && cm.len() <= 10 {
-                return (change == Change::Discovery).then(|| curr.clone());
+                if change != Change::Discovery {
+                    return None;
+                }
+                let has_new_evidence = cm
+                    .keys()
+                    .any(|key| !is_telemetry(key) && !pm.contains_key(key));
+                return has_new_evidence.then(|| {
+                    Value::Object(
+                        cm.iter()
+                            .filter(|(key, _)| !is_telemetry(key))
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect(),
+                    )
+                });
             }
             let identity = entity_field(curr);
             let same_entity = identity.is_some_and(|key| pm.get(key) == cm.get(key));
@@ -84,7 +97,7 @@ fn extract(prev: &Value, curr: &Value, depth: usize, change: Change) -> Option<V
             }
             let mut out = Map::new();
             for (key, value) in cm {
-                if matches!(key.as_str(), "last_feedback" | "ui_status" | "timestamp_ms") {
+                if is_telemetry(key) {
                     continue;
                 }
                 let discovered = match pm.get(key) {
@@ -134,6 +147,10 @@ fn extract(prev: &Value, curr: &Value, depth: usize, change: Change) -> Option<V
         }
         _ => None,
     }
+}
+
+fn is_telemetry(field: &str) -> bool {
+    matches!(field, "last_feedback" | "ui_status" | "timestamp_ms")
 }
 
 fn public_scalar(value: &Value) -> bool {
@@ -338,6 +355,43 @@ mod tests {
         assert_eq!(
             extract_delta(&original, &json!([new]), 0),
             Some(json!([new]))
+        );
+    }
+
+    #[test]
+    fn memory_capture_small_object_growth_records_only_real_evidence() {
+        let frame = |rev, item| json!({"rev":rev, "state_brief":{"item":item}});
+        let before = frame(1, json!({"item_id":"key-7","label":"Amber Key"}));
+        let telemetry = frame(
+            2,
+            json!({
+                "item_id":"key-7","label":"Amber Key","ui_status":"reconnecting",
+                "last_feedback":"retrying","timestamp_ms":17
+            }),
+        );
+        let mut buffer = VecDeque::new();
+        assert_eq!(
+            record_passive_epistemic_delta(&mut buffer, &before, &telemetry, Some("hall")),
+            0
+        );
+        assert!(buffer.is_empty());
+
+        let clue = frame(
+            3,
+            json!({
+                "item_id":"key-7","label":"Amber Key","ui_status":"ready",
+                "last_feedback":"done","timestamp_ms":18,"clue":"Opens the east door"
+            }),
+        );
+        assert_eq!(
+            record_passive_epistemic_delta(&mut buffer, &telemetry, &clue, Some("hall")),
+            1
+        );
+        assert_eq!(
+            buffer[0],
+            json!({"rev":3,"timeline":"hall","seen":{
+                "item":{"item_id":"key-7","label":"Amber Key","clue":"Opens the east door"}
+            }})
         );
     }
 

@@ -1,0 +1,190 @@
+
+running 1 test
+ptt_config sherpa_threads=2
+ptt_model_type=auto
+ptt_warmup_ms=7569.730
+ptt_phase device_probe_ms=0.74
+ptt_phase queue_ms=0.01
+ptt_phase tail_send_and_poll_ms=0.27
+ptt_phase device_probe_ms=1.05
+ptt_capture_packets=18
+ptt_wire_final="向右走三"
+ptt_phase stop_to_final_ms=49.59
+ptt_phase finalize_ms=51.59
+ptt_feedback={"first_partial_ms":1141,"first_partial_text":"向右","partials":[[1141,"向右"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587058795567,"feed_ticks":1587047389600,"frequency":10000000,"received_ticks":1587058795182,"worker":{"clock":"QueryPerformanceCounter","decode_calls":2,"decode_finished_ticks":1587058781306,"decode_started_ticks":1587058393996,"decode_ticks":850908,"frequency":10000000,"input_ticks":1587058392883,"model_type":null,"result_ticks":1587058782060,"samples":17920,"sequence":13,"text":"向右"}}
+0-tail0.wav reply_ms=56.94 event_ms=56.94 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":3,"latency_ms":1498,"ok":true,"text":"向右走三"} event_seq=3
+ptt_phase queue_ms=0.03
+ptt_phase tail_send_and_poll_ms=0.12
+ptt_phase device_probe_ms=1.75
+ptt_capture_packets=22
+ptt_wire_final="向右走三步"
+ptt_phase stop_to_final_ms=35.46
+ptt_phase finalize_ms=36.84
+ptt_feedback={"first_partial_ms":1145,"first_partial_text":"向右","partials":[[1145,"向右"],[1621,"向右走三"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587073890075,"feed_ticks":1587062434583,"frequency":10000000,"received_ticks":1587073889741,"worker":{"clock":"QueryPerformanceCounter","decode_calls":2,"decode_finished_ticks":1587073830662,"decode_started_ticks":1587073443402,"decode_ticks":782146,"frequency":10000000,"input_ticks":1587073442304,"model_type":null,"result_ticks":1587073831335,"samples":17920,"sequence":13,"text":"向右"}}
+0-tail300.wav reply_ms=37.27 event_ms=37.31 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":7,"latency_ms":1778,"ok":true,"text":"向右走三步"} event_seq=7
+ptt_phase queue_ms=0.02
+ptt_phase tail_send_and_poll_ms=0.15
+ptt_phase device_probe_ms=1.01
+ptt_capture_packets=126
+ptt_wire_final="昨天是 Monday， today is 礼拜二， the day after tomorrow 是星期"
+ptt_phase stop_to_final_ms=35.59
+ptt_phase finalize_ms=36.63
+ptt_feedback={"first_partial_ms":1620,"first_partial_text":"昨","partials":[[1620,"昨"],[2100,"昨天是"],[2621,"昨天是 Mon"],[3063,"昨天是 Monday"],[4519,"昨天是 Monday，"],[5002,"昨天是 Monday， today"],[5952,"昨天是 Monday， today is 礼"],[6431,"昨天是 Monday， today is 礼拜二"],[7383,"昨天是 Monday， today is 礼拜二，"],[7886,"昨天是 Monday， today is 礼拜二， the day"],[8363,"昨天是 Monday， today is 礼拜二， the day after"],[8845,"昨天是 Monday， today is 礼拜二， the day after tomorro"],[9300,"昨天是 Monday， today is 礼拜二， the day after tomorrow"],[9800,"昨天是 Monday， today is 礼拜二， the day after tomorrow 是"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587096479841,"feed_ticks":1587080275167,"frequency":10000000,"received_ticks":1587096479525,"worker":{"clock":"QueryPerformanceCounter","decode_calls":3,"decode_finished_ticks":1587096452240,"decode_started_ticks":1587096089149,"decode_ticks":1106555,"frequency":10000000,"input_ticks":1587096088017,"model_type":null,"result_ticks":1587096452790,"samples":25600,"sequence":19,"text":"昨"}}
+0.wav reply_ms=36.82 event_ms=36.87 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":23,"latency_ms":10097,"ok":true,"text":"昨天是 Monday， today is 礼拜二， the day after tomorrow 是星期"} event_seq=23
+ptt_phase queue_ms=0.02
+ptt_phase tail_send_and_poll_ms=0.26
+ptt_capture_packets=18
+ptt_wire_final="你准备好"
+ptt_phase stop_to_final_ms=65.22
+ptt_phase finalize_ms=67.48
+ptt_feedback={"first_partial_ms":1185,"first_partial_text":"你准","partials":[[1185,"你准"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587193140279,"feed_ticks":1587181283828,"frequency":10000000,"received_ticks":1587193139949,"worker":{"clock":"QueryPerformanceCounter","decode_calls":2,"decode_finished_ticks":1587193071574,"decode_started_ticks":1587192637985,"decode_ticks":822283,"frequency":10000000,"input_ticks":1587192636919,"model_type":null,"result_ticks":1587193072214,"samples":17920,"sequence":13,"text":"你准"}}
+1-tail0.wav reply_ms=68.13 event_ms=68.05 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":26,"latency_ms":1693,"ok":true,"text":"你准备好"} event_seq=26
+ptt_phase device_probe_ms=1.07
+ptt_phase queue_ms=0.14
+ptt_phase tail_send_and_poll_ms=0.10
+ptt_capture_packets=22
+ptt_wire_final="你准备好了吗"
+ptt_phase stop_to_final_ms=158.24
+ptt_phase finalize_ms=158.66
+ptt_feedback={"first_partial_ms":null,"first_partial_text":null,"partials":[]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":null,"feed_ticks":1587198265590,"frequency":10000000,"received_ticks":null,"worker":null}
+1-tail300.wav reply_ms=159.21 event_ms=159.30 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":28,"latency_ms":2172,"ok":true,"text":"你准备好了吗"} event_seq=28
+ptt_phase device_probe_ms=4.79
+ptt_phase queue_ms=0.13
+ptt_phase tail_send_and_poll_ms=0.14
+ptt_phase device_probe_ms=0.86
+ptt_capture_packets=64
+ptt_wire_final="这是第一种， 第二种叫呃与 always， always 什么意"
+ptt_phase stop_to_final_ms=36.79
+ptt_phase finalize_ms=37.33
+ptt_feedback={"first_partial_ms":1653,"first_partial_text":"这是","partials":[[1653,"这是"],[2101,"这是第一种"],[2605,"这是第一种， 第二"],[3068,"这是第一种， 第二种叫"],[4027,"这是第一种， 第二种叫呃"],[4521,"这是第一种， 第二种叫呃与 always"],[4982,"这是第一种， 第二种叫呃与 always， always"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587236573394,"feed_ticks":1587220049054,"frequency":10000000,"received_ticks":1587236573060,"worker":{"clock":"QueryPerformanceCounter","decode_calls":3,"decode_finished_ticks":1587236417928,"decode_started_ticks":1587236028110,"decode_ticks":1163872,"frequency":10000000,"input_ticks":1587236026941,"model_type":null,"result_ticks":1587236418519,"samples":25600,"sequence":19,"text":"这是"}}
+1.wav reply_ms=37.60 event_ms=37.64 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":37,"latency_ms":5138,"ok":true,"text":"这是第一种， 第二种叫呃与 always， always 什么意"} event_seq=37
+ptt_phase queue_ms=0.02
+ptt_phase tail_send_and_poll_ms=0.19
+ptt_phase device_probe_ms=0.81
+ptt_capture_packets=23
+ptt_wire_final="请确认密码"
+ptt_phase stop_to_final_ms=33.95
+ptt_phase finalize_ms=34.59
+ptt_feedback={"first_partial_ms":1145,"first_partial_text":"请确","partials":[[1145,"请确"],[1622,"请确认密"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587282914695,"feed_ticks":1587271463183,"frequency":10000000,"received_ticks":1587282914281,"worker":{"clock":"QueryPerformanceCounter","decode_calls":2,"decode_finished_ticks":1587282772881,"decode_started_ticks":1587282466969,"decode_ticks":707518,"frequency":10000000,"input_ticks":1587282466157,"model_type":null,"result_ticks":1587282773361,"samples":17920,"sequence":13,"text":"请确"}}
+2-tail0.wav reply_ms=34.75 event_ms=34.79 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":41,"latency_ms":1875,"ok":true,"text":"请确认密码"} event_seq=41
+ptt_phase queue_ms=0.01
+ptt_phase tail_send_and_poll_ms=0.60
+ptt_capture_packets=27
+ptt_wire_final="请确认密码"
+ptt_phase stop_to_final_ms=0.69
+ptt_phase finalize_ms=2.00
+ptt_feedback={"first_partial_ms":1140,"first_partial_text":"请确","partials":[[1140,"请确"],[1629,"请确认密"],[2121,"请确认密码"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587301644064,"feed_ticks":1587290242878,"frequency":10000000,"received_ticks":1587301643718,"worker":{"clock":"QueryPerformanceCounter","decode_calls":2,"decode_finished_ticks":1587301608084,"decode_started_ticks":1587301249776,"decode_ticks":757820,"frequency":10000000,"input_ticks":1587301248930,"model_type":null,"result_ticks":1587301608649,"samples":17920,"sequence":13,"text":"请确"}}
+2-tail300.wav reply_ms=4.27 event_ms=2.51 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":46,"latency_ms":2144,"ok":true,"text":"请确认密码"} event_seq=46
+ptt_phase device_probe_ms=2.09
+ptt_phase queue_ms=0.01
+ptt_phase tail_send_and_poll_ms=0.14
+ptt_phase device_probe_ms=0.89
+ptt_capture_packets=59
+ptt_wire_final="就是平凡的啊， 不认识记下来， frequently 频繁的"
+ptt_phase stop_to_final_ms=41.51
+ptt_phase finalize_ms=42.24
+ptt_feedback={"first_partial_ms":1141,"first_partial_text":"就是","partials":[[1141,"就是"],[1625,"就是平凡"],[2124,"就是平凡的啊，"],[2580,"就是平凡的啊， 不认识"],[3060,"就是平凡的啊， 不认识记下来"],[3661,"就是平凡的啊， 不认识记下来， frequent"],[4043,"就是平凡的啊， 不认识记下来， frequently"],[4529,"就是平凡的啊， 不认识记下来， frequently 频繁"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587323209681,"feed_ticks":1587311793340,"frequency":10000000,"received_ticks":1587323209182,"worker":{"clock":"QueryPerformanceCounter","decode_calls":2,"decode_finished_ticks":1587323174946,"decode_started_ticks":1587322818062,"decode_ticks":753126,"frequency":10000000,"input_ticks":1587322816887,"model_type":null,"result_ticks":1587323175527,"samples":17920,"sequence":13,"text":"就是"}}
+2.wav reply_ms=42.45 event_ms=42.49 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":56,"latency_ms":4775,"ok":true,"text":"就是平凡的啊， 不认识记下来， frequently 频繁的"} event_seq=56
+ptt_phase queue_ms=0.02
+ptt_phase tail_send_and_poll_ms=0.10
+ptt_capture_packets=111
+ptt_wire_final="第一句是个什么时态？ 加了 yes 是一般现代时， 对， 我们把它时态写上去"
+ptt_phase stop_to_final_ms=0.97
+ptt_phase finalize_ms=1.48
+ptt_feedback={"first_partial_ms":1647,"first_partial_text":"第一句","partials":[[1647,"第一句"],[2121,"第一句是个什么"],[2585,"第一句是个什么时态？"],[3201,"第一句是个什么时态？ 加了 yes"],[3591,"第一句是个什么时态？ 加了 yes 是一"],[4071,"第一句是个什么时态？ 加了 yes 是一般现代"],[4536,"第一句是个什么时态？ 加了 yes 是一般现代时， 对"],[5009,"第一句是个什么时态？ 加了 yes 是一般现代时， 对， 我们把它"],[5495,"第一句是个什么时态？ 加了 yes 是一般现代时， 对， 我们把它时态"],[5951,"第一句是个什么时态？ 加了 yes 是一般现代时， 对， 我们把它时态写上"],[6471,"第一句是个什么时态？ 加了 yes 是一般现代时， 对， 我们把它时态写上去"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587376075496,"feed_ticks":1587359607013,"frequency":10000000,"received_ticks":1587376074943,"worker":{"clock":"QueryPerformanceCounter","decode_calls":3,"decode_finished_ticks":1587375948648,"decode_started_ticks":1587375509334,"decode_ticks":1307021,"frequency":10000000,"input_ticks":1587375508204,"model_type":null,"result_ticks":1587375949265,"samples":25600,"sequence":19,"text":"第一句"}}
+3.wav reply_ms=1.79 event_ms=20.52 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":69,"latency_ms":8854,"ok":true,"text":"第一句是个什么时态？ 加了 yes 是一般现代时， 对， 我们把它时态写上去"} event_seq=69
+ptt_phase device_probe_ms=1.28
+ptt_phase queue_ms=0.02
+ptt_phase tail_send_and_poll_ms=0.43
+ptt_capture_packets=20
+ptt_wire_final="你准备好"
+ptt_phase stop_to_final_ms=19.75
+ptt_phase finalize_ms=20.54
+ptt_feedback={"first_partial_ms":1169,"first_partial_text":"你准","partials":[[1169,"你准"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587460107459,"feed_ticks":1587448417268,"frequency":10000000,"received_ticks":1587460107115,"worker":{"clock":"QueryPerformanceCounter","decode_calls":2,"decode_finished_ticks":1587459902109,"decode_started_ticks":1587459476098,"decode_ticks":844792,"frequency":10000000,"input_ticks":1587459475037,"model_type":null,"result_ticks":1587459902821,"samples":17920,"sequence":13,"text":"你准"}}
+frames-80.wav reply_ms=20.72 event_ms=22.32 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":72,"latency_ms":1633,"ok":true,"text":"你准备好"} event_seq=72
+ptt_phase device_probe_ms=1.69
+ptt_phase queue_ms=0.39
+ptt_phase tail_send_and_poll_ms=0.10
+ptt_capture_packets=21
+ptt_wire_final="你准备好"
+ptt_phase stop_to_final_ms=85.45
+ptt_phase finalize_ms=86.26
+ptt_feedback={"first_partial_ms":null,"first_partial_text":null,"partials":[]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":null,"feed_ticks":1587464808892,"frequency":10000000,"received_ticks":null,"worker":null}
+frames-81.wav reply_ms=90.36 event_ms=90.28 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":74,"latency_ms":1837,"ok":true,"text":"你准备好"} event_seq=74
+ptt_phase device_probe_ms=1.18
+ptt_phase queue_ms=0.06
+ptt_phase tail_send_and_poll_ms=0.17
+ptt_capture_packets=21
+ptt_wire_final="你准备好"
+ptt_phase stop_to_final_ms=1.01
+ptt_phase finalize_ms=1.78
+ptt_feedback={"first_partial_ms":1149,"first_partial_text":"你准","partials":[[1149,"你准"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587494747738,"feed_ticks":1587483259467,"frequency":10000000,"received_ticks":1587494747384,"worker":{"clock":"QueryPerformanceCounter","decode_calls":2,"decode_finished_ticks":1587494687801,"decode_started_ticks":1587494300591,"decode_ticks":813158,"frequency":10000000,"input_ticks":1587494299389,"model_type":null,"result_ticks":1587494688374,"samples":17920,"sequence":13,"text":"你准"}}
+frames-82.wav reply_ms=2.64 event_ms=12.69 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":77,"latency_ms":1657,"ok":true,"text":"你准备好"} event_seq=77
+ptt_phase device_probe_ms=3.55
+ptt_phase queue_ms=0.02
+ptt_phase tail_send_and_poll_ms=0.10
+ptt_capture_packets=21
+ptt_wire_final="你准备好"
+ptt_phase stop_to_final_ms=0.76
+ptt_phase finalize_ms=1.09
+ptt_feedback={"first_partial_ms":1344,"first_partial_text":"你准","partials":[[1344,"你准"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587513433173,"feed_ticks":1587499995444,"frequency":10000000,"received_ticks":1587513432860,"worker":{"clock":"QueryPerformanceCounter","decode_calls":2,"decode_finished_ticks":1587513301471,"decode_started_ticks":1587512886258,"decode_ticks":936686,"frequency":10000000,"input_ticks":1587512885238,"model_type":null,"result_ticks":1587513302051,"samples":17920,"sequence":13,"text":"你准"}}
+frames-83.wav reply_ms=1.28 event_ms=5.94 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":80,"latency_ms":1726,"ok":true,"text":"你准备好"} event_seq=80
+ptt_phase device_probe_ms=7.78
+ptt_phase queue_ms=0.09
+ptt_phase tail_send_and_poll_ms=0.10
+ptt_capture_packets=21
+ptt_wire_final="你准备好"
+ptt_phase stop_to_final_ms=39.40
+ptt_phase finalize_ms=40.52
+ptt_phase device_probe_ms=0.89
+ptt_feedback={"first_partial_ms":1434,"first_partial_text":"你准","partials":[[1434,"你准"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587531753229,"feed_ticks":1587517412914,"frequency":10000000,"received_ticks":1587531752870,"worker":{"clock":"QueryPerformanceCounter","decode_calls":2,"decode_finished_ticks":1587531294302,"decode_started_ticks":1587530794859,"decode_ticks":889040,"frequency":10000000,"input_ticks":1587530793905,"model_type":null,"result_ticks":1587531294884,"samples":17920,"sequence":13,"text":"你准"}}
+frames-84.wav reply_ms=41.35 event_ms=312.83 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":83,"latency_ms":1976,"ok":true,"text":"你准备好"} event_seq=83
+ptt_phase queue_ms=0.02
+ptt_phase tail_send_and_poll_ms=0.14
+ptt_phase device_probe_ms=1.94
+ptt_capture_packets=22
+ptt_wire_final="你准备好了吗"
+ptt_phase stop_to_final_ms=42.02
+ptt_phase finalize_ms=42.61
+ptt_feedback={"first_partial_ms":1155,"first_partial_text":"你准","partials":[[1155,"你准"],[1670,"你准备好"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587552568563,"feed_ticks":1587541017703,"frequency":10000000,"received_ticks":1587552567968,"worker":{"clock":"QueryPerformanceCounter","decode_calls":2,"decode_finished_ticks":1587552563393,"decode_started_ticks":1587552148112,"decode_ticks":835342,"frequency":10000000,"input_ticks":1587552146907,"model_type":null,"result_ticks":1587552563966,"samples":17920,"sequence":13,"text":"你准"}}
+frames-85.wav reply_ms=45.02 event_ms=42.87 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":87,"latency_ms":1772,"ok":true,"text":"你准备好了吗"} event_seq=87
+test engine::ptt_probe::paced_real_sherpa_release_to_final_event has been running for over 60 seconds
+ptt_phase queue_ms=0.01
+ptt_phase tail_send_and_poll_ms=0.20
+ptt_phase device_probe_ms=1.50
+ptt_capture_packets=22
+ptt_wire_final="你准备好了吗"
+ptt_phase stop_to_final_ms=54.90
+ptt_phase finalize_ms=55.75
+ptt_feedback={"first_partial_ms":1392,"first_partial_text":"你准","partials":[[1392,"你准"],[1690,"你准备好"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587572729823,"feed_ticks":1587558811274,"frequency":10000000,"received_ticks":1587572729321,"worker":{"clock":"QueryPerformanceCounter","decode_calls":2,"decode_finished_ticks":1587572592694,"decode_started_ticks":1587571921011,"decode_ticks":1794964,"frequency":10000000,"input_ticks":1587571920177,"model_type":null,"result_ticks":1587572593267,"samples":17920,"sequence":13,"text":"你准"}}
+frames-86.wav reply_ms=56.85 event_ms=56.90 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":91,"latency_ms":1816,"ok":true,"text":"你准备好了吗"} event_seq=91
+ptt_phase queue_ms=0.01
+ptt_phase tail_send_and_poll_ms=0.14
+ptt_capture_packets=22
+ptt_wire_final="你准备好了吗"
+ptt_phase stop_to_final_ms=67.54
+ptt_phase finalize_ms=68.42
+ptt_phase device_probe_ms=1.16
+ptt_feedback={"first_partial_ms":1328,"first_partial_text":"你准","partials":[[1328,"你准"],[1760,"你准备好"]]}
+ptt_first_stages={"clock":"QueryPerformanceCounter","event_ticks":1587590292389,"feed_ticks":1587577012839,"frequency":10000000,"received_ticks":1587590291846,"worker":{"clock":"QueryPerformanceCounter","decode_calls":2,"decode_finished_ticks":1587590214060,"decode_started_ticks":1587589777048,"decode_ticks":895399,"frequency":10000000,"input_ticks":1587589776272,"model_type":null,"result_ticks":1587590214664,"samples":17920,"sequence":13,"text":"你准"}}
+frames-87.wav reply_ms=68.66 event_ms=112.08 reply={"asr_engine":"sherpa-onnx/zipformer-zh-en-punct-int8-480ms","barge_in_triggered":false,"capture_id":"","event_seq":95,"latency_ms":1881,"ok":true,"text":"你准备好了吗"} event_seq=95
+test engine::ptt_probe::paced_real_sherpa_release_to_final_event ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 86 filtered out; finished in 62.83s

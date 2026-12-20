@@ -2,6 +2,9 @@ use super::*;
 
 pub(super) const EXTENSION: &str = "org.mot.companion.reaction.v1";
 const COOLDOWN_MS: u64 = 2_000;
+const FAILURE_COOLDOWN_MS: u64 = 10_000;
+// Cover the Hub SSE history window, without retaining unbounded command history.
+const RECENT_EVENT_LIMIT: usize = 64;
 pub(super) const OBJECTIVE: &str = "Respond only to the current meaningful change as a cooperative companion. \
     Prefer a brief useful observation or a small, clearly justified companion action. \
     There is no new player command: do not take over the player, invent a goal, or resume a stopped task. \
@@ -13,8 +16,11 @@ pub(super) const OBJECTIVE: &str = "Respond only to the current meaningful chang
 pub(super) struct ReactionState {
     pub(super) enabled: bool,
     paused: bool,
+    recent_command_events: std::collections::VecDeque<String>,
+    recent_stop_events: std::collections::VecDeque<String>,
     last_seen: Option<(u64, u64)>,
     last_started_ms: Option<u64>,
+    failure_backoff_until_ms: Option<u64>,
     ticket: u64,
     pending: Option<(u64, u64)>,
     baseline: Option<super::reaction_evidence::ReactionBaseline>,
@@ -46,6 +52,24 @@ impl ReactionState {
     pub(super) fn resume(&mut self) {
         self.invalidate();
         self.paused = false;
+        self.failure_backoff_until_ms = None;
+    }
+
+    pub(super) fn record_failure(&mut self, now: u64) {
+        self.failure_backoff_until_ms = Some(now.saturating_add(FAILURE_COOLDOWN_MS));
+    }
+
+    pub(super) fn clear_failure_backoff(&mut self) {
+        self.failure_backoff_until_ms = None;
+    }
+
+    // IDs are stable across replay, but distinct commands may share a game revision.
+    fn remember_command_event(&mut self, id: &str) -> bool {
+        remember_event(&mut self.recent_command_events, id)
+    }
+
+    pub(super) fn remember_stop_event(&mut self, id: &str) -> bool {
+        remember_event(&mut self.recent_stop_events, id)
     }
 
     fn observe(
@@ -71,12 +95,27 @@ impl ReactionState {
         }
         self.ticket = self.ticket.wrapping_add(1);
         self.pending = Some((self.ticket, epoch));
-        let delay = self
+        let start_delay = self
             .last_started_ms
             .map(|last| COOLDOWN_MS.saturating_sub(now.saturating_sub(last)))
             .unwrap_or(0);
-        Some((self.ticket, delay))
+        let failure_delay = self
+            .failure_backoff_until_ms
+            .map(|until| until.saturating_sub(now))
+            .unwrap_or(0);
+        Some((self.ticket, start_delay.max(failure_delay)))
     }
+}
+
+fn remember_event(events: &mut std::collections::VecDeque<String>, id: &str) -> bool {
+    if events.iter().any(|seen| seen == id) {
+        return false;
+    }
+    if events.len() >= RECENT_EVENT_LIMIT {
+        events.pop_front();
+    }
+    events.push_back(id.to_owned());
+    true
 }
 
 fn available(s: &ProviderSession) -> bool {
@@ -131,6 +170,19 @@ pub(super) fn companion_scope(scope: &Value) -> Value {
     scoped
 }
 
+/// The Hub's revision zero is an uninitialized baseline, not a game snapshot.
+/// Reject contradictory zero-revision payloads; a legitimate empty one may
+/// still carry a new player's command or fence the previous scene.
+pub(super) fn uninitialized_baseline(ctx: &Value) -> bool {
+    ctx["rev"].as_u64() == Some(0)
+        && ctx["state_brief"]
+            .as_object()
+            .is_some_and(|brief| brief.is_empty())
+        && ctx["active_methods"]
+            .as_array()
+            .is_some_and(|methods| methods.is_empty())
+}
+
 impl ProviderService {
     pub(super) fn handle_context_push(
         self: &Arc<Self>,
@@ -141,7 +193,9 @@ impl ProviderService {
         let ctx = &ev["payload"];
         if !ctx.is_object()
             || ctx["epoch"].as_u64().is_none_or(|epoch| epoch == 0)
-            || ctx["rev"].as_u64().is_none_or(|rev| rev == 0)
+            || ctx["rev"]
+                .as_u64()
+                .is_none_or(|rev| rev == 0 && !uninitialized_baseline(ctx))
         {
             return;
         }
@@ -166,6 +220,17 @@ impl ProviderService {
             {
                 return;
             }
+            let cmd = ctx["player_command"].as_str().unwrap_or("").trim();
+            let ev_id = ev["event_id"].as_str().unwrap_or("").trim();
+            if s.state == "active"
+                && s.auto_react_events
+                && !cmd.is_empty()
+                && !ev_id.is_empty()
+                && !s.reaction.remember_command_event(ev_id)
+            {
+                // Do not replace the current context or interrupt a newer goal on replay.
+                return;
+            }
             let changed = changed_context(s.context(), ctx)
                 // A negotiated significant push can rehydrate an evicted baseline;
                 // quiet pushes still cannot wake it or allocate resident context.
@@ -184,7 +249,6 @@ impl ProviderService {
             s.last_known_epoch = new_ep.max(s.last_known_epoch);
             s.last_known_rev = new_rev;
             s.updated_ms = now_ms();
-            let cmd = ctx["player_command"].as_str().unwrap_or("").trim();
             let can_react = available(&s) && (has_ai || s.ai_override.is_some());
             let scheduled = if cmd.is_empty() {
                 let now = s.updated_ms;
@@ -210,7 +274,6 @@ impl ProviderService {
                 s.set_context(ctx);
             }
             let generation = if s.state == "active" && s.auto_react_events && !cmd.is_empty() {
-                let ev_id = ev["event_id"].as_str().unwrap_or("").trim();
                 let key = if ev_id.is_empty() {
                     format!("ctx:{new_ep}:{new_rev}:{cmd}")
                 } else {
@@ -253,32 +316,45 @@ impl ProviderService {
                     reserve_reaction(&mut s, ticket, now_ms())
                 };
                 if let Some((generation, ctx, baseline)) = reserved {
-                    if let Err(error) = svc.invoke_session_inner(
+                    match svc.invoke_session_inner(
                         &provider_session_id,
                         json!({"context": ctx, "trigger": "proactive"}),
                         Some(generation),
                         baseline,
                     ) {
-                        if error.starts_with("stale_goal_")
-                            || !arc_s.lock().is_ok_and(|s| {
-                                s.state == "active" && s.goal_generation == generation
-                            })
-                        {
-                            return;
+                        Ok(_) => {
+                            if let Ok(mut s) = arc_s.lock() {
+                                s.reaction.clear_failure_backoff();
+                            }
                         }
-                        // Failed autonomous attempts remain visible in activity, without
-                        // exposing endpoint details or pretending an action succeeded.
-                        let _ = svc.record_goal_activity(
-                            &arc_s,
-                            "proactive",
-                            "proactive_planning_failed",
-                            "failed",
-                            None,
-                            None,
-                            None,
-                            0,
-                            &UsageMetrics::default(),
-                        );
+                        Err(error) => {
+                            if error.starts_with("stale_goal_") {
+                                return;
+                            }
+                            let Ok(mut s) = arc_s.lock() else { return };
+                            if s.state != "active" || s.goal_generation != generation {
+                                return;
+                            }
+                            s.reaction.record_failure(now_ms());
+                            // Failed autonomous attempts remain visible in activity, without
+                            // exposing endpoint details or pretending an action succeeded.
+                            if s.record_goal_activity(
+                                &svc.store,
+                                generation,
+                                "proactive",
+                                "proactive_planning_failed",
+                                "failed",
+                                None,
+                                None,
+                                None,
+                                0,
+                                &UsageMetrics::default(),
+                            )
+                            .is_err()
+                            {
+                                return;
+                            }
+                        }
                     }
                 }
             });
@@ -303,7 +379,14 @@ fn reserve_reaction(
     if !s.reaction.enabled || s.reaction.paused || !available(s) {
         return None;
     }
-    let ctx = s.context()?.clone();
+    let ctx = s.context()?;
+    if baseline
+        .as_ref()
+        .is_some_and(|previous| previous.returned_to_surface(ctx))
+    {
+        return None;
+    }
+    let ctx = ctx.clone();
     s.reaction.last_started_ms = Some(now);
     interrupt_goal(s);
     s.active_goal_objective = Some(OBJECTIVE.to_owned());

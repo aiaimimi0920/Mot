@@ -1,3 +1,4 @@
+use super::pinned;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,49 +15,79 @@ pub struct DiscoveredSherpaBundle {
     pub joiner: Option<PathBuf>,
 }
 
-/// Automatically discovers `%LOCALAPPDATA%\Talk\runtime\*\talk-local-asr-sherpa.exe` and
-/// `%LOCALAPPDATA%\Talk\models\sherpa-onnx\*` (or explicit overrides).
+/// File presence only. Authenticated bytes and a successful inference are
+/// separate checks performed by the supervisor at launch and at runtime.
 pub fn discover_local_sherpa_bundle(
     override_worker: Option<&str>,
     override_model_dir: Option<&str>,
 ) -> Option<DiscoveredSherpaBundle> {
-    let worker_exe = find_sherpa_worker_exe(override_worker)?;
-    let model_roots = candidate_sherpa_model_dirs(override_model_dir);
-    for dir in model_roots {
-        if let Some(bundle) = inspect_sherpa_model_dir(&worker_exe, &dir) {
-            return Some(bundle);
-        }
-    }
-    None
+    resolve(override_worker, override_model_dir).ok()
 }
 
-fn find_sherpa_worker_exe(override_worker: Option<&str>) -> Option<PathBuf> {
-    if let Some(raw) = override_worker.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(raw);
-        if p.is_file() {
-            return Some(p);
+pub(crate) fn explicit(worker: Option<&str>, model: Option<&str>) -> bool {
+    worker.is_some()
+        || model.is_some()
+        || [pinned::KEY, "MOT_SHERPA_WORKER_EXE", "MOT_SHERPA_MODEL_DIR"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+}
+
+pub(super) fn resolve(
+    worker: Option<&str>,
+    model: Option<&str>,
+) -> Result<DiscoveredSherpaBundle, String> {
+    let worker = worker
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("MOT_SHERPA_WORKER_EXE").map(PathBuf::from));
+    let model = model
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("MOT_SHERPA_MODEL_DIR").map(PathBuf::from));
+    if let Some(root) = std::env::var_os(pinned::KEY) {
+        if worker.is_some() || model.is_some() {
+            return Err("conflicting_sherpa_bundle_overrides".into());
+        }
+        return pinned::describe(Path::new(&root));
+    }
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    developer_bundle(worker, model, local.as_deref())
+}
+
+fn developer_bundle(
+    worker: Option<PathBuf>,
+    model: Option<PathBuf>,
+    local: Option<&Path>,
+) -> Result<DiscoveredSherpaBundle, String> {
+    let worker_exe = match worker {
+        Some(path) if path.is_file() => {
+            fs::canonicalize(path).map_err(|_| "invalid_sherpa_worker_path")?
+        }
+        Some(_) => return Err("invalid_sherpa_worker_path".into()),
+        None => local
+            .and_then(find_sherpa_worker_exe)
+            .ok_or("local_sherpa_worker_not_found")?,
+    };
+    if let Some(path) = model {
+        let dir = fs::canonicalize(path).map_err(|_| "invalid_sherpa_model_dir")?;
+        return inspect_sherpa_model_dir(&worker_exe, &dir)
+            .ok_or_else(|| "invalid_sherpa_model_dir".into());
+    }
+    let model_roots = candidate_sherpa_model_dirs(local.ok_or("local_sherpa_model_not_found")?);
+    for dir in model_roots {
+        if let Some(bundle) = inspect_sherpa_model_dir(&worker_exe, &dir) {
+            return Ok(bundle);
         }
     }
-    if let Ok(env_p) = std::env::var("MOT_SHERPA_WORKER_EXE") {
-        let p = PathBuf::from(env_p.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
+    Err("local_sherpa_model_not_found".into())
+}
 
-    let mut roots = Vec::new();
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        roots.push(PathBuf::from(&local_app).join("Talk").join("runtime"));
-        roots.push(PathBuf::from(&local_app).join("Mot").join("runtime"));
-    }
-    roots.push(PathBuf::from(r"C:\Users\vmjcv\AppData\Local\Talk\runtime"));
-
-    for root in roots {
+fn find_sherpa_worker_exe(local: &Path) -> Option<PathBuf> {
+    for product in ["Talk", "Mot"] {
+        let root = local.join(product).join("runtime");
         if !root.is_dir() {
             continue;
         }
         let direct = root.join("talk-local-asr-sherpa.exe");
-        if direct.is_file() {
+        if direct.is_file() && root.join("sherpa-onnx-c-api.dll").is_file() {
             return Some(direct);
         }
         if let Ok(entries) = fs::read_dir(&root) {
@@ -72,35 +103,8 @@ fn find_sherpa_worker_exe(override_worker: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-fn candidate_sherpa_model_dirs(override_model_dir: Option<&str>) -> Vec<PathBuf> {
+fn candidate_sherpa_model_dirs(local: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Some(raw) = override_model_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push(PathBuf::from(raw));
-    }
-    if let Ok(env_d) = std::env::var("MOT_SHERPA_MODEL_DIR") {
-        if !env_d.trim().is_empty() {
-            out.push(PathBuf::from(env_d.trim()));
-        }
-    }
-
-    let mut bases = Vec::new();
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        bases.push(
-            PathBuf::from(&local_app)
-                .join("Talk")
-                .join("models")
-                .join("sherpa-onnx"),
-        );
-        bases.push(
-            PathBuf::from(&local_app)
-                .join("Mot")
-                .join("models")
-                .join("sherpa-onnx"),
-        );
-    }
-    bases.push(PathBuf::from(
-        r"C:\Users\vmjcv\AppData\Local\Talk\models\sherpa-onnx",
-    ));
 
     // Preferred model priority: 480ms punctuated bilingual zipformer first!
     let preferred_names = [
@@ -108,7 +112,8 @@ fn candidate_sherpa_model_dirs(override_model_dir: Option<&str>) -> Vec<PathBuf>
         "sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10",
         "paraformer-bilingual-zh-en",
     ];
-    for base in &bases {
+    for product in ["Talk", "Mot"] {
+        let base = local.join(product).join("models/sherpa-onnx");
         for name in &preferred_names {
             let p = base.join(name);
             if p.is_dir() && !out.contains(&p) {
@@ -136,7 +141,7 @@ fn inspect_sherpa_model_dir(worker_exe: &Path, dir: &Path) -> Option<DiscoveredS
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("onnx"))
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("onnx"))
         .collect();
 
     let pick_onnx = |needle: &str, prefer_int8: bool| -> Option<PathBuf> {
@@ -187,4 +192,34 @@ fn inspect_sherpa_model_dir(worker_exe: &Path, dir: &Path) -> Option<DiscoveredS
         decoder,
         joiner,
     })
+}
+
+#[test]
+fn invalid_overrides_never_select_an_unrelated_installation() {
+    let local = tempfile::tempdir().unwrap();
+    let root = local.path();
+    let runtime = root.join("Talk/runtime");
+    let model = root.join("Talk/models/sherpa-onnx/fallback");
+    for (dir, files) in [
+        (
+            &runtime,
+            &["talk-local-asr-sherpa.exe", "sherpa-onnx-c-api.dll"][..],
+        ),
+        (&model, &["tokens.txt", "encoder.onnx", "decoder.onnx"][..]),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        for file in files {
+            fs::write(dir.join(file), b"fixture").unwrap();
+        }
+    }
+    assert_eq!(
+        developer_bundle(None, None, Some(root)).unwrap().model_id,
+        "fallback"
+    );
+    for invalid in [root.join("missing"), PathBuf::new(), model.clone()] {
+        assert!(developer_bundle(Some(invalid), None, Some(root)).is_err());
+    }
+    for invalid in [root.join("missing"), PathBuf::new(), runtime] {
+        assert!(developer_bundle(None, Some(invalid), Some(root)).is_err());
+    }
 }

@@ -1,0 +1,21 @@
+[package]
+name = "talk-local-asr-sherpa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Engineering-only timestamps; not enabled in the installed/product worker.
+latency-probe = []
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hound.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sherpa-onnx = { version = "1.13.4", default-features = false, features = ["shared"] }
+tokio.workspace = true
+tokio-tungstenite.workspace = true

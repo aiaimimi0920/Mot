@@ -1,0 +1,118 @@
+name: Build Talk
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Talk/**'
+      - '.github/workflows/build-talk.yml'
+      - '.gitignore'
+      - '.gitmodules'
+  pull_request:
+    paths:
+      - 'Talk/**'
+      - '.github/workflows/build-talk.yml'
+      - '.gitignore'
+      - '.gitmodules'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: Talk
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: rustfmt
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Talk -> target
+
+      - name: Validate Mot integration contracts
+        shell: powershell
+        run: |
+          # These existing contracts use the Windows PowerShell Pester 3 syntax.
+          Import-Module Pester -RequiredVersion 3.4.0
+          Invoke-Pester -Script @(
+            '.\scripts\tests\GitHub-Actions.Tests.ps1',
+            '.\scripts\tests\Mot-Integration.Tests.ps1'
+          ) -EnableExit
+
+      - name: Repair incomplete sherpa native cache
+        shell: powershell
+        run: |
+          $cacheRoot = Join-Path $PWD 'target\sherpa-onnx-prebuilt'
+          $nativeLibrary = Get-ChildItem -LiteralPath $cacheRoot -File -Recurse -Filter 'sherpa-onnx-c-api.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $nativeLibrary) {
+            if (Test-Path -LiteralPath $cacheRoot) {
+              Remove-Item -LiteralPath (Join-Path $PWD 'target\sherpa-onnx-prebuilt') -Recurse -Force
+            }
+            cargo clean -p sherpa-onnx-sys
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to invalidate the sherpa-onnx-sys build-script cache: $LASTEXITCODE"
+            }
+            Write-Host 'Invalidated incomplete sherpa native cache; Cargo will download or re-extract it.'
+          }
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build credential-free Windows package
+        shell: powershell
+        run: |
+          Remove-Item Env:TALK_PROVIDER_API_KEY -ErrorAction SilentlyContinue
+          $releaseRoot = Join-Path $PWD 'release\Talk'
+          $versionId = "ci-$env:GITHUB_SHA"
+
+          .\scripts\Publish-TalkRelease.ps1 `
+            -VersionId $versionId `
+            -ReleaseRoot $releaseRoot `
+            -ProductProfile `
+            -EmitEvidence `
+            -SkipVerification `
+            -SkipSmoke `
+            -SkipNativePreflight `
+            -SkipNativeReadiness
+
+          $releaseDir = Join-Path $releaseRoot $versionId
+          .\scripts\Test-TalkProductRelease.ps1 -ProductPath $releaseDir
+          $configText = Get-Content -LiteralPath (Join-Path $releaseDir 'talk.toml') -Raw
+          if ($configText -match '(?m)^\s*api_key\s*=') {
+            throw 'CI release must not contain provider.api_key'
+          }
+          if ($configText -notmatch 'api_key_env\s*=\s*"TALK_PROVIDER_API_KEY"') {
+            throw 'CI release must use provider.api_key_env'
+          }
+
+          "TALK_RELEASE_DIR=$releaseDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TALK_RELEASE_EVIDENCE_DIR=$(Join-Path (Join-Path $releaseRoot '_ci') $versionId)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload Talk Windows artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: talk-windows-x64-${{ github.sha }}
+          path: ${{ env.TALK_RELEASE_DIR }}
+          if-no-files-found: error
+
+      - name: Upload Talk Windows validation evidence
+        uses: actions/upload-artifact@v6
+        with:
+          name: talk-windows-x64-evidence-${{ github.sha }}
+          path: ${{ env.TALK_RELEASE_EVIDENCE_DIR }}
+          if-no-files-found: error

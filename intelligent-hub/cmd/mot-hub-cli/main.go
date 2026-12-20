@@ -163,6 +163,7 @@ func runServe(args []string) error {
 					}
 					if !bridge.HasLiveBinding(sl.SlotID) {
 						b, errAttach := bridge.AttachSlot(providerbridge.AttachRequest{
+							OnlyIfMissing:     true,
 							SlotID:            sl.SlotID,
 							TenantID:          "cli-local",
 							ProviderID:        *providerID,

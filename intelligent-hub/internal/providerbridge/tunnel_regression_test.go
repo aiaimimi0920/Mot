@@ -23,13 +23,19 @@ func TestDownlinkFramesDispatchOnlyCompleteEvents(t *testing.T) {
 
 func TestDownlinkReconnectsAfterEOF(t *testing.T) {
 	connections := make(chan struct{}, 2)
-	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	eof := make(chan struct{})
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		select {
 		case connections <- struct{}{}:
 		default:
 		}
 		fmt.Fprint(w, ": heartbeat\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-eof:
+		case <-r.Context().Done():
+		}
 	}))
 	defer peer.Close()
 	manager := NewManager(nil, nil)
@@ -37,6 +43,7 @@ func TestDownlinkReconnectsAfterEOF(t *testing.T) {
 	if _, err := manager.ensureTunnel(peer.URL, "", "test-hub", true); err != nil {
 		t.Fatal(err)
 	}
+	close(eof)
 	for i := 0; i < 2; i++ {
 		select {
 		case <-connections:
@@ -52,11 +59,11 @@ func TestActivityCursorRequiresExplicitAcknowledgement(t *testing.T) {
 			fmt.Fprint(w, `{"ok":true,"result":{"provider_session_id":"test","activity_seq":2}}`)
 			return
 		}
-		fmt.Fprint(w, `{"ok":true,"result":{"activities":[{"seq":2},{"seq":1}]}}`)
+		fmt.Fprint(w, `{"ok":true,"result":{"provider_session_id":"test","latest_seq":2,"activities":[{"seq":2},{"seq":1}]}}`)
 	}))
 	defer peer.Close()
 	m := NewManager(nil, nil)
-	m.bindings["slot"] = &SlotBinding{ProviderURL: peer.URL, ProviderSessionID: "test"}
+	m.bindings["slot"] = &SlotBinding{SlotID: "slot", ProviderURL: peer.URL, ProviderSessionID: "test"}
 	if receipt, err := m.InvokeSlot("slot", "test", "player_command"); err != nil || receipt.ActivitySeq != 2 {
 		t.Fatalf("invoke receipt: got=%v err=%v", receipt, err)
 	}

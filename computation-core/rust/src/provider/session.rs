@@ -1,26 +1,32 @@
 use crate::id;
 use crate::provider::llm::{
-    plan_turn, plan_turn_live, sanitize_and_validate_steps, validate_followup_steps,
-    verify_ai_connectivity, warm_up_ai_endpoint_async, ActiveGoalPromptView, AiEndpointConfig,
-    EndpointNegotiation, StreamPlanEvent, ThinkingTempo,
+    plan_turn, sanitize_and_validate_steps, validate_followup_steps, verify_ai_connectivity,
+    warm_up_ai_endpoint_async, ActiveGoalPromptView, AiEndpointConfig, EndpointNegotiation,
+    StreamPlanEvent, ThinkingTempo,
 };
 use crate::provider::memory_remote::MemoryRemote;
 use crate::provider::store::{ProviderStore, MEMORY_HISTORY_LIMIT};
 use crate::provider::transport::{CoreEndpoint, RelayBridge};
 use crate::provider::{
-    now_ms, ActivityRecord, MemorySearchConfig, OpeningHandoff, PlanOutput, ProviderConfig,
-    UsageMetrics,
+    now_ms, ActivityRecord, MemorySearchConfig, PlanOutput, ProviderConfig, UsageMetrics,
 };
 use g2a_origin::jcs;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+mod ai_settings;
+pub use ai_settings::AiSettings;
+mod command_receipts;
+mod goal_activity;
+mod goal_fence;
 mod goal_flow;
+mod goal_history;
+mod goal_recovery;
 mod memory_capture;
 mod memory_entity_rank;
 mod memory_graph;
@@ -32,6 +38,10 @@ mod memory_recall;
 mod memory_refresh;
 use memory_capture::{record_entity_refresh, record_passive_epistemic_delta};
 use memory_recall::Ranking as MemoryRanking;
+mod plan_stream;
+use plan_stream::{opening_handoff, GoalPlanner, PlanStream, RoundInput};
+#[cfg(test)]
+mod planning_lifecycle_tests;
 mod query;
 mod reaction;
 #[cfg(test)]
@@ -42,16 +52,16 @@ mod reaction_evidence;
 mod reaction_grants;
 #[cfg(test)]
 mod reaction_tests;
-use goal_flow::{
-    has_complete_receipts, interrupt_goal, round_needs_post_verify, soft_blocked, ChatDeliveries,
-    ConfirmationFlightGuard, EvidenceSignature, GoalFence, GoalProgress,
-};
+mod read_only_intent;
+use goal_fence::{interrupt_goal, ActiveGoalFlightGuard, ConfirmationFlightGuard, GoalFence};
+use goal_flow::{round_needs_post_verify, ChatDeliveries, EvidenceSignature, GoalProgress};
+use goal_history::{GoalHistory, Settlement};
+use goal_recovery::{Branch, Recovery};
 use query::{QueryBudget, QueryRound};
 
 const MAX_GOAL_ROUNDS: usize = 32;
 const MAX_GOAL_TOTAL_ACTIONS: usize = 160;
 const MAX_PLAN_STEPS_PER_ROUND: usize = 32;
-const SETTINGS_KEY_AI_CONFIG: &str = "ai_endpoint_config";
 
 pub struct ProviderSession {
     pub provider_session_id: String,
@@ -69,6 +79,7 @@ pub struct ProviderSession {
     pub ai_override: Option<AiEndpointConfig>,
     pub auto_submit: bool,
     pub auto_react_events: bool,
+    action_window_negotiated: bool,
     reaction: reaction::ReactionState,
     pub state: String, // "active" | "suspended" | "closed"
     latest_context: Option<ResidentContext>,
@@ -92,6 +103,7 @@ pub struct ProviderSession {
     dialogue_reset: u64,
     pub recent_outcomes: VecDeque<Value>,
     pub activities: VecDeque<ActivityRecord>,
+    commands: command_receipts::CommandReceipts,
     pub next_activity_seq: u64,
     pub cumulative_usage: UsageMetrics,
     pub created_ms: u64,
@@ -149,6 +161,7 @@ impl ResidentContext {
 impl ProviderSession {
     fn clear_epoch_memory(&mut self) {
         self.reaction.invalidate();
+        self.commands.forget_contents();
         self.recent_outcomes.clear();
         self.epoch_observations.clear();
         self.epoch_refreshes.clear();
@@ -241,6 +254,7 @@ impl ProviderSession {
             "planner_mode": self.planner_mode,
             "auto_submit": self.auto_submit,
             "auto_react_events": self.auto_react_events,
+            "proactive_enabled": self.reaction.enabled && self.auto_react_events && self.auto_submit,
             "transport": self.endpoint.describe(),
             "capabilities_count": self.capabilities.len(),
             "latest_epoch": ep,
@@ -260,31 +274,13 @@ impl ProviderSession {
     }
 }
 
-struct ActiveGoalFlightGuard {
-    arc_s: Arc<Mutex<ProviderSession>>,
-    generation: u64,
-}
-
-impl Drop for ActiveGoalFlightGuard {
-    fn drop(&mut self) {
-        if let Ok(mut s) = self.arc_s.lock() {
-            s.active_goals_in_flight = s.active_goals_in_flight.saturating_sub(1);
-            if s.goal_generation == self.generation {
-                s.active_goal_objective = None;
-                s.active_goal_round = 0;
-                s.active_goal_queue_id = None;
-            }
-            s.last_active_ms = now_ms();
-        }
-    }
-}
-
 pub struct ProviderService {
     pub config: ProviderConfig,
     pub store: Arc<ProviderStore>,
     pub relay: Arc<RelayBridge>,
     memory_remote: MemoryRemote,
     endpoint_negotiation: Arc<EndpointNegotiation>,
+    ai_settings: AiSettings,
     runtime_ai: RwLock<Option<AiEndpointConfig>>,
     runtime_planner_mode: RwLock<String>,
     sessions: RwLock<HashMap<String, Arc<Mutex<ProviderSession>>>>,
@@ -305,30 +301,33 @@ impl ProviderService {
         config: ProviderConfig,
         memory: MemorySearchConfig,
     ) -> Result<Arc<Self>, String> {
-        let store = Arc::new(ProviderStore::open(&config.db_path)?);
-        let endpoint_negotiation = Arc::new(EndpointNegotiation::load(store.clone()));
+        Self::new_with_settings(config, memory, AiSettings::Persistent)
+    }
+
+    pub fn new_with_settings(
+        config: ProviderConfig,
+        memory: MemorySearchConfig,
+        ai_settings: AiSettings,
+    ) -> Result<Arc<Self>, String> {
+        Self::start(config, memory, ai_settings, None)
+    }
+
+    pub fn start(
+        mut config: ProviderConfig,
+        memory: MemorySearchConfig,
+        ai_settings: AiSettings,
+        desktop_owner: Option<String>,
+    ) -> Result<Arc<Self>, String> {
+        let mut store = ProviderStore::open(&config.db_path)?;
+        if let Some(owner) = desktop_owner {
+            if ai_settings != AiSettings::Session {
+                return Err("desktop_requires_session_ai".into());
+            }
+            store.enable_billing(&config, owner)?;
+        }
+        let store = Arc::new(store);
+        let (initial_ai, endpoint_negotiation) = ai_settings.initialize(&mut config, &store)?;
         let relay = Arc::new(RelayBridge::new());
-        let initial_ai = config.ai.clone().or_else(|| {
-            let raw = store.load_setting(SETTINGS_KEY_AI_CONFIG)?;
-            let parsed: Value = serde_json::from_str(&raw).ok()?;
-            AiEndpointConfig::from_persisted_json(&parsed)
-        });
-        let warm_persisted_ai = if config.ai.is_none() {
-            initial_ai.clone()
-        } else {
-            None
-        };
-        if let Some(ref ai_cfg) = config.ai {
-            store.save_setting(
-                SETTINGS_KEY_AI_CONFIG,
-                &ai_cfg.to_persisted_json().to_string(),
-            );
-        }
-        if let Some(w_cfg) =
-            warm_persisted_ai.filter(|cfg| !endpoint_negotiation.has_working_proto(cfg))
-        {
-            warm_up_ai_endpoint_async(endpoint_negotiation.clone(), w_cfg);
-        }
         let initial_planner = config.planner_mode.clone();
         let svc = Arc::new(Self {
             config,
@@ -336,6 +335,7 @@ impl ProviderService {
             relay: relay.clone(),
             memory_remote: MemoryRemote::new(memory),
             endpoint_negotiation,
+            ai_settings,
             runtime_ai: RwLock::new(initial_ai),
             runtime_planner_mode: RwLock::new(initial_planner),
             sessions: RwLock::new(HashMap::new()),
@@ -372,6 +372,7 @@ impl ProviderService {
     }
 
     pub fn update_ai_config(&self, req: Value) -> Result<Value, String> {
+        let next_key = self.resolve_ai_key(&req)?;
         if let Some(pm) = req["planner_mode"].as_str().map(str::trim) {
             if pm == "rules" {
                 return Err("rule_planner_prohibited: provider agent is strictly game-agnostic and requires an external AI endpoint".to_string());
@@ -391,19 +392,13 @@ impl ProviderService {
         }
 
         if req["clear"].as_bool() == Some(true) {
-            if let Ok(mut w) = self.runtime_ai.write() {
-                *w = None;
-            }
-            self.store.delete_setting(SETTINGS_KEY_AI_CONFIG);
+            self.replace_ai(None)?;
             return Ok(self.info_json());
         }
 
         if let Some(raw_url) = req["base_url"].as_str().map(str::trim) {
             if raw_url.is_empty() {
-                if let Ok(mut w) = self.runtime_ai.write() {
-                    *w = None;
-                }
-                self.store.delete_setting(SETTINGS_KEY_AI_CONFIG);
+                self.replace_ai(None)?;
             } else {
                 let prev = self.current_ai_config();
                 let model = req["model"]
@@ -413,16 +408,6 @@ impl ProviderService {
                     .map(str::to_string)
                     .or_else(|| prev.as_ref().map(|p| p.model.clone()))
                     .unwrap_or_else(|| "gpt-6.2-sol".to_string());
-                let api_key = match req["api_key"].as_str() {
-                    Some("__KEEP__") => {
-                        prev.as_ref().map(|p| p.api_key.clone()).unwrap_or_default()
-                    }
-                    Some(k) if k.is_empty() && req["keep_existing_key"].as_bool() == Some(true) => {
-                        prev.as_ref().map(|p| p.api_key.clone()).unwrap_or_default()
-                    }
-                    Some(k) => k.trim().to_string(),
-                    None => prev.as_ref().map(|p| p.api_key.clone()).unwrap_or_default(),
-                };
                 let timeout_ms = req["timeout_ms"]
                     .as_u64()
                     .or_else(|| prev.as_ref().map(|p| p.timeout_ms))
@@ -444,7 +429,7 @@ impl ProviderService {
 
                 let next_cfg = AiEndpointConfig {
                     base_url: raw_url.to_string(),
-                    api_key,
+                    api_key: next_key,
                     model,
                     timeout_ms,
                     request_profile,
@@ -457,13 +442,7 @@ impl ProviderService {
                     warm_up_ai_endpoint_async(self.endpoint_negotiation.clone(), next_cfg.clone());
                 }
 
-                self.store.save_setting(
-                    SETTINGS_KEY_AI_CONFIG,
-                    &next_cfg.to_persisted_json().to_string(),
-                );
-                if let Ok(mut w) = self.runtime_ai.write() {
-                    *w = Some(next_cfg);
-                }
+                self.replace_ai(Some(next_cfg))?;
             }
         }
         Ok(self.info_json())
@@ -625,6 +604,14 @@ impl ProviderService {
             .filter(|s| !s.is_empty())
             .unwrap_or("default")
             .to_string();
+        if self
+            .store
+            .billing
+            .as_ref()
+            .is_some_and(|scope| scope.owner != tenant_id)
+        {
+            return Err("desktop_tenant_mismatch".into());
+        }
         let core_token = req["core_token"]
             .as_str()
             .unwrap_or(&self.config.provider_id)
@@ -663,13 +650,23 @@ impl ProviderService {
             })
         };
 
+        // A paid account can authorize game-originated player commands without
+        // also opting into model spend on unprompted observations.
+        let allow_proactive = match req.get("allow_proactive") {
+            None => true, // legacy and standalone callers
+            Some(value) => value.as_bool().ok_or("invalid_allow_proactive")?,
+        };
+        let mut extensions = vec![
+            json!({"name":"org.g2a.narrative.timeline.v1", "required":false}),
+            json!({"name":ACTION_WINDOW_EXTENSION, "required":false}),
+        ];
+        if allow_proactive {
+            extensions.push(json!({"name":reaction::EXTENSION, "required":false}));
+        }
         let mut auth_payload = json!({
             "slot_id": slot_id,
             "requested_scope": requested_scope,
-            "extensions": [
-                {"name": "org.g2a.narrative.timeline.v1", "required": false},
-                {"name": reaction::EXTENSION, "required": false}
-            ],
+            "extensions": extensions,
         });
         if let Some(pid) = req["player_id"].as_str().filter(|s| !s.is_empty()) {
             auth_payload["player_id"] = json!(pid);
@@ -751,10 +748,14 @@ impl ProviderService {
             ai_override,
             auto_submit,
             auto_react_events,
+            action_window_negotiated: auth_res["negotiated_extensions"]
+                .as_array()
+                .is_some_and(|exts| exts.iter().any(|ext| ext == ACTION_WINDOW_EXTENSION)),
             reaction: reaction::ReactionState::new(
-                auth_res["negotiated_extensions"]
-                    .as_array()
-                    .is_some_and(|exts| exts.iter().any(|ext| ext == reaction::EXTENSION)),
+                allow_proactive
+                    && auth_res["negotiated_extensions"]
+                        .as_array()
+                        .is_some_and(|exts| exts.iter().any(|ext| ext == reaction::EXTENSION)),
             ),
             state: "active".to_string(),
             latest_context: initial_ctx.map(ResidentContext::new),
@@ -778,6 +779,7 @@ impl ProviderService {
             dialogue_reset: 0,
             recent_outcomes: VecDeque::new(),
             activities: VecDeque::new(),
+            commands: Default::default(),
             next_activity_seq: 1,
             cumulative_usage: UsageMetrics::default(),
             created_ms: ts,
@@ -943,6 +945,7 @@ impl ProviderService {
             frozen_scope,
             endpoint,
             default_auto_submit,
+            action_window_negotiated,
             initial_outcomes,
             my_gen,
         ) = {
@@ -980,6 +983,7 @@ impl ProviderService {
                 s.frozen_scope.clone(),
                 s.endpoint.clone(),
                 s.auto_submit,
+                s.action_window_negotiated,
                 s.recent_outcomes.iter().cloned().collect::<Vec<Value>>(),
                 gen_id,
             )
@@ -989,7 +993,8 @@ impl ProviderService {
             generation: my_gen,
         };
 
-        let mut cur_context = if req["context"].is_object() {
+        let supplied_context = req["context"].is_object();
+        let mut cur_context = if supplied_context {
             req["context"].clone()
         } else {
             endpoint
@@ -1000,6 +1005,21 @@ impl ProviderService {
                         e["message"].as_str().unwrap_or(&e.to_string())
                     )
                 })?
+        };
+
+        // A remotely supplied placeholder context cannot mint or refresh an
+        // action window. Capture the trusted value once, before planning.
+        let action_window = if action_window_negotiated {
+            if supplied_context && reserved_generation.is_none() {
+                endpoint
+                    .call_core("context.pull", Some(&g2a_sid), json!({}))
+                    .ok()
+                    .and_then(|ctx| ctx["mot_action_window"].as_str().map(str::to_owned))
+            } else {
+                cur_context["mot_action_window"].as_str().map(str::to_owned)
+            }
+        } else {
+            None
         };
 
         let mut objective = command_override
@@ -1028,9 +1048,38 @@ impl ProviderService {
         if automatic_reaction {
             objective = reaction::OBJECTIVE.to_owned();
         }
-        // Restrict only this automatic turn's planning/validation view. The Hub's
-        // original frozen authorization and confirmation checks remain authoritative.
-        let frozen_scope = if automatic_reaction {
+        // The reserved generation carries a fresh authenticated Hub command, not
+        // a caller-supplied projection. A manual invoke can supply its own current
+        // command explicitly. Neither an old board snapshot nor model speech may
+        // set (or relax) this turn's restriction.
+        let current_instruction = match (reserved_generation, trigger.as_str()) {
+            (Some(_), "player_command") => req["context"]["player_command"].as_str(),
+            (None, "player_command") => command_override.as_deref(),
+            _ => None,
+        };
+        let snapshot_unavailable = reserved_generation.is_some()
+            && trigger == "player_command"
+            && reaction::uninitialized_baseline(&cur_context);
+        let withdrawal_turn = action_window_negotiated
+            && reserved_generation.is_some()
+            && trigger == "player_command"
+            && cur_context["mot_action_withdrawal"] == true;
+        // This one-turn safeguard is specific to explicit hints about a known
+        // current Sokoban board from a real Hub-originated player event.
+        let current_board_hint = reserved_generation.is_some()
+            && current_instruction.is_some_and(current_sokoban_hint)
+            && sokoban_board_rows(&cur_context).is_some();
+        let read_only = snapshot_unavailable
+            || current_board_hint
+            || withdrawal_turn
+            || current_instruction.is_some_and(read_only_intent::requested);
+        // Reduce only the per-turn view. The Hub's actual frozen authorization
+        // remains authoritative and is not changed for this or future turns.
+        let frozen_scope = if read_only {
+            let mut scope = frozen_scope;
+            scope["permitted_methods"] = json!({});
+            scope
+        } else if automatic_reaction {
             reaction::companion_scope(&frozen_scope)
         } else {
             frozen_scope
@@ -1038,7 +1087,12 @@ impl ProviderService {
         let planner_command = (trigger == "player_command").then(|| objective.clone());
 
         let auto_submit = req["auto_submit"].as_bool().unwrap_or(default_auto_submit);
-        let max_rounds = if automatic_reaction {
+        let one_direction = (auto_submit && !read_only)
+            .then(|| current_instruction.and_then(single_direction_step))
+            .flatten();
+        let max_rounds = if snapshot_unavailable || current_board_hint || one_direction.is_some() {
+            1
+        } else if automatic_reaction {
             2
         } else {
             req["max_rounds"]
@@ -1046,7 +1100,11 @@ impl ProviderService {
                 .map(|n| (n as usize).clamp(1, 48))
                 .unwrap_or(if auto_submit { MAX_GOAL_ROUNDS } else { 1 })
         };
-        let max_plan_steps = if automatic_reaction {
+        let mut max_plan_steps = if read_only {
+            0
+        } else if one_direction.is_some() {
+            1
+        } else if automatic_reaction {
             4
         } else {
             MAX_PLAN_STEPS_PER_ROUND
@@ -1118,23 +1176,39 @@ impl ProviderService {
             dialogue_reset = s.dialogue_reset;
         }
 
-        let mut remaining_actions = if automatic_reaction {
+        let mut remaining_actions = if read_only {
+            0
+        } else if one_direction.is_some() {
+            1
+        } else if automatic_reaction {
             4
         } else {
             MAX_GOAL_TOTAL_ACTIONS
         };
         let mut plan_summary = String::new();
-        let mut runtime_feedback = if automatic_reaction {
+        let mut runtime_feedback = if snapshot_unavailable {
+            Some("The current board evidence is unavailable: the game has not sent a baseline for this scene. Preserve the player's actual question. If it needs live state, say you do not know yet; offer only clearly general information when suitable. Never infer current state from history or perform any action.".into())
+        } else if read_only {
+            Some("Read-only player request. Answer or suggest in text, keep steps empty, and never claim that a move happened.".into())
+        } else if let Some(direction) = one_direction {
+            Some(format!("Player authorized exactly one attempt in direction {direction}. Do not substitute another direction. Do not predict execution."))
+        } else if automatic_reaction {
             Some(reaction_evidence::feedback(reaction_baseline, &cur_context))
         } else {
             None
         };
+        // This is the board passed to the sole planning round, not a digest of
+        // an unrelated HUD, revision, or post-planning observation.
+        let hint_board = if current_board_hint {
+            sokoban_board_rows(&cur_context).map(<[Value]>::to_vec)
+        } else {
+            None
+        };
         let prior_command_outcomes: Vec<Value> = initial_outcomes_checked;
-        let mut goal_outcomes: Vec<Value> = Vec::new();
+        let mut goal_history = GoalHistory::default();
         let mut goal_memory_ids = HashSet::new();
-        let mut failed_fingerprints: HashSet<String> = HashSet::new();
+        let mut recovery = Recovery::default();
         let mut goal_progress = GoalProgress::default();
-        let mut diagnostic_observations = 0;
         let mut idle_rounds = 0usize;
         let mut repeat_failures = 0usize;
         let mut consecutive_stalls = 0usize;
@@ -1143,9 +1217,8 @@ impl ProviderService {
         } else {
             ThinkingTempo::FastIntuition
         };
-        let mut prestarted_stream_rx: Option<Receiver<StreamPlanEvent>> = None;
+        let mut prestarted: Option<PlanStream> = None;
 
-        let shared_usage = Arc::new(Mutex::new(UsageMetrics::default()));
         let mut chat_deliveries = ChatDeliveries::default();
         let mut all_submitted_steps: Vec<Value> = Vec::new();
         let mut all_step_receipts: Vec<Value> = Vec::new();
@@ -1204,20 +1277,11 @@ impl ProviderService {
                 tempo: ThinkingTempo::FastIntuition,
                 consecutive_stalls: 0,
                 plan_summary: String::new(),
-                runtime_feedback: None,
+                runtime_feedback: runtime_feedback.clone(),
                 in_flight_steps: Vec::new(),
                 queried_cold_slices: None,
             };
-            let recent_tail: Vec<Value> = goal_outcomes
-                .iter()
-                .rev()
-                .take(32)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            let plan = match plan_turn(
+            let mut plan = plan_turn(
                 &self.endpoint_negotiation,
                 &planner_mode,
                 live_ai_once.as_ref(),
@@ -1228,14 +1292,11 @@ impl ProviderService {
                 Some(&goal_view),
                 planner_command.as_deref(),
                 &recalled,
-                &recent_tail,
-            ) {
-                Ok(p) => p,
-                Err(err) => {
-                    self.clear_goal_if_current(&arc_s, my_gen);
-                    return Err(err);
-                }
-            };
+                &[],
+            )?;
+            if read_only {
+                read_only_plan(&mut plan, snapshot_unavailable);
+            }
             self.store.record_usage(&tenant_id, &plan.usage);
             let queue_steps: Vec<Value> = plan
                 .steps
@@ -1244,18 +1305,28 @@ impl ProviderService {
                 .map(|(i, st)| st.to_queue_step(i))
                 .collect();
             self.update_session_progress(&arc_s, my_gen, &cur_context, None, &[]);
-            let seq = self.record_goal_activity(
-                &arc_s,
-                &trigger,
-                &plan.intent_summary,
-                &plan.goal_status,
-                None,
-                None,
-                plan.reply_text.clone(),
-                queue_steps.len(),
-                &plan.usage,
-            )?;
-            self.clear_goal_if_current(&arc_s, my_gen);
+            // Publish under the same lock as the generation check. A preview
+            // must never return a stale action list or consume an activity ID.
+            let seq = {
+                let mut s = arc_s.lock().map_err(|_| "session_poisoned".to_string())?;
+                goal_activity::accumulate(&mut s.cumulative_usage, &plan.usage);
+                if !goal_fence.matches(&s) {
+                    return Err("stale_goal_generation_superseded".into());
+                }
+                s.finish_goal();
+                s.record_goal_activity(
+                    &self.store,
+                    my_gen,
+                    &trigger,
+                    &plan.intent_summary,
+                    &plan.goal_status,
+                    None,
+                    None,
+                    plan.reply_text.clone(),
+                    queue_steps.len(),
+                    &plan.usage,
+                )?
+            };
             return Ok(json!({
                 "provider_session_id": psid,
                 "g2a_session_id": g2a_sid,
@@ -1276,6 +1347,18 @@ impl ProviderService {
             }));
         }
 
+        let planner = Arc::new(GoalPlanner {
+            fence: goal_fence.clone(),
+            store: Arc::clone(&self.store),
+            negotiation: Arc::clone(&self.endpoint_negotiation),
+            tenant_id: tenant_id.clone(),
+            usage: Mutex::new(UsageMetrics::default()),
+            ai_override,
+            capabilities,
+            frozen_scope,
+            command: planner_command.clone(),
+        });
+        let mut verified_actions = UsageMetrics::default();
         let mut goal_ranks = memory_recall::GoalRanks::default();
         for round in 1..=max_rounds {
             if !goal_fence.is_live() {
@@ -1284,67 +1367,33 @@ impl ProviderService {
             }
 
             if round > 1 {
-                let (pushed_context, can_reuse_relay_context) = arc_s
-                    .lock()
-                    .ok()
-                    .and_then(|s| {
-                        let pushed = s.context()?;
-                        let p_ep = pushed["epoch"].as_u64().unwrap_or(0);
-                        let p_rev = pushed["rev"].as_u64().unwrap_or(0);
-                        let can_reuse = prev_round_dispatched_steps == 0
-                            && matches!(&endpoint, CoreEndpoint::Relay { .. })
-                            && pushed["epoch"].as_u64() == Some(goal_epoch);
-                        let is_newer =
-                            p_ep != goal_epoch || p_rev > cur_context["rev"].as_u64().unwrap_or(0);
-                        Some((is_newer.then(|| pushed.clone()), can_reuse))
-                    })
-                    .unwrap_or_default();
-                if let Some(pushed) = pushed_context {
-                    merge_goal_matched_cold_slices(
-                        &mut goal_matched_cold_slices,
-                        &pushed,
-                        goal_epoch,
-                    );
-                    cur_context = pushed;
-                }
-                if !can_reuse_relay_context
-                    && cur_context["epoch"].as_u64().unwrap_or(0) == goal_epoch
-                    && cur_context["rev"].as_u64().unwrap_or(0) <= last_round_base_rev
-                {
-                    if let Ok(fresh) = endpoint.call_core("context.pull", Some(&g2a_sid), json!({}))
-                    {
-                        merge_goal_matched_cold_slices(
-                            &mut goal_matched_cold_slices,
-                            &fresh,
-                            goal_epoch,
-                        );
-                        cur_context = fresh;
-                    }
-                }
-                if cur_context["epoch"].as_u64().unwrap_or(0) != goal_epoch {
+                if !goal_fence.refresh_round(
+                    &endpoint,
+                    &g2a_sid,
+                    round,
+                    prev_round_dispatched_steps,
+                    last_round_base_rev,
+                    &mut cur_context,
+                )? {
                     final_goal_status = "superseded".to_string();
                     break;
                 }
-                if let Ok(mut s) = arc_s.lock() {
-                    if s.goal_generation != my_gen || s.state != "active" {
-                        final_goal_status = "superseded".to_string();
-                        break;
-                    }
-                    s.set_context(&cur_context);
-                    s.active_goal_round = round;
-                }
+                merge_goal_matched_cold_slices(
+                    &mut goal_matched_cold_slices,
+                    &cur_context,
+                    goal_epoch,
+                );
             }
+            // The previous queue's verified settlement can advance the revision;
+            // a later push or pull was not part of that predicted transition.
+            let was_prestarted = prestarted.is_some();
+            let mut expired =
+                was_prestarted && cur_context["rev"].as_u64() != Some(last_round_base_rev);
             last_round_base_rev = cur_context["rev"].as_u64().unwrap_or(0);
             let round_tempo = next_tempo;
             let round_start_brief = cur_context["state_brief"].clone();
             let round_receipt_start = all_step_receipts.len();
             let mut round_has_complete_receipts = true;
-
-            let q_slices_opt = if queried_cold_slices.is_empty() {
-                None
-            } else {
-                Some(queried_cold_slices.clone())
-            };
 
             let query_round = QueryRound {
                 endpoint: endpoint.clone(),
@@ -1357,9 +1406,32 @@ impl ProviderService {
                 total_attempts: Arc::clone(&self.total_context_queries),
                 result: Arc::new(Mutex::new(None)),
             };
-            let (rx, was_prestarted, gear2_slot) = if let Some(pre_rx) = prestarted_stream_rx.take()
-            {
-                (pre_rx, true, Arc::new(Mutex::new(None)))
+            // Both normal and speculative rounds get their own immutable view.
+            let round_view = |round,
+                              remaining_actions,
+                              tempo,
+                              consecutive_stalls,
+                              plan_summary,
+                              runtime_feedback,
+                              in_flight_steps| {
+                ActiveGoalPromptView {
+                    goal_id: goal_id.clone(),
+                    objective: objective.clone(),
+                    round,
+                    max_rounds,
+                    max_plan_steps,
+                    remaining_actions,
+                    tempo,
+                    consecutive_stalls,
+                    plan_summary,
+                    runtime_feedback,
+                    in_flight_steps,
+                    queried_cold_slices: (!queried_cold_slices.is_empty())
+                        .then(|| queried_cold_slices.clone()),
+                }
+            };
+            let stream = if let Some(ready) = prestarted.take() {
+                ready
             } else {
                 let attempt = (round == 1).then(start_remote_memory).flatten();
                 let ranking = match attempt.as_ref() {
@@ -1382,30 +1454,15 @@ impl ProviderService {
                     break;
                 }
                 let live_ai_round = self.current_ai_config();
-                let goal_view = ActiveGoalPromptView {
-                    goal_id: goal_id.clone(),
-                    objective: objective.clone(),
+                let goal_view = round_view(
                     round,
-                    max_rounds,
-                    max_plan_steps,
                     remaining_actions,
-                    tempo: round_tempo,
+                    round_tempo,
                     consecutive_stalls,
-                    plan_summary: plan_summary.clone(),
-                    runtime_feedback: runtime_feedback.clone(),
-                    in_flight_steps: Vec::new(),
-                    queried_cold_slices: q_slices_opt,
-                };
-                let recent_tail: Vec<Value> = goal_outcomes
-                    .iter()
-                    .rev()
-                    .take(32)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-
+                    plan_summary.clone(),
+                    runtime_feedback.clone(),
+                    Vec::new(),
+                );
                 let auto_prelaunch_gear2 = !automatic_reaction
                     && round == 1
                     && round_tempo == ThinkingTempo::OpeningImpulse
@@ -1413,31 +1470,26 @@ impl ProviderService {
                     // A future round must not send archive evidence from an
                     // earlier authorization snapshot before its state refresh.
                     && extract_allowed_timeline_tags(&cur_context).is_empty();
-                let (fresh_rx, g2_slot) = spawn_live_plan_stream(
-                    Arc::clone(&self.store),
-                    Arc::clone(&self.endpoint_negotiation),
-                    tenant_id.clone(),
-                    Arc::clone(&shared_usage),
-                    planner_mode.clone(),
-                    live_ai_round,
-                    ai_override.clone(),
-                    capabilities.clone(),
-                    frozen_scope.clone(),
-                    goal_prompt_context(&cur_context, &goal_matched_cold_slices),
+                planner.spawn(
+                    RoundInput {
+                        ai: live_ai_round,
+                        context: goal_prompt_context(&cur_context, &goal_matched_cold_slices),
+                        recalled,
+                        receipts: goal_history.snapshot(),
+                    },
                     goal_view,
-                    planner_command.clone(),
-                    recalled,
-                    recent_tail,
                     auto_prelaunch_gear2,
                     (round < max_rounds).then(|| query_round.clone()),
-                );
-                (fresh_rx, false, g2_slot)
+                )
             };
 
+            let rx = &stream.events;
             rounds_executed = round;
             let mut early_chat_sent_this_round = false;
             let mut deferred_early_reply = None;
             let mut pending_raw_steps: VecDeque<Value> = VecDeque::new();
+            let mut waiting_for_branch = 0;
+            let mut checking_detour = false;
             let mut steps_closed = false;
             let mut stream_done: Option<Result<PlanOutput, String>> = None;
             let mut dispatched_steps_this_round = 0usize;
@@ -1446,7 +1498,12 @@ impl ProviderService {
 
             // Sub-90ms Non-Blocking Reflex Companion Presence:
             // Fires asynchronously without delaying Step-0 `queue.submit` by even 1 millisecond!
-            if round == 1 && trigger == "player_command" && allow_chat {
+            if round == 1
+                && trigger == "player_command"
+                && allow_chat
+                && !read_only
+                && one_direction.is_none()
+            {
                 match rx.recv_timeout(Duration::from_millis(85)) {
                     Ok(first_ev) => match first_ev {
                         StreamPlanEvent::EarlyReply(rt) => deferred_early_reply = Some(rt),
@@ -1480,9 +1537,15 @@ impl ProviderService {
                 }
             }
 
+            // A corrective plan can still lose its tail at a checkpoint. Only
+            // its settled, uninterrupted Done path may publish the reply.
+            let hold_for_settlement = current_board_hint
+                || one_direction.is_some()
+                || round_tempo == ThinkingTempo::VerifyOnly
+                || (round_tempo == ThinkingTempo::DeepReflect && consecutive_stalls > 0);
             let mut handle_early_reply =
                 |rt: String, has_steps: bool, deferred: &mut Option<String>| {
-                    if round_tempo == ThinkingTempo::VerifyOnly || rt.is_empty() {
+                    if was_prestarted || hold_for_settlement || rt.is_empty() {
                         return;
                     }
                     if !has_steps {
@@ -1510,7 +1573,7 @@ impl ProviderService {
                 };
 
             // === LIVE TOKEN-STREAM MICRO-QUEUE EXECUTION LOOP (边流式生成、边即时走步) ===
-            loop {
+            while !expired {
                 if !goal_fence.is_live() || cur_context["epoch"].as_u64().unwrap_or(0) != goal_epoch
                 {
                     final_goal_status = "superseded".to_string();
@@ -1542,7 +1605,10 @@ impl ProviderService {
                 }
 
                 // 2. If nothing ready to execute yet and stream is still open, wait for next streamed event!
-                if pending_raw_steps.is_empty() && stream_done.is_none() {
+                if (pending_raw_steps.is_empty()
+                    || (!steps_closed && pending_raw_steps.len() < waiting_for_branch))
+                    && stream_done.is_none()
+                {
                     match rx.recv_timeout(Duration::from_millis(25)) {
                         Ok(StreamPlanEvent::EarlyReply(rt)) => {
                             handle_early_reply(
@@ -1618,6 +1684,11 @@ impl ProviderService {
                     }
                 }
 
+                // Do not admit any model action for this read-only generation,
+                // even if an adapter emits Steps before its final plan arrives.
+                if read_only {
+                    pending_raw_steps.clear();
+                }
                 // 3. Dispatch ready streamed steps IMMEDIATELY while remaining tokens continue streaming!
                 if !pending_raw_steps.is_empty() {
                     if remaining_actions == 0 {
@@ -1628,6 +1699,7 @@ impl ProviderService {
                     let micro_cap = if dispatched_steps_this_round == 0
                         && !steps_closed
                         && stream_done.is_none()
+                        && waiting_for_branch == 0
                     {
                         4
                     } else {
@@ -1642,6 +1714,7 @@ impl ProviderService {
                         raw_chunk.push(st);
                     }
 
+                    let chunk_len = raw_chunk.len();
                     let raw_chunk = Value::Array(raw_chunk);
                     let mut refresh_attempts = 0;
                     let validate = if dispatched_steps_this_round == 0 {
@@ -1652,8 +1725,8 @@ impl ProviderService {
                     let validation = loop {
                         let result = validate(
                             &raw_chunk,
-                            &capabilities,
-                            &frozen_scope,
+                            &planner.capabilities,
+                            &planner.frozen_scope,
                             &cur_context,
                             micro_cap,
                         );
@@ -1695,7 +1768,15 @@ impl ProviderService {
                         round_interrupted_terminal = true;
                         break;
                     }
-                    let validated_chunk = match validation {
+                    if was_prestarted
+                        && (cur_context["rev"].as_u64() != Some(last_round_base_rev)
+                            || !goal_fence.can_reuse_snapshot(&cur_context))
+                    {
+                        expired = true;
+                        break;
+                    }
+                    waiting_for_branch = 0;
+                    let mut validated_chunk = match validation {
                         Ok(v) if !v.is_empty() => v,
                         Ok(_) => continue,
                         Err(val_err) => {
@@ -1715,17 +1796,27 @@ impl ProviderService {
                             break;
                         }
                     };
-
+                    if let Some(expected) = one_direction {
+                        if validated_chunk.len() != 1
+                            || validated_chunk[0].args["direction"].as_str() != Some(expected)
+                        {
+                            final_goal_status = "blocked".into();
+                            stalled_goal_reply =
+                                Some("没有核实到符合你指定方向的一步，我先不操作。");
+                            round_interrupted_terminal = true;
+                            break;
+                        }
+                    }
                     let before_evidence = goal_evidence(
                         &arc_s,
                         &cur_context,
                         &goal_matched_cold_slices,
                         &queried_cold_slices,
-                        diagnostic_observations,
+                        goal_history.diagnostic_observations,
                     );
                     if goal_progress.repeats_stall(
                         &cur_context["state_brief"],
-                        &validated_chunk[0],
+                        &validated_chunk,
                         &before_evidence,
                     ) {
                         final_goal_status = "blocked".to_string();
@@ -1734,31 +1825,51 @@ impl ProviderService {
                         break;
                     }
 
-                    // Anti-oscillation check on first step of the round
-                    let chunk_step0_fp = format!(
-                        "{}|{}|{}|{}",
-                        cur_context["state_brief"],
-                        validated_chunk[0].method_id,
-                        validated_chunk[0].actor,
-                        validated_chunk[0].args
-                    );
-                    if dispatched_steps_this_round == 0
-                        && failed_fingerprints.contains(&chunk_step0_fp)
-                    {
-                        repeat_failures += 1;
-                        if repeat_failures >= 2 {
-                            final_goal_status = "blocked".to_string();
-                            round_interrupted_terminal = true;
+                    let open = !steps_closed && stream_done.is_none();
+                    match recovery.branch(
+                        &cur_context["state_brief"],
+                        &before_evidence,
+                        &validated_chunk,
+                        chunk_len < remaining_actions.min(16)
+                            && (open || !pending_raw_steps.is_empty()),
+                    ) {
+                        Branch::Normal => {}
+                        Branch::NeedMore => {
+                            waiting_for_branch = chunk_len + 1;
+                            let Value::Array(raw) = raw_chunk else {
+                                unreachable!()
+                            };
+                            for item in raw.into_iter().rev() {
+                                pending_raw_steps.push_front(item);
+                            }
+                            continue;
+                        }
+                        Branch::Repeated => {
+                            repeat_failures += 1;
+                            if repeat_failures >= 2 || round == max_rounds {
+                                final_goal_status = "blocked".to_string();
+                                stalled_goal_reply = Some("同样的路线已经失败，我先停下。");
+                                round_interrupted_terminal = true;
+                                break;
+                            }
+                            consecutive_stalls += 1;
+                            next_tempo = ThinkingTempo::DeepReflect;
+                            runtime_feedback = Some(
+                                "相同条件下重提了失败路线，重复批次未下发。请在失败处或之前换一种做法，不能只修改后续步骤。".to_string(),
+                            );
+                            round_interrupted_replan = true;
                             break;
                         }
-                        consecutive_stalls += 1;
-                        next_tempo = ThinkingTempo::DeepReflect;
-                        runtime_feedback = Some(
-                            "该步骤在相同 state_brief 下已失败，请根据回执和当前授权重新规划。"
-                                .to_string(),
-                        );
-                        round_interrupted_replan = true;
-                        break;
+                        Branch::Checkpoint(through) => {
+                            goal_recovery::defer_tail(
+                                &mut validated_chunk,
+                                through,
+                                &mut pending_raw_steps,
+                            );
+                            // Keep the guard through the dependent tail, even
+                            // after the detour changes the current scene.
+                            checking_detour = true;
+                        }
                     }
 
                     let chunk_queue_steps: Vec<Value> = validated_chunk
@@ -1767,79 +1878,53 @@ impl ProviderService {
                         .map(|(i, st)| st.to_queue_step(i))
                         .collect();
 
-                    // Pre-launch Round `round + 1` SSE stream concurrently if this is the final tail chunk (>= 4 steps)
-                    // of a `"continue"` round, hiding Round `round + 1`'s TTFT behind the physical animation!
+                    // Only a completed plan's final batch can fund a look-ahead.
                     if pending_raw_steps.is_empty()
-                        && prestarted_stream_rx.is_none()
-                        && gear2_slot.lock().ok().is_none_or(|g| g.is_none())
+                        && !checking_detour
+                        && prestarted.is_none()
                         && chunk_queue_steps.len() >= 3
                         && round < max_rounds
                         && remaining_actions > chunk_queue_steps.len()
                         && extract_allowed_timeline_tags(&cur_context).is_empty()
                     {
-                        if let Some(Ok(ref fin_p)) = stream_done {
-                            if fin_p.goal_status == "continue" && fin_p.context_queries.is_empty() {
-                                let la_recalled = self.compose_epoch_memories_ranked(
-                                    &arc_s,
-                                    &namespace,
-                                    goal_epoch,
-                                    &cur_context,
-                                    &prior_command_outcomes,
-                                    &goal_memory_ids,
-                                    planner_command.as_deref(),
-                                    MemoryRanking::Continue(&goal_ranks),
-                                );
-                                let la_live_ai = self.current_ai_config();
-                                let la_outcomes: Vec<Value> = goal_outcomes
-                                    .iter()
-                                    .rev()
-                                    .take(32)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                                    .into_iter()
-                                    .rev()
-                                    .collect();
-                                let la_view = ActiveGoalPromptView {
-                                    goal_id: goal_id.clone(),
-                                    objective: objective.clone(),
-                                    round: round + 1,
-                                    max_rounds,
-                                    max_plan_steps,
-                                    remaining_actions: remaining_actions
-                                        .saturating_sub(chunk_queue_steps.len()),
-                                    tempo: ThinkingTempo::FastIntuition,
-                                    consecutive_stalls: 0,
-                                    plan_summary: fin_p.plan_summary.clone(),
-                                    runtime_feedback: Some(
+                        if let Some(fin_p) = stream.tail_plan(&stream_done)? {
+                            let la_recalled = self.compose_epoch_memories_ranked(
+                                &arc_s,
+                                &namespace,
+                                goal_epoch,
+                                &cur_context,
+                                &prior_command_outcomes,
+                                &goal_memory_ids,
+                                planner_command.as_deref(),
+                                MemoryRanking::Continue(&goal_ranks),
+                            );
+                            if goal_fence.can_reuse_snapshot(&cur_context) {
+                                let la_view = round_view(
+                                    round + 1,
+                                    remaining_actions - chunk_queue_steps.len(),
+                                    ThinkingTempo::FastIntuition,
+                                    0,
+                                    fin_p.plan_summary.clone(),
+                                    Some(
                                         "前一批步骤尚未确认，请仅提出前置条件已经成立的后续步骤。"
-                                            .to_string(),
+                                            .to_owned(),
                                     ),
-                                    in_flight_steps: chunk_queue_steps.clone(),
-                                    queried_cold_slices: if queried_cold_slices.is_empty() {
-                                        None
-                                    } else {
-                                        Some(queried_cold_slices.clone())
+                                    chunk_queue_steps.clone(),
+                                );
+                                prestarted = Some(planner.spawn(
+                                    RoundInput {
+                                        ai: self.current_ai_config(),
+                                        context: goal_prompt_context(
+                                            &cur_context,
+                                            &goal_matched_cold_slices,
+                                        ),
+                                        recalled: la_recalled,
+                                        receipts: goal_history.snapshot(),
                                     },
-                                };
-                                let (la_rx, _) = spawn_live_plan_stream(
-                                    Arc::clone(&self.store),
-                                    Arc::clone(&self.endpoint_negotiation),
-                                    tenant_id.clone(),
-                                    Arc::clone(&shared_usage),
-                                    planner_mode.clone(),
-                                    la_live_ai,
-                                    ai_override.clone(),
-                                    capabilities.clone(),
-                                    frozen_scope.clone(),
-                                    goal_prompt_context(&cur_context, &goal_matched_cold_slices),
                                     la_view,
-                                    planner_command.clone(),
-                                    la_recalled,
-                                    la_outcomes,
                                     false,
                                     None,
-                                );
-                                prestarted_stream_rx = Some(la_rx);
+                                ));
                             }
                         }
                     }
@@ -1850,7 +1935,7 @@ impl ProviderService {
                     } else {
                         objective.chars().take(120).collect()
                     };
-                    let queue_payload = json!({
+                    let mut queue_payload = json!({
                         "queue_id": qid,
                         "epoch": cur_context["epoch"].as_i64().unwrap_or(1),
                         "based_on_rev": cur_context["rev"].as_i64().unwrap_or(0),
@@ -1859,7 +1944,16 @@ impl ProviderService {
                         "intent_summary": intent_label,
                         "steps": chunk_queue_steps,
                     });
-                    if !goal_fence.set_queue(qid.clone()) {
+                    if let Some(window) = &action_window {
+                        queue_payload["mot_action_window"] = json!(window);
+                    }
+                    if !goal_fence
+                        .set_queue(qid.clone(), was_prestarted.then_some(last_round_base_rev))
+                    {
+                        if was_prestarted && goal_fence.is_live() {
+                            expired = true;
+                            break;
+                        }
                         final_goal_status = "superseded".to_string();
                         round_interrupted_terminal = true;
                         break;
@@ -1884,10 +1978,14 @@ impl ProviderService {
                     }
                     let receipt =
                         endpoint.call_core("queue.submit", Some(&g2a_sid), queue_payload.clone());
-                    let cancelled = receipt
+                    let wrong_queue = receipt
                         .as_ref()
-                        .is_ok_and(|r| r["queue_state"] == "cancelled");
-                    if !goal_fence.settle_queue(cancelled) {
+                        .is_ok_and(|r| !goal_history::matches_submission(r, &qid, &slot_id));
+                    let cancelled = !wrong_queue
+                        && receipt
+                            .as_ref()
+                            .is_ok_and(|r| r["queue_state"] == "cancelled");
+                    let Some(resident_rev) = goal_fence.settle_queue(cancelled) else {
                         if cancelled {
                             last_queue_state = Some("cancelled".to_string());
                             all_submitted_steps.extend(chunk_queue_steps);
@@ -1900,136 +1998,102 @@ impl ProviderService {
                         final_goal_status = "superseded".to_string();
                         round_interrupted_terminal = true;
                         break;
-                    }
+                    };
                     match receipt {
+                        Ok(_) if wrong_queue => {
+                            // Transport correlation alone cannot attribute a different
+                            // queue's cancellation, scene, or effects to this submission.
+                            all_submitted_steps.extend(chunk_queue_steps);
+                            last_queue_state = Some("unverified".to_owned());
+                            final_goal_status = "blocked".to_owned();
+                            last_reply_text = None;
+                            fallback_intermediate_reply = None;
+                            stalled_goal_reply = (trigger == "player_command")
+                                .then_some("无法核对这批动作的回执，我先停下。");
+                            round_interrupted_terminal = true;
+                            break;
+                        }
                         Ok(receipt) => {
                             let qstate = receipt["queue_state"]
                                 .as_str()
-                                .unwrap_or("submitted")
+                                .unwrap_or("unverified")
                                 .to_string();
                             let pre_brief = cur_context["state_brief"].clone();
-                            let pre_rev = cur_context["rev"].as_u64();
-                            let mut has_fresh_settlement = false;
-                            if let Some(latest_ctx) =
-                                receipt.get("latest_context").filter(|v| v.is_object())
+                            let latest_ctx = &receipt["latest_context"];
+                            if latest_ctx["epoch"]
+                                .as_u64()
+                                .is_some_and(|ep| ep != goal_epoch)
                             {
-                                if latest_ctx["epoch"].as_u64().unwrap_or(0) != goal_epoch {
-                                    self.update_session_progress(
-                                        &arc_s,
-                                        my_gen,
-                                        latest_ctx,
-                                        None,
-                                        &[],
-                                    );
-                                    final_goal_status = "superseded".to_string();
-                                    round_interrupted_terminal = true;
-                                    break;
-                                }
-                                has_fresh_settlement = pre_rev.is_some()
-                                    && latest_ctx["rev"]
-                                        .as_u64()
-                                        .is_some_and(|rev| Some(rev) >= pre_rev);
-                                merge_goal_matched_cold_slices(
-                                    &mut goal_matched_cold_slices,
-                                    latest_ctx,
-                                    goal_epoch,
-                                );
-                                cur_context = latest_ctx.clone();
+                                self.update_session_progress(&arc_s, my_gen, latest_ctx, None, &[]);
+                                final_goal_status = "superseded".to_string();
+                                round_interrupted_terminal = true;
+                                break;
                             }
-
-                            let mut chunk_outcomes = Vec::new();
-                            let mut had_step_failure = false;
-                            let complete_chunk_receipts =
-                                receipt["step_receipts"].as_array().is_some_and(|receipts| {
-                                    has_complete_receipts(receipts, &validated_chunk)
-                                });
-                            round_has_complete_receipts &= complete_chunk_receipts;
-                            let active_tls = extract_allowed_timeline_tags(&cur_context);
-                            if let Some(sr_arr) = receipt["step_receipts"].as_array() {
-                                for sr in sr_arr {
-                                    let sidx = sr["step_index"].as_u64().unwrap_or(0) as usize;
-                                    let step_args = validated_chunk
-                                        .get(sidx)
-                                        .map(|st| st.args.clone())
-                                        .unwrap_or_else(|| json!({}));
-                                    let eff = &sr["effect_summary"];
-                                    if step_receipt_failed(sr) {
-                                        had_step_failure = true;
-                                        if sidx == 0 {
-                                            failed_fingerprints.insert(format!(
-                                                "{}|{}|{}|{}",
-                                                pre_brief,
-                                                sr["method_id"].as_str().unwrap_or(""),
-                                                sr["actor"].as_str().unwrap_or(""),
-                                                step_args
-                                            ));
-                                        }
-                                    }
-                                    let enriched = json!({
-                                        "round": round,
-                                        "queue_id": qid,
-                                        "step_index": sidx,
-                                        "method_id": sr["method_id"],
-                                        "actor": sr["actor"],
-                                        "args": step_args,
-                                        "state": sr["state"],
-                                        "effect_summary": sr["effect_summary"],
-                                        "failure_reason": sr["failure_reason"],
-                                    });
-                                    if let Some(primary_tl) = active_tls.first() {
-                                        if sr["state"].as_str() == Some("succeeded")
-                                            && eff.is_object()
-                                            && !eff.as_object().is_some_and(|obj| obj.is_empty())
-                                        {
-                                            let persisted = json!({
-                                                "observed_outcome": {
-                                                    "m": sr["method_id"],
-                                                    "args": enriched["args"],
-                                                    "eff": eff,
-                                                }
-                                            })
-                                            .to_string();
-                                            if persisted.len() <= 380 {
-                                                if let Ok(Some(row_id)) =
-                                                    self.store.append_memory_with_id(
-                                                        &namespace, &tenant_id, &player_id,
-                                                        &slot_id, goal_epoch, primary_tl,
-                                                        "outcome", &persisted,
-                                                    )
-                                                {
-                                                    goal_memory_ids.insert(row_id);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    chunk_outcomes.push(enriched);
-                                    all_step_receipts.push(sr.clone());
-                                }
+                            if let Some(rows) = receipt["step_receipts"].as_array() {
+                                all_step_receipts.extend(rows.iter().cloned());
                             }
-
-                            if complete_chunk_receipts
-                                && has_fresh_settlement
-                                && pre_brief == cur_context["state_brief"]
-                                && chunk_outcomes.iter().any(|outcome| {
-                                    informative_receipt(outcome)
-                                        && !goal_outcomes.iter().any(|prior| {
-                                            prior["method_id"] == outcome["method_id"]
-                                                && prior["actor"] == outcome["actor"]
-                                                && prior["args"] == outcome["args"]
-                                                && prior["effect_summary"]
-                                                    == outcome["effect_summary"]
-                                        })
-                                })
-                            {
-                                diagnostic_observations += 1;
-                            }
-                            goal_outcomes.extend(chunk_outcomes.iter().cloned());
-                            all_submitted_steps.extend(chunk_queue_steps.iter().cloned());
+                            let (settlement, chunk_outcomes) = goal_history.record(
+                                &receipt,
+                                &validated_chunk,
+                                round,
+                                &cur_context,
+                                resident_rev,
+                            );
+                            let settled = settlement == Settlement::Complete;
+                            round_has_complete_receipts &= settled;
                             remaining_actions =
                                 remaining_actions.saturating_sub(chunk_queue_steps.len());
                             dispatched_steps_this_round += chunk_queue_steps.len();
-                            last_queue_state = Some(qstate.clone());
-                            last_round_base_rev = cur_context["rev"].as_u64().unwrap_or(0);
+                            all_submitted_steps.extend(chunk_queue_steps);
+                            last_round_base_rev =
+                                latest_ctx["rev"].as_u64().unwrap_or(last_round_base_rev);
+                            if settlement == Settlement::Unverified {
+                                // Preserve the raw audit trail and action cost, but never
+                                // continue this stream or replay an uncertain submission.
+                                last_queue_state = Some("unverified".to_owned());
+                                last_reply_text = None;
+                                fallback_intermediate_reply = None;
+                                if round < max_rounds
+                                    && matches!(qstate.as_str(), "completed" | "failed" | "aborted")
+                                {
+                                    max_plan_steps = 0;
+                                    next_tempo = ThinkingTempo::VerifyOnly;
+                                    runtime_feedback = Some("上一批动作已提交但回执无法核实。只按当前局势核验，不得重发动作；缺少依据时请说明并停止。".to_owned());
+                                    round_interrupted_replan = true;
+                                } else {
+                                    final_goal_status = "blocked".to_owned();
+                                    stalled_goal_reply = (trigger == "player_command")
+                                        .then_some("无法核对这批动作的回执，我先停下。");
+                                    round_interrupted_terminal = true;
+                                }
+                                break;
+                            }
+                            last_queue_state = Some(qstate);
+                            merge_goal_matched_cold_slices(
+                                &mut goal_matched_cold_slices,
+                                latest_ctx,
+                                goal_epoch,
+                            );
+                            cur_context = latest_ctx.clone();
+                            if let Some(primary_tl) =
+                                extract_allowed_timeline_tags(latest_ctx).first()
+                            {
+                                for text in chunk_outcomes
+                                    .iter()
+                                    .filter_map(goal_history::outcome_memory)
+                                {
+                                    // An archive failure cannot undo an accepted action
+                                    // or turn its receipt into a retryable submission error.
+                                    match self.store.append_memory_with_id(
+                                        &namespace, &tenant_id, &player_id, &slot_id, goal_epoch,
+                                        primary_tl, "outcome", &text,
+                                    ) {
+                                        Ok(Some(id)) => { goal_memory_ids.insert(id); }
+                                        Ok(None) => {}
+                                        Err(error) => eprintln!("[mot-providerd] provider_outcome_memory_write_failed: {error}"),
+                                    }
+                                }
+                            }
                             self.update_session_progress(
                                 &arc_s,
                                 my_gen,
@@ -2038,62 +2102,76 @@ impl ProviderService {
                                 &chunk_outcomes,
                             );
 
-                            if had_step_failure || matches!(qstate.as_str(), "failed" | "aborted") {
-                                // Mid-stream real-time brake! Drop remaining buffered steps and replan immediately!
-                                consecutive_stalls += 1;
-                                prestarted_stream_rx = None;
-                                next_tempo = ThinkingTempo::DeepReflect;
-                                runtime_feedback = Some(
-                                    "前一批步骤未成功，请检查 recent_step_outcomes 和当前 state_brief 后再规划。".to_string(),
-                                );
-                                round_interrupted_replan = true;
-                                break;
-                            }
-
-                            if qstate != "completed" {
-                                prestarted_stream_rx = None;
-                                final_goal_status = "blocked".to_string();
+                            if let Some(expected) = one_direction {
+                                // The user's single attempt is spent. Relay acknowledgements
+                                // or a completed collision animation are not a move.
+                                let (moved, reply) =
+                                    single_step_outcome(expected, chunk_outcomes.first());
+                                final_goal_status =
+                                    if moved { "completed" } else { "blocked" }.into();
+                                last_reply_text = None;
+                                fallback_intermediate_reply = None;
+                                stalled_goal_reply = Some(reply);
                                 round_interrupted_terminal = true;
                                 break;
                             }
 
-                            if has_fresh_settlement && complete_chunk_receipts {
-                                let after_evidence = goal_evidence(
-                                    &arc_s,
-                                    &cur_context,
-                                    &goal_matched_cold_slices,
-                                    &queried_cold_slices,
-                                    diagnostic_observations,
-                                );
-                                if let Some(feedback) = goal_progress.record_settlement(
-                                    pre_brief,
-                                    &validated_chunk[0],
-                                    &cur_context["state_brief"],
-                                    before_evidence,
-                                    &after_evidence,
-                                    chunk_outcomes
-                                        .iter()
-                                        .any(|outcome| soft_blocked(&outcome["effect_summary"])),
-                                ) {
-                                    consecutive_stalls += 1;
-                                    prestarted_stream_rx = None;
-                                    next_tempo = ThinkingTempo::DeepReflect;
-                                    runtime_feedback = Some(feedback.to_owned());
-                                    if round < max_rounds {
-                                        round_interrupted_replan = true;
-                                    } else {
-                                        final_goal_status = "blocked".to_string();
-                                        stalled_goal_reply = Some(feedback);
-                                        round_interrupted_terminal = true;
-                                    }
+                            if let Settlement::FailedAt(index) = settlement {
+                                if round == max_rounds {
+                                    final_goal_status = "blocked".to_string();
+                                    last_reply_text = None;
+                                    fallback_intermediate_reply = None;
+                                    stalled_goal_reply = (trigger == "player_command")
+                                        .then_some("这批动作没有完成，我先停下。");
+                                    round_interrupted_terminal = true;
                                     break;
                                 }
+                                consecutive_stalls += 1;
+                                next_tempo = ThinkingTempo::DeepReflect;
+                                recovery.remember(
+                                    pre_brief,
+                                    before_evidence,
+                                    &validated_chunk[..=index],
+                                );
+                                runtime_feedback = Some(goal_recovery::feedback(index));
+                                round_interrupted_replan = true;
+                                break;
                             }
 
+                            let after_evidence = goal_evidence(
+                                &arc_s,
+                                &cur_context,
+                                &goal_matched_cold_slices,
+                                &queried_cold_slices,
+                                goal_history.diagnostic_observations,
+                            );
+                            let stall = goal_progress.record_settlement(
+                                pre_brief,
+                                &validated_chunk,
+                                &cur_context["state_brief"],
+                                before_evidence,
+                                &after_evidence,
+                                &chunk_outcomes,
+                            );
+                            let stall = stall.or_else(|| {
+                                goal_recovery::checkpoint_feedback(checking_detour, &chunk_outcomes)
+                            });
+                            if let Some(feedback) = stall {
+                                consecutive_stalls += 1;
+                                next_tempo = ThinkingTempo::DeepReflect;
+                                runtime_feedback = Some(feedback.to_owned());
+                                if round < max_rounds {
+                                    round_interrupted_replan = true;
+                                } else {
+                                    final_goal_status = "blocked".to_string();
+                                    stalled_goal_reply = Some(feedback);
+                                    round_interrupted_terminal = true;
+                                }
+                                break;
+                            }
                             consecutive_stalls = 0;
                         }
                         Err(err_obj) => {
-                            prestarted_stream_rx = None;
                             if err_obj["code"].as_str() == Some("stale_context")
                                 && err_obj["fresh_context"].is_object()
                             {
@@ -2143,51 +2221,142 @@ impl ProviderService {
             }
 
             prev_round_dispatched_steps = dispatched_steps_this_round;
+            // Done may contain only text, a memory note or a query. Do not
+            // publish those either, nor silently buy a replacement model call.
+            if expired
+                || (was_prestarted
+                    && !round_interrupted_terminal
+                    && !round_interrupted_replan
+                    && !goal_fence.can_reuse_snapshot(&cur_context))
+            {
+                prestarted = None;
+                fallback_intermediate_reply = None;
+                if round == max_rounds {
+                    final_goal_status = "blocked".to_string();
+                    break;
+                }
+                next_tempo = ThinkingTempo::FastIntuition;
+                runtime_feedback =
+                    Some("预规划期间局势已更新。请根据最新局面和已核实的回执重新判断。".to_owned());
+                continue;
+            }
+            if round_interrupted_terminal || round_interrupted_replan {
+                // Retire this consumer before waiting for a refresh or delivery.
+                drop(stream);
+                prestarted = None;
+                if round_interrupted_terminal {
+                    break;
+                }
+                idle_rounds = 0;
+                continue;
+            }
             if !goal_fence.is_live() {
                 final_goal_status = "superseded".to_string();
                 break;
             }
-            if round_interrupted_terminal {
-                break;
-            }
-            if round_interrupted_replan {
-                prestarted_stream_rx = None;
-                idle_rounds = 0;
-                continue;
-            }
 
             // Harvest Gear-2 stream if Round 1 (OpeningImpulse) pre-launched it while steps were animating!
-            if prestarted_stream_rx.is_none() {
-                if let Ok(mut g2) = gear2_slot.lock() {
-                    prestarted_stream_rx = g2.take();
-                }
+            if prestarted.is_none() {
+                prestarted = stream.take_handoff()?;
             }
 
             // Stream finished cleanly and all streamed steps of this round settled without friction!
-            let plan = match stream_done.unwrap_or_else(|| Err("ai_stream_incomplete".to_string()))
+            let mut plan = match stream_done
+                .unwrap_or_else(|| Err("ai_stream_incomplete".to_string()))
             {
                 Ok(p) => p,
                 Err(err) => {
-                    prestarted_stream_rx = None;
+                    prestarted = None;
                     if dispatched_steps_this_round > 0 && round < max_rounds {
                         // Partial streamed steps already made progress before stream glitch: continue cleanly!
                         next_tempo = ThinkingTempo::FastIntuition;
                         runtime_feedback = Some(
-                            "前序流式动作已执行，请基于当前最新 state_brief 继续剩余步骤。"
+                            "流式规划中断，部分动作已提交。请核对回执与最新 state_brief，避免重复执行。"
                                 .to_string(),
                         );
                         continue;
+                    }
+                    // Return one explicit failed receipt for already delivered
+                    // desktop actions. Do not publish a second zero-use failure
+                    // in the autonomous caller, or echo a stale success reply.
+                    if verified_actions.billable_calls > 0 {
+                        final_goal_status = "failed".into();
+                        last_reply_text = None;
+                        fallback_intermediate_reply = None;
+                        stalled_goal_reply =
+                            (!automatic_reaction).then_some("后续推理失败，已执行的动作不会重试。");
+                        break;
                     }
                     if !automatic_reaction && allow_chat && goal_fence.is_live() {
                         let short_e: String = err.chars().take(160).collect();
                         let msg = format!("⚠️ 后置 AI 推理请求失败：{short_e}");
                         let _ = self.deliver_chat(&endpoint, &g2a_sid, "player_only", &msg);
                     }
-                    self.clear_goal_if_current(&arc_s, my_gen);
                     return Err(err);
                 }
             };
 
+            if read_only {
+                read_only_plan(&mut plan, snapshot_unavailable);
+            }
+            if let Some(used_board) = hint_board.as_deref() {
+                // Finish with one reply, choosing the text just before sending.
+                // Never publish or memorize the draft if its board changed.
+                let (text, expired) = {
+                    let session = arc_s.lock().map_err(|_| "session_poisoned".to_string())?;
+                    if !goal_fence.matches(&session) {
+                        final_goal_status = "superseded".into();
+                        break;
+                    }
+                    match session.context().and_then(sokoban_board_rows) {
+                        Some(current) if current == used_board => (
+                            plan.reply_text
+                                .as_deref()
+                                .unwrap_or("这次没能给出可靠的棋盘提示。"),
+                            false,
+                        ),
+                        Some(_) => (STALE_SOKOBAN_HINT, true),
+                        None => ("我无法确认当前棋盘，刚才的提示不再适用。", true),
+                    }
+                };
+                // Do not hold the session lock across the Hub's chat RPC.
+                let delivered = allow_chat
+                    && goal_fence.is_live()
+                    && self.deliver_chat(&endpoint, &g2a_sid, "player_only", text);
+                if delivered {
+                    chat_deliveries.any_delivered = true;
+                    chat_deliveries.delivered_reply = Some(text.to_owned());
+                }
+                let status = if expired {
+                    "blocked"
+                } else {
+                    plan.goal_status.as_str()
+                };
+                final_goal_status = status.to_owned();
+                last_intent_summary = if expired {
+                    "current_board_changed".into()
+                } else {
+                    plan.intent_summary
+                };
+                last_reply_text = Some(text.to_owned());
+                break;
+            }
+            if self.store.billing.is_some()
+                && dispatched_steps_this_round > 0
+                && round_has_complete_receipts
+                && !arc_s
+                    .lock()
+                    .map_err(|_| "session_poisoned")?
+                    .checkpoint_actions(
+                        &self.store,
+                        &goal_fence,
+                        &mut verified_actions,
+                        &plan.usage,
+                    )?
+            {
+                final_goal_status = "superseded".into();
+                break;
+            }
             if goal_fence.is_live() {
                 if let Some(note) = &plan.memory_note {
                     let active_tls = extract_allowed_timeline_tags(&cur_context);
@@ -2199,16 +2368,26 @@ impl ProviderService {
                 }
             }
 
+            if one_direction.is_some() {
+                // No correlated game receipt means the model's final prose
+                // cannot be used as a success message for a requested move.
+                final_goal_status = "blocked".into();
+                stalled_goal_reply = Some("没有核实到这一步的游戏结果，我先停下。");
+                break;
+            }
             plan_summary = plan.plan_summary.clone();
             last_intent_summary = plan.intent_summary.clone();
+            if plan.goal_status == "blocked" {
+                // An unpublished earlier draft is not an answer to a blocked goal.
+                fallback_intermediate_reply = None;
+            }
             let is_silent_intermediate_round = dispatched_steps_this_round == 0
                 && plan.steps.is_empty()
                 && plan.goal_status == "continue"
                 && round < max_rounds
                 && (!plan.context_queries.is_empty()
                     || round_tempo == ThinkingTempo::OpeningImpulse);
-            let suppress_confirmation = (round_tempo == ThinkingTempo::VerifyOnly
-                || (round_tempo == ThinkingTempo::DeepReflect && consecutive_stalls > 0))
+            let suppress_confirmation = hold_for_settlement
                 && plan.steps.is_empty()
                 && plan.goal_status == "completed"
                 && chat_deliveries.suppress_confirmation();
@@ -2243,7 +2422,7 @@ impl ProviderService {
                 let batch = query_round.take_or_run(&plan.context_queries);
                 if goal_fence.is_live() && cur_context["epoch"].as_u64() == Some(goal_epoch) {
                     if batch.started {
-                        prestarted_stream_rx = None;
+                        prestarted = None;
                         let query_feedback = batch.feedback(dispatched_steps_this_round > 0);
                         merge_queried_cold_slices(
                             &mut queried_cold_slices,
@@ -2267,7 +2446,7 @@ impl ProviderService {
                         runtime_feedback = Some(query_feedback);
                         continue;
                     } else if dispatched_steps_this_round == 0 && plan.goal_status == "continue" {
-                        prestarted_stream_rx = None;
+                        prestarted = None;
                         idle_rounds += 1;
                         if idle_rounds >= 2 {
                             final_goal_status = "blocked".to_string();
@@ -2325,7 +2504,7 @@ impl ProviderService {
                 }
                 next_tempo = ThinkingTempo::VerifyOnly;
                 runtime_feedback = Some(
-                    "上一批流式动作已全部落地。请极速核验当前 state_brief 是否已 100% 达成 active_goal.objective：若已达成请返回 reply_text=null, steps=[], goal_status='completed'；若仍有未完成部分请立即流式输出剩余步骤！".to_string(),
+                    "请用最新 state_brief 和回执核验目标，不要把已提交当成已达成。若已达成请返回 reply_text=null, steps=[], goal_status='completed'；否则只继续有依据的步骤。".to_string(),
                 );
             } else if plan.goal_status == "blocked" {
                 final_goal_status = "blocked".to_string();
@@ -2333,11 +2512,12 @@ impl ProviderService {
             } else {
                 next_tempo = ThinkingTempo::FastIntuition;
                 runtime_feedback = Some(
-                    "上一批流式动作顺利推进！请继续基于当前最新 state_brief 流式输出下一批动作直至目标达成。".to_string(),
+                    "请根据回执和最新 state_brief 确认哪些动作生效、哪些仍受阻，只继续有依据的剩余步骤。".to_string(),
                 );
             }
         }
 
+        drop(prestarted);
         // A scheduled send is not proof of delivery. Await its result before falling back.
         chat_deliveries.finish();
         if let Some(text) = stalled_goal_reply {
@@ -2363,42 +2543,51 @@ impl ProviderService {
                 }
             }
         }
-        if !goal_fence.is_live() {
-            final_goal_status = "superseded".to_string();
-            last_reply_text = None;
-        }
-        if trigger == "player_command" {
-            if let Some(reply) = chat_deliveries.delivered_reply.as_deref() {
-                if let Ok(mut s) = arc_s.lock() {
-                    s.commit_dialogue(
-                        my_gen,
-                        goal_epoch,
-                        dialogue_reset,
-                        &objective,
-                        &final_goal_status,
-                        reply,
-                    );
+        let aggregate_usage = {
+            let mut s = arc_s.lock().map_err(|_| "session_poisoned".to_string())?;
+            let usage = if final_goal_status == "failed" {
+                verified_actions
+            } else {
+                planner
+                    .usage
+                    .lock()
+                    .map_err(|_| "goal_usage_poisoned")?
+                    .clone()
+            };
+            if !goal_fence.matches(&s) {
+                final_goal_status = "superseded".to_string();
+                last_reply_text = None;
+            } else {
+                s.finish_goal();
+                if trigger == "player_command" {
+                    if let Some(reply) = chat_deliveries.delivered_reply.as_deref() {
+                        s.commit_dialogue(
+                            my_gen,
+                            goal_epoch,
+                            dialogue_reset,
+                            &objective,
+                            &final_goal_status,
+                            reply,
+                        );
+                    }
                 }
             }
-        }
-
-        let aggregate_usage = shared_usage.lock().map(|u| u.clone()).unwrap_or_default();
-
-        if rounds_executed > 0 {
-            last_activity_seq = self.record_goal_activity(
-                &arc_s,
-                &trigger,
-                &last_intent_summary,
-                &final_goal_status,
-                last_queue_id.clone(),
-                last_queue_state.clone(),
-                last_reply_text.clone(),
-                all_submitted_steps.len(),
-                &aggregate_usage,
-            )?;
-        }
-
-        self.clear_goal_if_current(&arc_s, my_gen);
+            if rounds_executed > 0 {
+                last_activity_seq = s.record_goal_activity(
+                    &self.store,
+                    my_gen,
+                    &trigger,
+                    &last_intent_summary,
+                    &final_goal_status,
+                    last_queue_id.clone(),
+                    last_queue_state.clone(),
+                    last_reply_text.clone(),
+                    all_submitted_steps.len(),
+                    &usage,
+                )?;
+            }
+            usage
+        };
 
         Ok(json!({
             "provider_session_id": psid,
@@ -2422,19 +2611,9 @@ impl ProviderService {
         }))
     }
 
-    fn clear_goal_if_current(&self, arc_s: &Arc<Mutex<ProviderSession>>, expected_gen: u64) {
-        if let Ok(mut s) = arc_s.lock() {
-            if s.goal_generation == expected_gen {
-                s.active_goal_objective = None;
-                s.active_goal_round = 0;
-                s.active_goal_queue_id = None;
-            }
-        }
-    }
-
     fn spawn_deliver_chat(
         &self,
-        fence: &GoalFence<'_>,
+        fence: &GoalFence,
         endpoint: &CoreEndpoint,
         g2a_sid: &str,
         audience: &str,
@@ -2682,49 +2861,6 @@ impl ProviderService {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_goal_activity(
-        &self,
-        arc_s: &Arc<Mutex<ProviderSession>>,
-        trigger: &str,
-        intent_summary: &str,
-        goal_status: &str,
-        queue_id: Option<String>,
-        queue_state: Option<String>,
-        reply_text: Option<String>,
-        steps_count: usize,
-        goal_usage: &UsageMetrics,
-    ) -> Result<u64, String> {
-        let mut s = arc_s.lock().map_err(|_| "session_poisoned".to_string())?;
-        s.updated_ms = now_ms();
-        s.cumulative_usage.prompt_tokens += goal_usage.prompt_tokens;
-        s.cumulative_usage.completion_tokens += goal_usage.completion_tokens;
-        s.cumulative_usage.total_tokens += goal_usage.total_tokens;
-        s.cumulative_usage.billable_calls += goal_usage.billable_calls;
-        s.cumulative_usage.model = goal_usage.model.clone();
-        s.cumulative_usage.planner = goal_usage.planner.clone();
-
-        let seq = s.next_activity_seq;
-        s.next_activity_seq += 1;
-        let act = ActivityRecord {
-            seq,
-            timestamp_ms: now_ms(),
-            trigger: trigger.to_string(),
-            intent_summary: intent_summary.to_string(),
-            goal_status: goal_status.to_string(),
-            queue_id,
-            queue_state,
-            reply_text,
-            steps_count,
-            usage: goal_usage.clone(),
-        };
-        s.activities.push_back(act);
-        while s.activities.len() > 128 {
-            s.activities.pop_front();
-        }
-        Ok(seq)
-    }
-
     pub fn handle_hub_event(self: &Arc<Self>, hub_id: &str, ev: Value) {
         let Some(g2a_sid) = ev["session_id"].as_str() else {
             return;
@@ -2771,6 +2907,13 @@ impl ProviderService {
                         return;
                     }
                     let stopped = event_name == "execution.stopped";
+                    if stopped {
+                        let event_id = ev["event_id"].as_str().unwrap_or("").trim();
+                        if !event_id.is_empty() && !s.reaction.remember_stop_event(event_id) {
+                            // A retransmitted Stop must not invalidate a newer explicit command.
+                            return;
+                        }
+                    }
                     let qid = ev["payload"]["queue_id"].as_str();
                     let active_queue_matches = qid.is_some()
                         && (qid == s.active_goal_queue_id.as_deref()
@@ -2850,16 +2993,17 @@ impl ProviderService {
                     Some((
                         s.endpoint.clone(),
                         s.g2a_session_id.clone(),
+                        s.slot_id.clone(),
                         q,
                         s.goal_generation,
                         s.memory_epoch,
                     ))
                 };
-                if let Some((endpoint, sid, q, generation, epoch)) = pending {
+                if let Some((endpoint, sid, slot_id, q, generation, epoch)) = pending {
                     let arc_s_confirm = Arc::clone(&arc_s);
                     let svc = Arc::clone(self);
                     std::thread::spawn(move || {
-                        let _flight = ConfirmationFlightGuard {
+                        let flight = ConfirmationFlightGuard {
                             arc_s: Arc::clone(&arc_s_confirm),
                             queue_id: q["queue_id"]
                                 .as_str()
@@ -2871,7 +3015,13 @@ impl ProviderService {
                             return;
                         }
                         if let Ok(receipt) = endpoint.call_core("queue.submit", Some(&sid), q) {
-                            if fence.is_live() {
+                            if fence.is_live()
+                                && goal_history::matches_submission(
+                                    &receipt,
+                                    &flight.queue_id,
+                                    &slot_id,
+                                )
+                            {
                                 if let Some(latest) =
                                     receipt.get("latest_context").filter(|v| v.is_object())
                                 {
@@ -2995,30 +3145,6 @@ fn goal_evidence(
     }
 }
 
-fn informative_receipt(outcome: &Value) -> bool {
-    let effect = &outcome["effect_summary"];
-    // A diagnostic may expose evidence in a receipt even when the visible brief is unchanged.
-    // Bookkeeping and an explicit rejection are not diagnostic observations.
-    !soft_blocked(
-        &json!({"bumped": effect["bumped"], "blocked": effect["blocked"],
-        "failed": effect["failed"], "succeeded": effect["succeeded"], "error": effect["error"]}),
-    ) && effect.as_object().is_some_and(|fields| {
-        fields.iter().any(|(key, value)| {
-            !matches!(
-                key.as_str(),
-                "moved" | "changed" | "bumped" | "blocked" | "failed" | "succeeded" | "error"
-            ) && !value.is_null()
-        })
-    })
-}
-
-fn step_receipt_failed(receipt: &Value) -> bool {
-    matches!(
-        receipt["state"].as_str(),
-        Some("failed" | "cancelled" | "aborted")
-    )
-}
-
 fn merge_context_query_reply(
     dest: &mut serde_json::Map<String, Value>,
     reply: &Value,
@@ -3078,6 +3204,8 @@ fn merge_queried_cold_slices(dest: &mut Map<String, Value>, incoming: &Value) {
     }
 }
 
+#[cfg(test)]
+mod goal_replan_tests;
 #[cfg(test)]
 mod goal_tests;
 
@@ -3260,7 +3388,7 @@ mod tests {
             .unwrap();
             let down = service.relay.subscribe_downlink("hub");
             let mut context = json!({
-                "epoch": 2, "rev": 7, "state_brief": {"phase": 1},
+                "slot_id": "s1", "epoch": 2, "rev": 7, "state_brief": {"phase": 1},
                 "active_methods": [{"method_id": "#01", "actor": "player", "readiness": "ready"}],
             });
             let mut refreshed = context.clone();
@@ -3342,6 +3470,7 @@ mod tests {
                         assert_eq!(frame["body"]["payload"]["steps"][0]["method_id"], "#01");
                         assert_eq!(frame["body"]["payload"]["steps"][0]["actor"], "player");
                         let receipt = json!({
+                            "queue_id": frame["body"]["payload"]["queue_id"],
                             "queue_state": "completed", "latest_context": refreshed,
                             "step_receipts": [{"step_index": 0, "method_id": "#01", "actor": "player",
                                 "state": "succeeded", "effect_summary": {"changed": true}}],
@@ -3414,13 +3543,27 @@ mod tests {
 
     #[test]
     fn protocol_receipt_state_is_independent_of_application_effect_values() {
-        assert!(!step_receipt_failed(&json!({
-            "state": "succeeded", "effect_summary": {"changed": false, "error": "diagnostic"}
-        })));
-        assert!(step_receipt_failed(
-            &json!({"state": "failed", "effect_summary": {}})
+        let steps = [crate::provider::PlannedStep {
+            method_id: "#01".into(),
+            actor: "companion".into(),
+            args: json!({}),
+        }];
+        let complete = |state: &str, effect: Value| {
+            goal_flow::has_complete_receipts(
+                &[json!({
+                    "step_index":0, "method_id":"#01", "actor":"companion",
+                    "state":state, "effect_summary":effect,
+                })],
+                &steps,
+            )
+        };
+        assert!(complete(
+            "succeeded",
+            json!({"changed":false,"error":"diagnostic"})
         ));
-        assert!(step_receipt_failed(&json!({"state": "cancelled"})));
+        assert!(!complete("failed", json!({})));
+        assert!(!complete("cancelled", Value::Null));
+        assert!(!complete("aborted", Value::Null));
     }
 
     #[test]
@@ -3533,6 +3676,7 @@ mod tests {
             ai_override: None,
             auto_submit: true,
             auto_react_events: true,
+            action_window_negotiated: false,
             reaction: reaction::ReactionState::default(),
             state: "active".to_string(),
             latest_context: Some(ResidentContext::new(json!({
@@ -3560,6 +3704,7 @@ mod tests {
             dialogue_reset: 0,
             recent_outcomes: VecDeque::new(),
             activities: VecDeque::new(),
+            commands: Default::default(),
             next_activity_seq: 1,
             cumulative_usage: UsageMetrics::default(),
             created_ms: now,
@@ -3868,7 +4013,7 @@ mod tests {
                 .spawn(|| endpoint.call_core("queue.submit", Some(&round.session_id), json!({})));
             let queue_frame = receive();
             assert_eq!(queue_frame["body"]["operation"], "queue.submit");
-            let lookup = scope.spawn(|| round.prefetch(&[spec.clone(), spec.clone()]));
+            let lookup = scope.spawn(|| round.prefetch(&[spec.clone(), spec.clone()], || true));
             let query_frame = receive();
             assert_eq!(query_frame["body"]["operation"], "context.query");
             reply(
@@ -3999,6 +4144,126 @@ mod tests {
     }
 }
 
+// Restrict only unambiguous, standalone directional one-step commands.
+// Questions, conditional instructions and ordinary multi-step plans are untouched.
+fn single_direction_step(text: &str) -> Option<&'static str> {
+    let line = text
+        .trim()
+        .trim_end_matches(['。', '.', '！', '!'])
+        .trim_end();
+    let line = line.strip_prefix("请").unwrap_or(line).trim_start();
+    if let Some(body) = line.strip_prefix(['向', '往']) {
+        let mut parts = body.chars();
+        let direction = match parts.next()? {
+            '上' => "up",
+            '下' => "down",
+            '左' => "left",
+            '右' => "right",
+            _ => return None,
+        };
+        return matches!(
+            parts.as_str(),
+            "走一步"
+                | "移动一步"
+                | "推箱子一步"
+                | "推一步"
+                | "一步"
+                | "走一格"
+                | "移动一格"
+                | "推箱子一格"
+                | "推一格"
+                | "一格"
+        )
+        .then_some(direction);
+    }
+    let lower = line.to_ascii_lowercase();
+    let body = lower.strip_prefix("please ").unwrap_or(&lower);
+    ["up", "down", "left", "right"]
+        .into_iter()
+        .find(|direction| {
+            body == format!("move {direction} one step")
+                || body == format!("move one step {direction}")
+        })
+}
+
+fn single_step_outcome(expected: &str, row: Option<&Value>) -> (bool, &'static str) {
+    let unknown = (false, "未能核实这一步是否移动，我没有尝试其他方向。");
+    let Some(row) = row else { return unknown };
+    if row["state"] == "failed" {
+        return (false, "游戏拒绝了这一步，我没有尝试其他方向。");
+    }
+    let effect = &row["effect_summary"];
+    if row["state"] != "succeeded" {
+        return unknown;
+    }
+    if goal_flow::soft_blocked(effect) {
+        return (
+            false,
+            match effect["reason"].as_str() {
+                Some("wall_collision") => "这一步撞墙，没走成。我没有尝试其他方向。",
+                Some("box_blocked") => "箱子挡住了，这一步没走成。我没有尝试其他方向。",
+                _ => "游戏回执显示这一步没走成，我没有尝试其他方向。",
+            },
+        );
+    }
+    if effect["moved"] == true && effect["direction"].as_str() == Some(expected) {
+        return (true, "游戏回执已确认：按指定方向走了一步。");
+    }
+    unknown
+}
+
+const STALE_SOKOBAN_HINT: &str = "棋盘刚变了，刚才的提示不再适用。请再问一次，我会按新棋盘判断。";
+
+fn current_sokoban_hint(text: &str) -> bool {
+    let line = text
+        .trim()
+        .trim_end_matches(['？', '?', '。', '.', '！', '!'])
+        .trim_end();
+    let line = line.strip_prefix("请").unwrap_or(line).trim_start();
+    matches!(
+        line,
+        "现在下一步怎么走"
+            | "现在下一步该怎么走"
+            | "现在该怎么走"
+            | "根据当前棋盘下一步怎么走"
+            | "现在这一步怎么走"
+    ) || matches!(
+        line.to_ascii_lowercase().as_str(),
+        "what's my next move on this board" | "what should i do next on this board"
+    )
+}
+
+fn sokoban_board_rows(context: &Value) -> Option<&[Value]> {
+    let game = &context["state_brief"]["sokoban"];
+    if game["format"] != "sokoban/ascii-v1" {
+        return None;
+    }
+    let rows = game["board"].as_array()?;
+    (!rows.is_empty()
+        && rows.len() <= 128
+        && rows.iter().all(|r| {
+            r.as_str()
+                .is_some_and(|line| !line.is_empty() && line.len() <= 128)
+        }))
+    .then_some(rows.as_slice())
+}
+
+const ACTION_WINDOW_EXTENSION: &str = "org.mot.companion.action-window.v1";
+
+fn read_only_plan(plan: &mut PlanOutput, snapshot_unavailable: bool) {
+    // All callable methods are excluded from the planning view and steps may
+    // not escape through a preview, either. A bad model response gets an
+    // honest acknowledgement rather than an action or a false receipt.
+    plan.steps.clear();
+    if snapshot_unavailable && plan.reply_text.is_none() {
+        plan.intent_summary = "current_snapshot_unavailable".into();
+        plan.reply_text = Some("我还没有收到当前棋盘，暂时无法判断。".into());
+    } else if plan.goal_status == "blocked" && plan.reply_text.is_none() {
+        plan.intent_summary = "player_read_only".into();
+        plan.reply_text = Some("这轮没有替你操作。刚才没能给出可靠的提示。".into());
+    }
+}
+
 fn parse_ai_override(v: &Value) -> Option<AiEndpointConfig> {
     if !v.is_object() {
         return None;
@@ -4053,165 +4318,4 @@ fn verify_authorize_digests(r: &Value) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-type PrelaunchedStreamSlot = Arc<Mutex<Option<Receiver<StreamPlanEvent>>>>;
-
-fn opening_draft_feedback(plan: &PlanOutput) -> Option<String> {
-    if !plan.steps.is_empty() {
-        return None;
-    }
-    let reply = plan.reply_text.as_deref()?.trim();
-    if reply.is_empty() {
-        return None;
-    }
-    let draft: String = reply.chars().take(240).collect();
-    Some(format!(
-        "Unpublished opening draft (not sent to the player; verify against current context): {draft}"
-    ))
-}
-
-fn opening_handoff(plan: &PlanOutput) -> (ThinkingTempo, Option<String>) {
-    let draft = opening_draft_feedback(plan);
-    if plan.handoff == Some(OpeningHandoff::Deliberate)
-        && plan.steps.is_empty()
-        && plan.context_queries.is_empty()
-        && plan.goal_status == "continue"
-    {
-        (
-            ThinkingTempo::DeepReflect,
-            Some(draft.unwrap_or_else(|| {
-                "Resolve the remaining constraints using the current evidence before emitting steps."
-                    .to_owned()
-            })),
-        )
-    } else {
-        (ThinkingTempo::FastIntuition, draft)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_live_plan_stream(
-    store: Arc<ProviderStore>,
-    endpoint_negotiation: Arc<EndpointNegotiation>,
-    tenant_id: String,
-    shared_usage: Arc<Mutex<UsageMetrics>>,
-    planner_mode: String,
-    live_ai: Option<AiEndpointConfig>,
-    override_ai: Option<AiEndpointConfig>,
-    capabilities: Vec<Value>,
-    frozen_scope: Value,
-    context: Value,
-    goal_view: ActiveGoalPromptView,
-    command_override: Option<String>,
-    recalled: Vec<String>,
-    recent_tail: Vec<Value>,
-    auto_prelaunch_gear2: bool,
-    query_round: Option<QueryRound>,
-) -> (Receiver<StreamPlanEvent>, PrelaunchedStreamSlot) {
-    let (tx, rx) = channel();
-    let gear2_slot: PrelaunchedStreamSlot = Arc::new(Mutex::new(None));
-    let gear2_slot_worker = Arc::clone(&gear2_slot);
-
-    std::thread::spawn(move || {
-        let tx_reply = tx.clone();
-        let tx_step = tx.clone();
-        let res = plan_turn_live(
-            &endpoint_negotiation,
-            &planner_mode,
-            live_ai.as_ref(),
-            override_ai.as_ref(),
-            &capabilities,
-            &frozen_scope,
-            &context,
-            Some(&goal_view),
-            command_override.as_deref(),
-            &recalled,
-            &recent_tail,
-            move |early_txt| {
-                let _ = tx_reply.send(StreamPlanEvent::EarlyReply(early_txt.to_string()));
-            },
-            move |event| {
-                let _ = tx_step.send(event);
-            },
-        );
-        if let Ok(ref p) = res {
-            store.record_usage(&tenant_id, &p.usage);
-            if let Ok(mut u) = shared_usage.lock() {
-                u.prompt_tokens += p.usage.prompt_tokens;
-                u.completion_tokens += p.usage.completion_tokens;
-                u.total_tokens += p.usage.total_tokens;
-                u.billable_calls += p.usage.billable_calls;
-                u.model = p.usage.model.clone();
-                u.planner = p.usage.planner.clone();
-            }
-
-            if let Some(query) = query_round.filter(|_| !p.context_queries.is_empty()) {
-                query.prefetch(&p.context_queries);
-            }
-
-            // Dual-Gear Instant Overlap:
-            // The millisecond Gear 1 (`OpeningImpulse`) finishes streaming with `goal_status == "continue"`,
-            // immediately launch Gear 2 (`FastIntuition`, 32 steps) WITHOUT waiting for `queue.submit` animation
-            // (skipping speculative pre-launch only when a step mutates a discrete `target_id` grant list).
-            let mutates_discrete_target =
-                p.steps.iter().any(|st| st.args.get("target_id").is_some());
-            if auto_prelaunch_gear2
-                && p.goal_status == "continue"
-                && p.context_queries.is_empty()
-                && (p.steps.is_empty() || (p.steps.len() >= 6 && !mutates_discrete_target))
-            {
-                let (tempo, feedback) = opening_handoff(p);
-                let in_flight_qsteps: Vec<Value> = p
-                    .steps
-                    .iter()
-                    .enumerate()
-                    .map(|(i, st)| st.to_queue_step(i))
-                    .collect();
-                let g2_view = ActiveGoalPromptView {
-                    goal_id: goal_view.goal_id.clone(),
-                    objective: goal_view.objective.clone(),
-                    round: goal_view.round + 1,
-                    max_rounds: goal_view.max_rounds,
-                    max_plan_steps: goal_view.max_plan_steps,
-                    remaining_actions: goal_view
-                        .remaining_actions
-                        .saturating_sub(in_flight_qsteps.len()),
-                    tempo,
-                    consecutive_stalls: 0,
-                    plan_summary: p.plan_summary.clone(),
-                    runtime_feedback: if in_flight_qsteps.is_empty() {
-                        feedback
-                    } else {
-                        Some("初始批次尚未确认，请仅提出前置条件已经成立的后续步骤。".to_string())
-                    },
-                    in_flight_steps: in_flight_qsteps,
-                    queried_cold_slices: goal_view.queried_cold_slices.clone(),
-                };
-                let (g2_rx, _) = spawn_live_plan_stream(
-                    store,
-                    endpoint_negotiation,
-                    tenant_id,
-                    shared_usage,
-                    planner_mode,
-                    live_ai,
-                    override_ai,
-                    capabilities,
-                    frozen_scope,
-                    context,
-                    g2_view,
-                    command_override,
-                    recalled,
-                    recent_tail,
-                    false,
-                    None,
-                );
-                if let Ok(mut slot_guard) = gear2_slot_worker.lock() {
-                    *slot_guard = Some(g2_rx);
-                }
-            }
-        }
-        let _ = tx.send(StreamPlanEvent::Done(res));
-    });
-    (rx, gear2_slot)
 }

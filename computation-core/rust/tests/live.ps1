@@ -3,6 +3,18 @@ $TenRounds=$PaceUI -and $env:MOT_TEST_PACE_PROFILE -cin 'ten-local','arch-local'
 $ErrorActionPreference = 'Stop'
 if ($PaceUI -and (!$HealthyPair -or @($PSBoundParameters.Keys|Where-Object {$_ -notin 'Release','Godot','ExplicitLoopback','HealthyPair','PaceUI'}).Count)){throw 'PaceUI requires the isolated healthy pair alone'}
 . "$PSScriptRoot/live_pace_ui.ps1"
+$follow=$PaceUI -and $env:MOT_TEST_PACE_PROFILE -like 'follow-*'
+if ($follow) {
+    $suite=[IO.File]::ReadAllText("$PSScriptRoot/follow_cases.json") | ConvertFrom-Json -AsHashtable
+    $followCase=$env:MOT_TEST_PACE_PROFILE.Substring(7)
+    $followBuild=if ($null -eq $env:MOT_TEST_FOLLOW_BUILD) {'current'} else {$env:MOT_TEST_FOLLOW_BUILD}
+    $stallControl=$followCase -cin 'pair-stuck','pair-edge'
+    $general=$followCase -cin ($suite.dev + $suite.holdout + $suite.bounds)
+    $lampControl=$followCase -ceq 'multi-lamp'
+    if ($env:MOT_TEST_PACE_PROFILE -cnotlike 'follow-*' -or
+        (!$stallControl -and !$general -and !$lampControl -and $followCase -cnotin $suite.cases) -or
+        ($followBuild -cne 'current' -and $followBuild -cnotin $suite.history.Keys)) {throw 'unknown follow case or build'}
+}
 . "$PSScriptRoot/live_exchange.ps1"
 $exchangeEntry=if($PaceUI -and $env:MOT_TEST_PACE_PROFILE -ceq 'exchange-local' -and $env:MOT_TEST_EXCHANGE_ENTRY -cin 'check','play'){$env:MOT_TEST_EXCHANGE_ENTRY}else{''}
 if ($NextStep -and !$HealthyPair){throw 'NextStep requires HealthyPair'}
@@ -142,10 +154,23 @@ try {
         Copy-Item "$crate/godot/chest_panel/control.gd" "$game/online/panel_control.gd"
         Copy-Item "$crate/godot/field_pace/panel.gd" "$game/online/pace_panel.gd"
         Copy-Item "$PSScriptRoot/pace_player.gd" "$game/online"
+        Copy-Item "$PSScriptRoot/risk_card.gd" "$game/online"
         $bridge=$bridge.Replace('add_child(connection)',"add_child(connection)`n`tpreload(`"pace_panel.gd`").new().attach(self)`n`tpreload(`"pace_player.gd`").new().attach(self)")
+        if ($stallControl) {
+            Copy-Item "$PSScriptRoot/pace_stall.gd" "$game/online"
+            $bridge=$bridge.Replace('preload("pace_player.gd")','preload("pace_stall.gd")')
+        } elseif ($general) {
+            $cards=if ($followCase -cin $suite.bounds) {'pace_bounds.gd'} else {'pace_general.gd'}
+            Copy-Item "$PSScriptRoot/$cards" "$game/online"
+            $bridge=$bridge.Replace('preload("pace_player.gd")',('preload("' + $cards + '")'))
+        } elseif ($lampControl) {
+            Copy-Item "$PSScriptRoot/pace_lamp.gd" "$game/online"
+            $bridge=$bridge.Replace('preload("pace_player.gd")','preload("pace_lamp.gd")')
+        }
     }
     if ($PlayerHint -or $SceneRecall -or $HealthyPair){
-        Copy-Item "$PSScriptRoot/hint_player.gd" "$game/online/hint_player.gd"
+        $playerScript=if ($follow) {'follow_player.gd'} else {'hint_player.gd'}
+        Copy-Item "$PSScriptRoot/$playerScript" "$game/online/hint_player.gd"
         $bridge=$bridge.Replace('add_child(connection)',"add_child(connection)`n`tpreload(`"hint_player.gd`").new().attach(self)")
     }
     Copy-Item "$PSScriptRoot/registration_probe.gd" "$game/online/registration_probe.gd"

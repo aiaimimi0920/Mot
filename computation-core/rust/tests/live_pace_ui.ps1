@@ -1,5 +1,24 @@
 # Same player-visible two-click loss, different explicitly selected local profiles.
 function Set-PaceRound($n){
+    if ($follow) { $originEnv.MOT_TEST_JOURNEY=$followCase }
+    if ($env:MOT_TEST_PACE_PROFILE -cin 'journey-gate','journey-rail','journey-reset','journey-short','journey-blocked','journey-stall',
+        'stage-winch','stage-winch-stall','stage-rework','stage-rework-stall',
+        'pair-heat','pair-renamed','pair-swap','pair-target','pair-stall','pair-tight',
+        'multi-free','multi-wide','multi-cool','multi-short','multi-wait','multi-four',
+        'trigger-high','trigger-low','trigger-chain','trigger-reverse','trigger-gate','trigger-lock','trigger-drift','trigger-short',
+        'bias-clean','bias-once','bias-steady','bias-cool','bias-shift','bias-stop','bias-switch','bias-wave',
+        'risk-early','risk-now','risk-none','risk-room','risk-once','risk-reset',
+        'adapt-clear','adapt-stay','adapt-known','adapt-equal','adapt-tight','adapt-gain') {
+        $originEnv.MOT_TEST_JOURNEY=$env:MOT_TEST_PACE_PROFILE
+    }
+    if ($env:MOT_TEST_PACE_PROFILE -cin 'relearn-spike','relearn-shift','relearn-wave',
+        'route-room','route-tight','route-proof','route-edge','route-cross',
+        'review-tie','review-switch','review-stay','review-other','review-drift') {
+        $originEnv.MOT_TEST_RELEARN=$env:MOT_TEST_PACE_PROFILE
+    }
+    if ($env:MOT_TEST_PACE_PROFILE -ceq 'goal-replan') { $originEnv.MOT_TEST_REPLAN='1' }
+    if ($env:MOT_TEST_PACE_PROFILE -ceq 'effect-estimate') { $originEnv.MOT_TEST_ESTIMATE='1' }
+    if ($env:MOT_TEST_PACE_PROFILE -ceq 'player-steps') { $originEnv.MOT_TEST_STEPS='1' }
     $originEnv.MOT_TEST_ROUND="$n"
     $originEnv.MOT_FIELD_PANEL_PORT_FILE="$work/pace-$n.port"
     $originEnv.MOT_FIELD_PANEL_TOKEN=[guid]::NewGuid().ToString('N')
@@ -20,6 +39,26 @@ function Test-PaceUI {
             Start-Sleep -Milliseconds 60
         }while($watch.Elapsed.TotalSeconds -lt 18)
         throw "missing UI state: round=$i field=$field expected=$prefix"
+    }
+    if ($follow) {
+        . "$PSScriptRoot/live_follow.ps1"
+        return
+    }
+    if ($originEnv.MOT_TEST_JOURNEY) {
+        . "$PSScriptRoot/live_journey.ps1"
+        return
+    }
+    if ($originEnv.MOT_TEST_RELEARN) {
+        . "$PSScriptRoot/live_relearn.ps1"
+        return
+    }
+    if ($env:MOT_TEST_PACE_PROFILE -cin 'goal-replan','effect-estimate') {
+        . "$PSScriptRoot/live_goal_replan.ps1"
+        return
+    }
+    if ($env:MOT_TEST_PACE_PROFILE -ceq 'player-steps') {
+        . "$PSScriptRoot/live_player_steps.ps1"
+        return
     }
     $proc=$origin;$rows=@();$last=0;$grants=@()
     foreach($i in 0..4){

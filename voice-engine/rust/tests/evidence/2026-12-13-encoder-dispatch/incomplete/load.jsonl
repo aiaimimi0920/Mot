@@ -1,0 +1,4 @@
+{"leg": "A1", "stage": "before", "available_mib": 9524, "compilers": 0}
+{"leg": "A1", "stage": "after", "available_mib": 9626, "compilers": 0}
+{"leg": "B1", "stage": "before", "available_mib": 9617, "compilers": 0}
+{"leg": "B1", "stage": "after", "available_mib": 3735, "compilers": 1}

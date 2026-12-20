@@ -1,0 +1,34 @@
+{
+  "cases": [
+    "adapt-clear", "adapt-stay", "adapt-known", "adapt-equal", "adapt-tight", "adapt-gain",
+    "risk-early", "risk-now", "risk-none", "risk-room", "risk-once", "risk-reset",
+    "trigger-gate", "trigger-drift", "trigger-short",
+    "pair-heat", "pair-stall", "pair-tight", "multi-wait", "multi-short"
+  ],
+  "dev": ["multi-rack", "multi-limit", "multi-flow"],
+  "holdout": ["multi-lake", "multi-forest", "multi-dawn", "multi-dusk", "multi-fog", "multi-rain"],
+  "bounds": ["multi-empty", "multi-shortfall", "multi-full", "multi-return", "multi-reverse", "multi-order",
+             "multi-drain", "multi-fill"],
+  "history": {
+    "halves": {
+      "id": "b55aff9dd36bd4ddbb353f667a1247cf",
+      "sha256": "443AD14A9C61DD84A9A64DB83A6E572543CBB60B144E3A28E65E721ED2A52E59"
+    },
+    "retry": {
+      "id": "6532091abe6bf817049eff63f2a7eeb8",
+      "sha256": "DE9D0C63A7DCE493EC5D20896B2F1DDD03EC2482F3A8EB2ABC5890AFCAC4D48D"
+    },
+    "adaptive": {
+      "id": "6bddd02576b3916dffab0794f77750c8",
+      "sha256": "0FF4CA36570BA5B08498A9C121475B24A32D5D447240BFC3B840B5C32D6A0DCB"
+    },
+    "bias": {
+      "id": "65e7977e6fc0a2fff9dae47d8665e7f0",
+      "sha256": "33EBA1C49949184E086E7E08963184FAD7013C8FEE8AC496AA1228E142A6CCF1"
+    },
+    "risk": {
+      "id": "7e8588a2bd729a0942a4790178d498e4",
+      "sha256": "03B7D897E206977E4A1E9FF22A0322F5751CE516C79257990F178AC85E6CA94C"
+    }
+  }
+}

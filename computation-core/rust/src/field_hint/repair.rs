@@ -4,7 +4,15 @@ use serde_json::Value;
 // Session-local witness, not an action receipt or a persisted achievement.
 #[derive(Default)]
 pub(crate) struct RepairWatch {
-    open: Option<(u64, u64, u64, (i64, i64))>,
+    open: Option<Witness>,
+}
+
+struct Witness {
+    scene: [u8; 5],
+    epoch: u64,
+    turn: u64,
+    rev: u64,
+    rule: (i64, i64),
 }
 
 #[cfg(test)]
@@ -31,7 +39,7 @@ mod tests {
             ..f.clone()
         };
         let mut watch = RepairWatch::default();
-        assert!(watch.update(&next, &after).is_none());
+        assert!(watch.update(&next, &after, Some("09-09")).is_none());
         for (sample, panel) in [
             (
                 Frame {
@@ -67,32 +75,44 @@ mod tests {
                 json!({"objective":rule.replace('四',"五"),"state":{"孔":0,"起浮":0}}),
             ),
         ] {
-            assert!(watch.update(&f, &before).is_none());
-            assert!(watch.update(&sample, &panel).is_none());
-            assert!(watch.update(&next, &after).is_none());
+            assert!(watch.update(&f, &before, Some("09-09")).is_none());
+            assert!(watch.update(&sample, &panel, Some("09-09")).is_none());
+            assert!(watch.update(&next, &after, Some("09-09")).is_none());
         }
-        assert!(watch.update(&f, &before).is_none());
-        assert!(watch.update(&next, &after).is_some());
-        assert!(watch.update(&next, &after).is_none());
+        assert!(watch.update(&f, &before, Some("09-09")).is_none());
+        assert!(watch.update(&next, &after, Some("09-09")).is_some());
+        assert!(watch.update(&next, &after, Some("09-09")).is_none());
     }
 }
 impl RepairWatch {
-    pub fn update(&mut self, f: &Frame, t: &Value) -> Option<&'static str> {
+    pub fn update(&mut self, f: &Frame, t: &Value, scene: Option<&str>) -> Option<&'static str> {
         let previous = self.open.take();
-        let rule = super::transfer::leak_rule(t["objective"].as_str()?)?;
         if f.status != Status::Playing || t["state"]["起浮"] != 0 {
             return None;
         }
+        let scene: [u8; 5] = scene?.as_bytes().try_into().ok()?;
         match t["state"]["孔"].as_u64()? {
             1 => {
-                self.open = Some((f.epoch, f.turn, f.rev, rule));
+                let rule = super::transfer::leak_rule(t["objective"].as_str()?)?;
+                self.open = Some(Witness {
+                    scene,
+                    epoch: f.epoch,
+                    turn: f.turn,
+                    rev: f.rev,
+                    rule,
+                });
                 None
             }
-            0 if previous.is_some_and(|(e, b, r, k)| {
-                e == f.epoch && b.checked_add(1) == Some(f.turn) && r < f.rev && k == rule
-            }) =>
-            {
-                Some("漏孔从一处变成了零处，这一步稳住了。我们按你的节奏来。")
+            0 => {
+                let prior = previous.filter(|prior| {
+                    prior.scene == scene
+                        && prior.epoch == f.epoch
+                        && prior.turn.checked_add(1) == Some(f.turn)
+                        && prior.rev < f.rev
+                })?;
+                let rule = super::transfer::leak_rule(t["objective"].as_str()?)?;
+                (prior.rule == rule)
+                    .then_some("漏孔从一处变成了零处，这一步稳住了。我们按你的节奏来。")
             }
             _ => None,
         }

@@ -1,0 +1,8 @@
+{"leg": "A1", "stage": "before", "available_mib": 12794, "compilers": 0}
+{"leg": "A1", "stage": "after", "available_mib": 12878, "compilers": 0}
+{"leg": "B1", "stage": "before", "available_mib": 12877, "compilers": 0}
+{"leg": "B1", "stage": "after", "available_mib": 12783, "compilers": 0}
+{"leg": "B2", "stage": "before", "available_mib": 12786, "compilers": 0}
+{"leg": "B2", "stage": "after", "available_mib": 12477, "compilers": 0}
+{"leg": "A2", "stage": "before", "available_mib": 12489, "compilers": 0}
+{"leg": "A2", "stage": "after", "available_mib": 12787, "compilers": 0}

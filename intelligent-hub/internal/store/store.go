@@ -87,6 +87,8 @@ func PolicyKey(slotID, methodID, actor string) string {
 }
 
 type SessionRecord struct {
+	ActionWindow string `json:"mot_action_window,omitempty"`
+	RecentWithdrawalReceipts []string `json:"mot_recent_withdrawals,omitempty"`
 	SessionID              string            `json:"session_id"`
 	CallerCoreID           string            `json:"caller_core_id"`
 	Scope                  model.FrozenScope `json:"scope"`
@@ -713,6 +715,7 @@ func (d *HubStoreData) Clone() *HubStoreData {
 		cp.ActiveQueueID = cloneOptionalString(se.ActiveQueueID)
 		cp.ConsumptionCap = cloneOptionalInt64(se.ConsumptionCap)
 		cp.NegotiatedExtensions = slices.Clone(se.NegotiatedExtensions)
+		cp.RecentWithdrawalReceipts = slices.Clone(se.RecentWithdrawalReceipts)
 		permCopy := make(map[string][]string, len(se.Scope.PermittedMethods))
 		for pmKey, actors := range se.Scope.PermittedMethods {
 			permCopy[pmKey] = slices.Clone(actors)

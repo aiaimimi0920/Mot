@@ -18,6 +18,9 @@ func prepareStepInTx(d *store.HubStoreData, sessionID, queueID string, stepIndex
 	if view == nil || !sess.PlayerOnline || sess.State != "active" || rec.State != "running" || rec.Queue.Epoch != view.Epoch {
 		return stepPrepOutcome{kind: "abort", reason: "session_or_queue_interrupted"}
 	}
+	if !queueActionWindowCurrent(sess, rec.Queue) {
+		return stepPrepOutcome{kind: "abort", reason: "player_action_withdrawn"}
+	}
 	if sess.ConsumptionCap != nil && sess.ConsumptionUsed >= *sess.ConsumptionCap {
 		return stepPrepOutcome{kind: "abort", reason: "consumption_cap_reached"}
 	}

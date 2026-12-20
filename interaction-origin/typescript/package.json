@@ -38,7 +38,7 @@
   "scripts": {
     "build": "node ./scripts/build.mjs",
     "check": "tsc --noEmit",
-    "test": "node ./tests/self_test.mjs"
+    "test": "node ./tests/self_test.mjs && node --test ./tests/web_demo_chat_replay.mjs"
   },
   "devDependencies": {
     "@types/node": "22.20.7",

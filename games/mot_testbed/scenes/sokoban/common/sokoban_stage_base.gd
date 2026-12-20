@@ -322,6 +322,8 @@ func _manual_step(direction: String) -> void:
 		_sync_visuals_and_status()
 		_canvas.play_move_anim(prev_p, player_pos, delta, true, nxt, beyond, func():
 			step_busy = false
+			if not won and _is_non_goal_wall_corner(beyond):
+				emit_feedback("箱子卡在非目标角落，可重置本关", true)
 			if bound_sdk != null:
 				bound_sdk.notify_module_changed("sokoban", true)
 		)
@@ -345,6 +347,10 @@ func _record_feedback(msg: String, is_blocked: bool, also_log: bool) -> void:
 
 func _is_wall(p: Vector2i) -> bool:
 	return p.x < 0 or p.y < 0 or p.x >= grid_w or p.y >= grid_h or walls.has(p)
+
+func _is_non_goal_wall_corner(p: Vector2i) -> bool:
+	return not goals.has(p) and (_is_wall(p + Vector2i.LEFT) or _is_wall(p + Vector2i.RIGHT)) \
+		and (_is_wall(p + Vector2i.UP) or _is_wall(p + Vector2i.DOWN))
 
 func _check_won() -> bool:
 	if boxes.is_empty():

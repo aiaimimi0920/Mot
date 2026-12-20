@@ -2,6 +2,7 @@ use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+#[track_caller]
 fn accept_plan(
     listener: &TcpListener,
     mode: &str,
@@ -24,6 +25,7 @@ fn accept_plan(
     stream
 }
 
+#[track_caller]
 pub(super) fn accept_request(listener: &TcpListener) -> (TcpStream, String, Value) {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut stream = loop {
@@ -111,6 +113,7 @@ pub(super) fn finish_plan(mut stream: TcpStream, text: &str) {
 
 pub(super) fn context(rev: u64, phase: u64) -> Value {
     json!({
+        "slot_id": "s1",
         "epoch": 2,
         "rev": rev,
         "state_brief": {"phase": phase},
@@ -139,12 +142,24 @@ pub(super) fn fixture_with_memory(
     listener: &TcpListener,
     memory: MemorySearchConfig,
 ) -> (Arc<ProviderService>, Arc<Mutex<ProviderSession>>) {
-    let service = ProviderService::new_with_memory(
+    fixture_with_billing(listener, memory, false)
+}
+
+pub(super) fn fixture_with_billing(
+    listener: &TcpListener,
+    memory: MemorySearchConfig,
+    desktop: bool,
+) -> (Arc<ProviderService>, Arc<Mutex<ProviderSession>>) {
+    let service = ProviderService::start(
         ProviderConfig {
-            provider_id: "fixture".into(),
+            provider_id: if desktop { "mot-local" } else { "fixture" }.into(),
             provider_name: "Fixture".into(),
             listen_addr: "127.0.0.1:0".into(),
-            api_key: String::new(),
+            api_key: if desktop {
+                "a".repeat(64)
+            } else {
+                String::new()
+            },
             relay_token: String::new(),
             planner_mode: "llm".into(),
             db_path: ":memory:".into(),
@@ -161,6 +176,12 @@ pub(super) fn fixture_with_memory(
             idle_evict_ms: 0,
         },
         memory,
+        if desktop {
+            AiSettings::Session
+        } else {
+            AiSettings::Persistent
+        },
+        desktop.then(|| "t1".into()),
     )
     .unwrap();
     let mut session = tests::make_session("fixture", 0, now_ms());
@@ -255,6 +276,7 @@ fn scripted_reaction(evicted: bool) {
                 assert_eq!(payload["steps"][0]["method_id"], "#01");
                 assert_eq!(payload["steps"][0]["actor"], "companion");
                 json!({
+                    "queue_id": payload["queue_id"],
                     "queue_state": "completed", "latest_context": context(settled_rev, 2),
                     "step_receipts": [{
                         "step_index": 0, "method_id": "#01", "actor": "companion",
@@ -287,7 +309,16 @@ fn scripted_reaction(evicted: bool) {
             )
             .unwrap();
     }
-    let listener = planner.join().unwrap();
+    let listener = planner.join().unwrap_or_else(|failure| {
+        let s = session.lock().unwrap();
+        eprintln!(
+            "proactive fixture: evicted={evicted} queues={queues} pulls={pulls} chats={} rev={} status={:?} calls={}",
+            chats.len(), s.last_known_rev, s.activities.back().map(|a| &a.goal_status),
+            s.cumulative_usage.billable_calls
+        );
+        drop(s);
+        std::panic::resume_unwind(failure)
+    });
     assert_eq!(queues, 1);
     assert_eq!(pulls, 1);
     assert_eq!(chats, ["我来补位。"]);

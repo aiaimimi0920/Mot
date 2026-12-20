@@ -212,3 +212,34 @@ fn stop_event_blocks_idle_reactions_until_a_new_player_command() {
     assert!(!s.reaction.paused);
     assert_eq!(s.goal_generation, 1);
 }
+
+#[test]
+fn reaction_failure_backoff_throttles_retries_until_player_command_resumes() {
+    let mut s = session();
+    let (ticket, delay0) = s
+        .reaction
+        .observe(&context(8, 1), true, true, 1_000)
+        .unwrap();
+    assert_eq!(delay0, 0);
+    s.set_context(&context(8, 1));
+    assert!(reserve_reaction(&mut s, ticket, 1_000).is_some());
+    // Simulate a slow upstream failure completing at t = 4_500ms (after the 2_000ms start cooldown!).
+    s.active_goal_round = 0;
+    s.active_goal_objective = None;
+    s.reaction.record_failure(4_500);
+
+    // Next significant push at t = 5_000ms must wait out the remaining 9_500ms failure backoff, not 0ms!
+    let (_, backoff_delay) = s
+        .reaction
+        .observe(&context(9, 2), true, true, 5_000)
+        .unwrap();
+    assert_eq!(backoff_delay, 9_500);
+
+    // An explicit player command (`resume()`) clears failure backoff immediately.
+    s.reaction.resume();
+    let (_, resumed_delay) = s
+        .reaction
+        .observe(&context(10, 3), true, true, 5_100)
+        .unwrap();
+    assert_eq!(resumed_delay, 0);
+}

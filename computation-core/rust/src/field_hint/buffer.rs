@@ -10,6 +10,12 @@ pub(super) fn pick<'a>(
     let (total, rest) = digit(text.strip_prefix("上游有")?)?;
     let (unit, rest) = rest.split_once("，缓冲")?;
     let (vessel, rest) = rest.split_once("只容")?;
+    let (source_key, dest_key) = match vessel {
+        "池" => ("上池", "末池"),
+        "仓" => ("上仓", "末仓"),
+        "槽" => ("上槽", "末槽"),
+        _ => return None,
+    };
     let (cap, rest) = digit(rest)?;
     let (noun, tail) = rest
         .strip_prefix(unit)?
@@ -17,9 +23,12 @@ pub(super) fn pick<'a>(
         .split_once('把')?;
     let (goal, tail) = digit(tail)?;
     if !matches!(unit, "桶" | "袋" | "箱")
-        || !matches!(vessel, "池" | "仓" | "槽")
         || !matches!(noun, "泵" | "闸" | "阀")
-        || tail != format!("{unit}送入末{vessel}。")
+        || tail
+            .strip_prefix(unit)?
+            .strip_prefix("送入")?
+            .strip_prefix(dest_key)?
+            != "。"
         || total != goal
         || total == 0
         || cap == 0
@@ -31,8 +40,8 @@ pub(super) fn pick<'a>(
     let state = t["state"].as_object()?;
     let meter = |k: &str| state.get(k)?.as_i64().filter(|n| (0..=total).contains(n));
     let buffered = meter("缓冲")?;
-    let source = meter(&format!("上{vessel}"))?;
-    let delivered = meter(&format!("末{vessel}"))?;
+    let source = meter(source_key)?;
+    let delivered = meter(dest_key)?;
     if state.len() != 3
         || buffered > cap
         || buffered + source + delivered != total

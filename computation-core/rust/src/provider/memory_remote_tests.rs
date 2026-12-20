@@ -9,6 +9,18 @@ fn memory_remote_rejects_ambiguous_origin_and_nonlocal_plaintext() {
         "https://a@b",
         "https://a/b",
         "https://a?key=x",
+        "https://169.254.169.254",
+        "https://100.100.100.200",
+        "https://10.0.0.1",
+        "https://172.16.0.1",
+        "https://192.168.1.1",
+        "https://127.0.0.2",
+        "https://2130706433",
+        "https://0177.0.0.1",
+        "https://metadata.google.internal",
+        "https://service.local",
+        "https://evil.local.",
+        "https://intranet",
     ] {
         assert!(MemorySearchConfig::cohere(url, "secret".into(), "embed", "").is_err());
     }

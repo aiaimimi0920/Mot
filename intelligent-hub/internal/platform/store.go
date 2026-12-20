@@ -55,10 +55,12 @@ func (u *UserAccount) Public() PublicUser {
 }
 
 type AuthSession struct {
-	Token     string `json:"token"`
-	UserID    string `json:"user_id"`
-	CreatedMs int64  `json:"created_ms"`
-	ExpiresMs int64  `json:"expires_ms"`
+	// Management rights never survive a process restart or come from JSON.
+	localLogin bool
+	Token      string `json:"token"`
+	UserID     string `json:"user_id"`
+	CreatedMs  int64  `json:"created_ms"`
+	ExpiresMs  int64  `json:"expires_ms"`
 }
 
 type RegisteredProvider struct {
@@ -93,9 +95,13 @@ type BillingEntry struct {
 	SlotID           string `json:"slot_id,omitempty"`
 	SessionID        string `json:"session_id,omitempty"`
 	ActivitySeq      uint64 `json:"activity_seq,omitempty"`
+	CreditID         string `json:"credit_id,omitempty"`
 	PromptTokens     int64  `json:"prompt_tokens,omitempty"`
 	CompletionTokens int64  `json:"completion_tokens,omitempty"`
 	TotalTokens      int64  `json:"total_tokens,omitempty"`
+	BillableCalls    int64  `json:"billable_calls,omitempty"`
+	BaseRate         int64  `json:"base_rate,omitempty"`
+	TokenRate        int64  `json:"token_rate,omitempty"`
 	DeltaCredits     int64  `json:"delta_credits"`
 	BalanceAfter     int64  `json:"balance_after"`
 	Note             string `json:"note"`
@@ -111,18 +117,26 @@ type persistedData struct {
 }
 
 type Store struct {
-	mu             sync.Mutex
-	filePath       string
-	initialCredits int64
-	data           persistedData
-	encodeBuf      bytes.Buffer
-	encoder        *json.Encoder // both encoder and buffer are protected by mu
+	mu                sync.Mutex
+	desktop           bool
+	localProvider     *RegisteredProvider
+	revocationPending bool
+	filePath          string
+	initialCredits    int64
+	data              persistedData
+	creditIndex       map[string]int // rebuilt from the authoritative ledger on open
+	encodeBuf         bytes.Buffer
+	encoder           *json.Encoder // both encoder and buffer are protected by mu
 }
 
 func OpenStore(filePath string, initialCredits int64) (*Store, error) {
+	if initialCredits < 0 {
+		return nil, fmt.Errorf("initial credits must be non-negative")
+	}
 	s := &Store{
 		filePath:       filePath,
 		initialCredits: initialCredits,
+		creditIndex:    make(map[string]int),
 		data: persistedData{
 			Users:       make(map[string]*UserAccount),
 			UserByName:  make(map[string]string),
@@ -133,9 +147,30 @@ func OpenStore(filePath string, initialCredits int64) (*Store, error) {
 		},
 	}
 	if filePath != "" {
-		if raw, err := os.ReadFile(filePath); err == nil && len(raw) > 0 {
+		raw, err := os.ReadFile(filePath)
+		switch {
+		case os.IsNotExist(err):
+			if err := s.saveLocked(); err != nil {
+				return nil, err
+			}
+		case err != nil:
+			return nil, fmt.Errorf("read platform store: %w", err)
+		default:
+			if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+				return nil, fmt.Errorf("corrupt platform store: expected object")
+			}
 			if err := json.Unmarshal(raw, &s.data); err != nil {
 				return nil, fmt.Errorf("corrupt platform store: %w", err)
+			}
+			for i, entry := range s.data.Ledger {
+				if entry.CreditID == "" {
+					continue // Legacy credits did not have issuer IDs.
+				}
+				if _, exists := s.creditIndex[entry.CreditID]; exists || entry.Kind != "topup" ||
+					entry.DeltaCredits <= 0 || s.data.Users[entry.UserID] == nil {
+					return nil, fmt.Errorf("corrupt platform store: invalid credit at ledger index %d", i)
+				}
+				s.creditIndex[entry.CreditID] = i
 			}
 			if s.data.Users == nil {
 				s.data.Users = make(map[string]*UserAccount)
@@ -152,8 +187,6 @@ func OpenStore(filePath string, initialCredits int64) (*Store, error) {
 			if s.data.BilledTurns == nil {
 				s.data.BilledTurns = make(map[string]bool)
 			}
-		} else if err := s.saveLocked(); err != nil {
-			return nil, err
 		}
 	}
 	return s, nil
@@ -177,7 +210,11 @@ func (s *Store) saveLocked() error {
 			s.encoder = nil
 		}
 	}()
-	if err := s.encoder.Encode(&s.data); err != nil {
+	snapshot := s.data
+	if s.desktop {
+		snapshot.Sessions = nil
+	}
+	if err := s.encoder.Encode(&snapshot); err != nil {
 		s.encoder = nil
 		return err
 	}
@@ -258,6 +295,7 @@ func (s *Store) Register(username, password, displayName string) (PublicUser, st
 	s.data.Users[uid] = acct
 	s.data.UserByName[uname] = uid
 
+	previousLedger := len(s.data.Ledger)
 	if s.initialCredits > 0 {
 		s.data.Ledger = append(s.data.Ledger, BillingEntry{
 			EntryID:      "bill-" + randomHex(8),
@@ -272,13 +310,18 @@ func (s *Store) Register(username, password, displayName string) (PublicUser, st
 
 	tok := randomHex(32)
 	s.data.Sessions[tok] = &AuthSession{
-		Token:     tok,
-		UserID:    uid,
-		CreatedMs: now,
-		ExpiresMs: now + 7*24*3600*1000,
+		localLogin: true,
+		Token:      tok,
+		UserID:     uid,
+		CreatedMs:  now,
+		ExpiresMs:  now + 7*24*3600*1000,
 	}
 	if err := s.saveLocked(); err != nil {
-		return zero, "", err
+		delete(s.data.Sessions, tok)
+		delete(s.data.Users, uid)
+		delete(s.data.UserByName, uname)
+		s.data.Ledger = s.data.Ledger[:previousLedger]
+		return zero, "", errAuthSave
 	}
 	return acct.Public(), tok, nil
 }
@@ -303,31 +346,46 @@ func (s *Store) Login(username, password string) (PublicUser, string, error) {
 	now := time.Now().UnixMilli()
 	tok := randomHex(32)
 	s.data.Sessions[tok] = &AuthSession{
-		Token:     tok,
-		UserID:    uid,
-		CreatedMs: now,
-		ExpiresMs: now + 7*24*3600*1000,
+		localLogin: true,
+		Token:      tok,
+		UserID:     uid,
+		CreatedMs:  now,
+		ExpiresMs:  now + 7*24*3600*1000,
 	}
 	if err := s.saveLocked(); err != nil {
-		return zero, "", err
+		delete(s.data.Sessions, tok)
+		return zero, "", errAuthSave
 	}
 	return acct.Public(), tok, nil
 }
 
-func (s *Store) Logout(token string) {
+func (s *Store) Logout(token string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.data.Sessions[token]; exists {
-		delete(s.data.Sessions, token)
-		_ = s.saveLocked()
+	if _, exists := s.data.Sessions[token]; !exists && !s.revocationPending {
+		return nil
 	}
+	// Fail closed in this process. Retry must still persist the cancellation
+	// even though Authenticate already rejects this token.
+	delete(s.data.Sessions, token)
+	if err := s.saveLocked(); err != nil {
+		s.revocationPending = true
+		return errAuthSave
+	}
+	s.revocationPending = false
+	return nil
 }
 
 func (s *Store) Authenticate(token string) (PublicUser, bool) {
+	user, _, ok := s.authenticateSession(token)
+	return user, ok
+}
+
+func (s *Store) authenticateSession(token string) (PublicUser, bool, bool) {
 	var zero PublicUser
 	token = strings.TrimSpace(token)
 	if token == "" {
-		return zero, false
+		return zero, false, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -336,13 +394,13 @@ func (s *Store) Authenticate(token string) (PublicUser, bool) {
 		if ok {
 			delete(s.data.Sessions, token)
 		}
-		return zero, false
+		return zero, false, false
 	}
 	acct := s.data.Users[sess.UserID]
 	if acct == nil {
-		return zero, false
+		return zero, false, false
 	}
-	return acct.Public(), true
+	return acct.Public(), sess.localLogin, true
 }
 
 func (s *Store) GetUser(userID string) (PublicUser, bool) {
@@ -356,55 +414,6 @@ func (s *Store) GetUser(userID string) (PublicUser, bool) {
 	return acct.Public(), true
 }
 
-func (s *Store) TopUp(userID string, amount int64, note string) (PublicUser, BillingEntry, error) {
-	var zeroU PublicUser
-	var zeroE BillingEntry
-	if amount <= 0 || amount > 1_000_000 {
-		return zeroU, zeroE, fmt.Errorf("充值点数须在 1～1,000,000 之间")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	acct := s.data.Users[userID]
-	if acct == nil {
-		return zeroU, zeroE, fmt.Errorf("账户不存在")
-	}
-	acct.CreditBalance += amount
-	acct.TotalRecharged += amount
-	if strings.TrimSpace(note) == "" {
-		note = fmt.Sprintf("账户充值 +%d 点", amount)
-	}
-	entry := BillingEntry{
-		EntryID:      "bill-" + randomHex(8),
-		TimestampMs:  time.Now().UnixMilli(),
-		UserID:       userID,
-		Kind:         "topup",
-		DeltaCredits: amount,
-		BalanceAfter: acct.CreditBalance,
-		Note:         note,
-	}
-	s.data.Ledger = append(s.data.Ledger, entry)
-	if err := s.saveLocked(); err != nil {
-		return zeroU, zeroE, err
-	}
-	return acct.Public(), entry, nil
-}
-
-func CalculateTurnCost(basePerCall, per1KTokens int64, usage providerbridge.UsageMetrics) int64 {
-	tokenCost := int64(0)
-	if usage.TotalTokens > 0 && per1KTokens > 0 {
-		tokenCost = int64(math.Ceil(float64(usage.TotalTokens) * float64(per1KTokens) / 1000.0))
-	}
-	calls := usage.BillableCalls
-	if calls < 1 {
-		calls = 1
-	}
-	total := calls*basePerCall + tokenCost
-	if total < 1 && (basePerCall > 0 || per1KTokens > 0) {
-		total = 1
-	}
-	return total
-}
-
 func (s *Store) CheckBalanceForProvider(userID, providerID string) (RegisteredProvider, PublicUser, error) {
 	var zeroP RegisteredProvider
 	var zeroU PublicUser
@@ -414,7 +423,7 @@ func (s *Store) CheckBalanceForProvider(userID, providerID string) (RegisteredPr
 	if acct == nil {
 		return zeroP, zeroU, fmt.Errorf("账户未登录或不存在")
 	}
-	prov := s.data.Providers[providerID]
+	prov := s.providerLocked(providerID)
 	if prov == nil {
 		return zeroP, acct.Public(), fmt.Errorf("未找到伴玩服务商 %q", providerID)
 	}
@@ -434,6 +443,22 @@ func (s *Store) ChargeUsage(
 	usage providerbridge.UsageMetrics,
 	intentSummary string,
 ) (BillingEntry, PublicUser, bool, error) {
+	return s.charge(userID, providerID, slotID, providerSessionID, seq, usage, intentSummary, false)
+}
+
+func (s *Store) charge(
+	userID, providerID, slotID, providerSessionID string,
+	seq uint64,
+	usage providerbridge.UsageMetrics,
+	intentSummary string,
+	returnOriginal bool,
+) (BillingEntry, PublicUser, bool, error) {
+	return s.chargeAt(userID, providerID, slotID, providerSessionID, seq, usage, intentSummary, returnOriginal, nil)
+}
+
+func (s *Store) chargeAt(userID, providerID, slotID, providerSessionID string, seq uint64,
+	usage providerbridge.UsageMetrics, intentSummary string, returnOriginal bool,
+	recovery *providerbridge.DesktopCharge) (BillingEntry, PublicUser, bool, error) {
 	var zeroE BillingEntry
 	var zeroU PublicUser
 	if seq == 0 || providerSessionID == "" {
@@ -449,17 +474,36 @@ func (s *Store) ChargeUsage(
 		return zeroE, zeroU, false, fmt.Errorf("user not found")
 	}
 	if s.data.BilledTurns[dedupKey] {
-		return zeroE, acct.Public(), acct.CreditBalance <= 0, nil
+		// A lifecycle wake may have won the race. The persisted dedup key is
+		// legacy session|seq: never acknowledge a collision with another owner.
+		if e, found := s.usageEntryLocked(userID, providerID, slotID, providerSessionID, seq); found {
+			if s.desktop && !e.matchesUsage(usage, recovery) {
+				return zeroE, acct.Public(), false, fmt.Errorf("desktop usage receipt conflict")
+			}
+			if !returnOriginal {
+				e = zeroE
+			}
+			return e, acct.Public(), acct.CreditBalance <= 0, nil
+		}
+		return zeroE, acct.Public(), false, fmt.Errorf("usage receipt not found for account and slot")
 	}
 	var baseRate, tokenRate int64 = 2, 5
-	if prov := s.data.Providers[providerID]; prov != nil {
+	if recovery != nil {
+		baseRate, tokenRate = recovery.Base, recovery.PerThousand
+	} else if prov := s.providerLocked(providerID); prov != nil {
 		baseRate = prov.BaseCreditsPerCall
 		tokenRate = prov.CreditsPer1KTokens
 	}
-	cost := CalculateTurnCost(baseRate, tokenRate, usage)
+	cost, err := CalculateTurnCost(baseRate, tokenRate, usage)
+	if err != nil {
+		return zeroE, acct.Public(), false, err
+	}
 	charged := cost
 	if charged > acct.CreditBalance {
 		charged = acct.CreditBalance
+	}
+	if charged < 0 || acct.TotalConsumed > math.MaxInt64-charged {
+		return zeroE, acct.Public(), false, fmt.Errorf("invalid account totals")
 	}
 	previous := *acct
 	acct.CreditBalance -= charged
@@ -481,6 +525,9 @@ func (s *Store) ChargeUsage(
 		PromptTokens:     usage.PromptTokens,
 		CompletionTokens: usage.CompletionTokens,
 		TotalTokens:      usage.TotalTokens,
+		BillableCalls:    usage.BillableCalls,
+		BaseRate:         baseRate,
+		TokenRate:        tokenRate,
 		DeltaCredits:     -charged,
 		BalanceAfter:     acct.CreditBalance,
 		Note:             note,
@@ -493,6 +540,27 @@ func (s *Store) ChargeUsage(
 		return zeroE, acct.Public(), false, fmt.Errorf("persist usage charge: %w", err)
 	}
 	return entry, acct.Public(), acct.CreditBalance <= 0, nil
+}
+
+func (s *Store) lookupUsage(b providerbridge.SlotBinding, seq uint64) (PublicUser, BillingEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, found := s.usageEntryLocked(b.UserID, b.ProviderID, b.SlotID, b.ProviderSessionID, seq)
+	return s.data.Users[b.UserID].Public(), entry, found
+}
+
+func (s *Store) usageEntryLocked(userID, providerID, slotID, sessionID string, seq uint64) (BillingEntry, bool) {
+	for i := len(s.data.Ledger) - 1; i >= 0; i-- {
+		e := s.data.Ledger[i]
+		if e.Kind != "companion_usage" || e.SessionID != sessionID || e.ActivitySeq != seq {
+			continue
+		}
+		if e.UserID != userID || e.ProviderID != providerID || e.SlotID != slotID {
+			break
+		}
+		return e, true
+	}
+	return BillingEntry{}, false
 }
 
 func (s *Store) ListUserLedger(userID string, limit int) []BillingEntry {
@@ -519,12 +587,19 @@ func (s *Store) ListUserLedger(userID string, limit int) []BillingEntry {
 }
 
 func (s *Store) UpsertProvider(p RegisteredProvider) (RegisteredProvider, error) {
+	if p.BaseCreditsPerCall < 0 || p.CreditsPer1KTokens < 0 {
+		return p, fmt.Errorf("服务商费率不能为负数")
+	}
 	if strings.TrimSpace(p.ProviderID) == "" {
 		return p, fmt.Errorf("provider_id 不能为空")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if existing, ok := s.data.Providers[p.ProviderID]; ok && strings.TrimSpace(p.APIKey) == "" {
+	if s.desktop {
+		return s.refreshLocalProviderLocked(p)
+	}
+	existing, ok := s.data.Providers[p.ProviderID]
+	if ok && strings.TrimSpace(p.APIKey) == "" && existing.BaseURL == p.BaseURL {
 		p.APIKey = existing.APIKey
 	}
 	if p.CreatedMs == 0 {
@@ -533,7 +608,12 @@ func (s *Store) UpsertProvider(p RegisteredProvider) (RegisteredProvider, error)
 	cp := p
 	s.data.Providers[p.ProviderID] = &cp
 	if err := s.saveLocked(); err != nil {
-		return p, err
+		if ok {
+			s.data.Providers[p.ProviderID] = existing
+		} else {
+			delete(s.data.Providers, p.ProviderID)
+		}
+		return RegisteredProvider{}, fmt.Errorf("服务商配置未能保存")
 	}
 	return cp.Sanitized(), nil
 }
@@ -541,6 +621,9 @@ func (s *Store) UpsertProvider(p RegisteredProvider) (RegisteredProvider, error)
 func (s *Store) ListProviders() []RegisteredProvider {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.localProvider != nil {
+		return []RegisteredProvider{s.localProvider.Sanitized()}
+	}
 	keys := make([]string, 0, len(s.data.Providers))
 	for k := range s.data.Providers {
 		keys = append(keys, k)
@@ -556,7 +639,7 @@ func (s *Store) ListProviders() []RegisteredProvider {
 func (s *Store) GetProvider(providerID string) (RegisteredProvider, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := s.data.Providers[providerID]
+	p := s.providerLocked(providerID)
 	if p == nil {
 		return RegisteredProvider{}, false
 	}
@@ -566,12 +649,20 @@ func (s *Store) GetProvider(providerID string) (RegisteredProvider, bool) {
 func (s *Store) DeleteProvider(providerID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	existing, ok := s.data.Providers[providerID]
+	if !ok {
+		return fmt.Errorf("服务商不存在")
+	}
 	delete(s.data.Providers, providerID)
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.data.Providers[providerID] = existing
+		return fmt.Errorf("服务商删除未能保存")
+	}
+	return nil
 }
 
-// DefaultActiveUserAndProvider returns the most recently logged-in active user and an eligible online provider
-// so incoming local game slots can auto-bind without silently dropping in-game player commands.
+// Only an unambiguous single-account, single-provider installation can auto-bind.
+// Neither login order nor provider name ordering conveys consent to pay.
 func (s *Store) DefaultActiveUserAndProvider() (PublicUser, RegisteredProvider, bool) {
 	var zeroU PublicUser
 	var zeroP RegisteredProvider
@@ -580,30 +671,21 @@ func (s *Store) DefaultActiveUserAndProvider() (PublicUser, RegisteredProvider, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var latestSess *AuthSession
-	for _, sess := range s.data.Sessions {
-		if now >= sess.ExpiresMs {
-			continue
-		}
-		if latestSess == nil || sess.CreatedMs > latestSess.CreatedMs {
-			latestSess = sess
-		}
-	}
-	if latestSess == nil {
+	if s.desktop || len(s.data.Users) != 1 || len(s.data.Providers) != 1 {
 		return zeroU, zeroP, false
 	}
-	acct := s.data.Users[latestSess.UserID]
+	var acct *UserAccount
+	for _, sess := range s.data.Sessions {
+		if now < sess.ExpiresMs {
+			acct = s.data.Users[sess.UserID]
+			break
+		}
+	}
 	if acct == nil || acct.CreditBalance <= 0 {
 		return zeroU, zeroP, false
 	}
 
-	pkeys := make([]string, 0, len(s.data.Providers))
-	for k := range s.data.Providers {
-		pkeys = append(pkeys, k)
-	}
-	sort.Strings(pkeys)
-	for _, k := range pkeys {
-		prov := s.data.Providers[k]
+	for _, prov := range s.data.Providers {
 		minReq := prov.BaseCreditsPerCall
 		if minReq < 1 {
 			minReq = 1

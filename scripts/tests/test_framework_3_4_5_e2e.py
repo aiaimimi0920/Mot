@@ -22,13 +22,15 @@ if str(ORIGIN_PY_SRC) not in sys.path:
 from g2a_origin.demo_host import build_spatial_demo_sdk  # noqa: E402
 from g2a_origin.origin_sdk import InteractableRef, Pose3D  # noqa: E402
 
-PROVIDER_EXE = ROOT / "computation-core" / "rust" / "target" / "release" / "mot-providerd.exe"
-HUB_CLI_EXE = ROOT / "intelligent-hub" / "bin" / "mot-hub-cli.exe"
-PLATFORM_EXE = ROOT / "intelligent-hub" / "bin" / "mot-platform.exe"
+PROVIDER_EXE = Path(os.environ.get("MOT_TEST_PROVIDER_EXE", ROOT / "computation-core" / "rust" / "target" / "release" / "mot-providerd.exe"))
+HUB_BIN = Path(os.environ.get("MOT_TEST_HUB_BIN_DIR", ROOT / "intelligent-hub" / "bin"))
+HUB_CLI_EXE = HUB_BIN / "mot-hub-cli.exe"
+PLATFORM_EXE = HUB_BIN / "mot-platform.exe"
 
 
 class _MockExternalAIHandler(BaseHTTPRequestHandler):
     calls: list[dict] = []
+    barrier: tuple[threading.Event, threading.Event] | None = None
 
     def log_message(self, fmt: str, *args) -> None:
         return
@@ -47,6 +49,12 @@ class _MockExternalAIHandler(BaseHTTPRequestHandler):
             }
         )
 
+        barrier = self.__class__.barrier
+        if barrier:
+            barrier[0].set()
+            if not barrier[1].wait(8):
+                self.send_error(504)
+                return
         user_msg = messages[-1]["content"] if messages else ""
         # Parse TRUSTED_ACTIVE_GRANTS and <UNTRUSTED_GAME_DATA> from the rule-neutral prompt
         grants_raw = user_msg.split("TRUSTED_ACTIVE_GRANTS:\n", 1)[1].split("\n\n<UNTRUSTED_GAME_DATA>", 1)[0]
@@ -199,8 +207,24 @@ def _http_json(url: str, method: str = "GET", body: dict | None = None, token: s
         return e.code, parsed
 
 
+def _round_trace() -> list[tuple]:
+    # Only synthetic goals and grants. Never include credentials or full prompts in failures.
+    trace = []
+    for call in _MockExternalAIHandler.calls:
+        text = call["messages"][-1]["content"]
+        data = json.loads(text.split("<UNTRUSTED_GAME_DATA>\n", 1)[1].split("\n</UNTRUSTED_GAME_DATA>", 1)[0])
+        goal = data.get("active_goal") or {}
+        grants = json.loads(text.split("TRUSTED_ACTIVE_GRANTS:\n", 1)[1].split("\n\n<UNTRUSTED_GAME_DATA>", 1)[0])
+        trace.append((goal.get("round"), data.get("rev"), str(goal.get("runtime_feedback"))[:140],
+                      [(g["method_id"], [t.get("target_id") for t in g.get("targets", [])]) for g in grants]))
+    return trace
+
+
 class TestFramework345EndToEnd(unittest.TestCase):
     def test_cli_and_commercial_platform_with_rust_provider_and_external_ai(self) -> None:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
         self.assertTrue(PROVIDER_EXE.is_file(), f"Missing {PROVIDER_EXE}")
         self.assertTrue(HUB_CLI_EXE.is_file(), f"Missing {HUB_CLI_EXE}")
         self.assertTrue(PLATFORM_EXE.is_file(), f"Missing {PLATFORM_EXE}")
@@ -324,7 +348,7 @@ class TestFramework345EndToEnd(unittest.TestCase):
                 self.assertTrue(ask_json["ok"])
                 self.assertEqual(ask_json["result"]["queue_state"], "completed")
                 self.assertEqual(ask_json["result"]["goal_status"], "completed")
-                self.assertEqual(ask_json["result"]["rounds_executed"], 2)  # Round 1 act + Round 2 post-state verification!
+                self.assertEqual(ask_json["result"]["rounds_executed"], 2, _round_trace())
                 self.assertEqual(len(ask_json["result"]["steps"]), 2)  # #01 move_to auto-prepended + #02 interact!
                 self.assertEqual(ask_json["result"]["usage"]["total_tokens"], 500)
                 self.assertIn("chest_R", world_cli.opened_chests)
@@ -335,30 +359,22 @@ class TestFramework345EndToEnd(unittest.TestCase):
                 self.assertEqual(_MockExternalAIHandler.calls[0]["auth"], "Bearer sk-upstream-ai-secret")
 
                 # 3. Start [4] Local Commercial Aggregation Platform (mot-platform.exe)
-                plat_proc = subprocess.Popen(
-                    [
-                        str(PLATFORM_EXE),
-                        "--origin-addr",
-                        "127.0.0.1:0",
-                        "--core-addr",
-                        "127.0.0.1:0",
-                        "--ui-addr",
-                        "127.0.0.1:0",
-                        "--platform-db",
-                        str(tmp_dir / "platform.json"),
-                        "--initial-credits",
-                        "13",
-                        "--no-runtime-file",
-                        "--print-ports-json",
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                )
-                procs.append(plat_proc)
-                plat_ports = json.loads(plat_proc.stdout.readline().strip())
-                plat_base = f"http://{plat_ports['ui_addr']}"
+                issuer = Ed25519PrivateKey.generate()
+                public_key = issuer.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+                def start_platform(operator=""):
+                    p = subprocess.Popen(
+                        [str(PLATFORM_EXE), "--origin-addr", "127.0.0.1:0", "--core-addr", "127.0.0.1:0",
+                         "--ui-addr", "127.0.0.1:0", "--platform-db", str(tmp_dir / "platform.json"),
+                         "--initial-credits", "13", "--no-runtime-file", "--print-ports-json"],
+                        env={**os.environ, "MOT_CREDIT_ISSUER_PUBLIC_KEY": public_key,
+                             "MOT_PLATFORM_OPERATOR_USER_ID": operator},
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                    )
+                    procs.append(p)
+                    ports = json.loads(p.stdout.readline().strip())
+                    return p, ports, f"http://{ports['ui_addr']}"
+
+                plat_proc, plat_ports, plat_base = start_platform()
 
                 # Verify Web UI HTML loads
                 with urllib.request.urlopen(f"{plat_base}/", timeout=5) as ui_resp:
@@ -370,7 +386,7 @@ class TestFramework345EndToEnd(unittest.TestCase):
                 unauth_code, _ = _http_json(f"{plat_base}/api/v1/games/summary")
                 self.assertEqual(unauth_code, 401)
 
-                # Register account (initial credits = 10)
+                # Register account (initial credits = 13)
                 reg_code, reg_res = _http_json(
                     f"{plat_base}/api/v1/auth/register",
                     method="POST",
@@ -379,6 +395,15 @@ class TestFramework345EndToEnd(unittest.TestCase):
                 self.assertEqual(reg_code, 200)
                 user_token = reg_res["token"]
                 self.assertEqual(reg_res["user"]["credit_balance"], 13)
+                self.assertIs(reg_res["operator"], False)
+                denied, _ = _http_json(f"{plat_base}/api/v1/providers", "POST", {"base_url": provider_url}, user_token)
+                self.assertEqual(denied, 403)
+                # Grant exactly this existing ID at startup of our isolated test process.
+                plat_proc.terminate()
+                plat_proc.wait(timeout=5)
+                plat_proc, plat_ports, plat_base = start_platform(reg_res["user"]["user_id"])
+                denied, _ = _http_json(f"{plat_base}/api/v1/providers", "POST", {"base_url": provider_url}, user_token)
+                self.assertEqual(denied, 403, "persisted session inherited management rights")
 
                 # Verify login works too
                 login_code, login_res = _http_json(
@@ -387,6 +412,7 @@ class TestFramework345EndToEnd(unittest.TestCase):
                     body={"username": "alice", "password": "password123"},
                 )
                 self.assertEqual(login_code, 200)
+                self.assertIs(login_res["operator"], True)
                 user_token = login_res["token"]
 
                 # Add the SAME running Rust provider [5] to Commercial Platform [4] (multi-tenant concurrency!)
@@ -418,6 +444,17 @@ class TestFramework345EndToEnd(unittest.TestCase):
                     body={"slot_id": "slot-platform-game", "provider_id": "mot-rust-cloud-01"},
                 )
                 self.assertEqual(bind_code, 200, f"Bind failed: {bind_res}")
+                self.assertIs(bind_res["binding"]["proactive_enabled"], False)
+
+                def usage_trace():
+                    psid = bind_res["binding"]["provider_session_id"]
+                    _, trace = _http_json(
+                        f"{provider_url}/mot/v1/sessions/{psid}/activity?since_seq=0", token="prov-secret-token-001"
+                    )
+                    return [
+                        (a["seq"], a["trigger"], a["goal_status"], a["usage"]["billable_calls"], a["usage"]["total_tokens"])
+                        for a in trace["result"]["activities"]
+                    ]
 
                 # Verify Rust provider [5] now simultaneously hosts TWO active sessions (one from CLI, one from Platform)!
                 _, pinfo = _http_json(f"{provider_url}/mot/v1/info", token="prov-secret-token-001")
@@ -426,39 +463,61 @@ class TestFramework345EndToEnd(unittest.TestCase):
                 # Invoke companion service via Commercial Platform [4]:
                 # 2 closed-loop rounds (act + verify) -> billable_calls=2, total_tokens=500
                 # Cost = 2 * 3 (base) + ceil(500 * 10 / 1000) (5) = 11 credits -> Balance 13 -> 2!
-                inv_code, inv_res = _http_json(
-                    f"{plat_base}/api/v1/games/invoke",
-                    method="POST",
-                    token=user_token,
-                    body={"slot_id": "slot-platform-game", "command": "帮我打开右边的箱子"},
-                )
+                def command(text):
+                    return {"slot_id": "slot-platform-game", "command": text, "request_id": os.urandom(16).hex(),
+                            "provider_session_id": bind_res["binding"]["provider_session_id"]}
+
+                def send(body):
+                    return _http_json(f"{plat_base}/api/v1/games/invoke", method="POST", token=user_token, body=body)
+
+                first = command("帮我打开右边的箱子")
+                for invalid in ({"request_id": ""}, {"command": " "}, {"provider_session_id": ""}, {"max_rounds": 1}):
+                    self.assertEqual(send(first | invalid)[0], 400)
+                self.assertEqual(send(first | {"receipt_only": True})[0], 404)
+                self.assertEqual(usage_trace(), [])
+                inv_code, inv_res = send(first)
                 self.assertEqual(inv_code, 200, f"Invoke failed: {inv_res}")
-                self.assertIn("chest_R", world_plat.opened_chests)
+                self.assertIs(inv_res["replayed"], False)
+                self.assertEqual(world_plat.opened_chests, ["chest_R"])
                 self.assertTrue(any("右侧宝箱" in m for m in chat_plat))
-                self.assertEqual(inv_res["billing"]["delta_credits"], -11)
+                self.assertEqual(inv_res["billing"]["delta_credits"], -11, _round_trace())
                 self.assertEqual(inv_res["user"]["credit_balance"], 2)
 
                 # Remaining balance is 2 (< min base_credits_per_call 3) -> next call MUST be gated with 402!
                 ai_calls_before = len(_MockExternalAIHandler.calls)
-                low_code, low_res = _http_json(
-                    f"{plat_base}/api/v1/games/invoke",
-                    method="POST",
-                    token=user_token,
-                    body={"slot_id": "slot-platform-game", "command": "继续看看"},
-                )
+                for lookup in (False, True):
+                    status, replay = send(first | {"receipt_only": lookup})
+                    self.assertEqual(status, 200, replay)
+                    self.assertIs(replay["replayed"], True)
+                    self.assertEqual(replay["result"], inv_res["result"])
+                    self.assertEqual(replay["billing"], inv_res["billing"])
+                self.assertEqual(send(first | {"command": "另一条"})[0], 409)
+                low_code, low_res = send(command("继续看看"))
                 self.assertEqual(low_code, 402)
                 self.assertIn("insufficient_credits", low_res["error"])
                 self.assertEqual(len(_MockExternalAIHandler.calls), ai_calls_before)
 
-                # Top up +50 credits -> balance becomes 52 -> service resumes!
-                top_code, top_res = _http_json(
+                # A local test issuer is not a real payment. The platform gets only its public key.
+                denied, _ = _http_json(
                     f"{plat_base}/api/v1/billing/topup",
                     method="POST",
                     token=user_token,
                     body={"amount": 50},
                 )
-                self.assertEqual(top_code, 200)
-                self.assertEqual(top_res["user"]["credit_balance"], 52)
+                self.assertEqual(denied, 400)
+                uid = reg_res["user"]["user_id"]
+                grant = f"mot-credit-v1.{uid}.{os.urandom(16).hex()}.50.{int(time.time()) + 300}"
+                voucher = grant + ":" + issuer.sign(grant.encode("ascii")).hex()
+                for replayed in (False, True):
+                    top_code, top_res = _http_json(
+                        f"{plat_base}/api/v1/billing/topup",
+                        method="POST",
+                        token=user_token,
+                        body={"voucher": voucher},
+                    )
+                    self.assertEqual(top_code, 200)
+                    self.assertEqual(top_res["replayed"], replayed)
+                    self.assertEqual(top_res["user"]["credit_balance"], 52)
 
                 # Multi-target closed-loop verification ("将所有箱子全部打开"):
                 # Place TWO unopened targets (chest_L and chest_R) in world_plat.
@@ -473,18 +532,41 @@ class TestFramework345EndToEnd(unittest.TestCase):
                 world_plat.poses["companion"].x = 0.0
                 sdk_plat.flush_dirty_sync(significant_event=True)
 
-                inv2_code, inv2_res = _http_json(
-                    f"{plat_base}/api/v1/games/invoke",
-                    method="POST",
-                    token=user_token,
-                    body={"slot_id": "slot-platform-game", "command": "将所有箱子全部打开"},
-                )
+                # Disconnect before any response; the model barrier proves the
+                # request is already in flight. There must be no second goal.
+                second = command("将所有箱子全部打开")
+                arrived, release = threading.Event(), threading.Event()
+                _MockExternalAIHandler.barrier = (arrived, release)
+                connection = http.client.HTTPConnection(plat_ports["ui_addr"], timeout=8)
+                before = len(_MockExternalAIHandler.calls)
+                try:
+                    connection.request("POST", "/api/v1/games/invoke", json.dumps(second),
+                                       {"Authorization": "Bearer " + user_token, "Content-Type": "application/json"})
+                    self.assertTrue(arrived.wait(5), "model did not see the original command")
+                    connection.close()
+                    for body, error in ((second, "command_pending"), (second | {"command": "改变目标"}, "command_conflict")):
+                        status, failure = send(body)
+                        self.assertEqual((status, failure.get("error")), (409, error))
+                finally:
+                    connection.close()
+                    _MockExternalAIHandler.barrier = None
+                    release.set()
+                for _ in range(60):
+                    _, settled = _http_json(f"{plat_base}/api/v1/billing/ledger", token=user_token)
+                    if settled["user"]["credit_balance"] == 35:
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(settled["user"]["credit_balance"], 35, usage_trace())
+                inv2_code, inv2_res = send(second)
                 self.assertEqual(inv2_code, 200, f"Multi-target closed-loop invoke failed: {inv2_res}")
-                self.assertEqual(inv2_res["result"]["rounds_executed"], 3)
+                self.assertIs(inv2_res["replayed"], True)
+                self.assertEqual(inv2_res["billing"], settled["ledger"][0])
+                self.assertEqual(inv2_res["billing"]["activity_seq"], 2)
+                self.assertEqual(len(_MockExternalAIHandler.calls) - before, 3)
+                self.assertEqual(inv2_res["result"]["rounds_executed"], 3, _round_trace())
                 self.assertEqual(inv2_res["result"]["goal_status"], "completed")
-                self.assertIn("chest_L", world_plat.opened_chests)
-                self.assertIn("chest_R", world_plat.opened_chests)
-                self.assertEqual(inv2_res["user"]["credit_balance"], 35)
+                self.assertCountEqual(world_plat.opened_chests, ["chest_L", "chest_R"])
+                self.assertEqual(inv2_res["user"]["credit_balance"], 35, usage_trace())
 
                 # Also test game-initiated asynchronous bidirectional push:
                 # Game plugin calls report_player_command -> mot-platform streams context.push up to mot-providerd
@@ -504,7 +586,8 @@ class TestFramework345EndToEnd(unittest.TestCase):
                         billed_async = True
                         break
                     time.sleep(0.2)
-                self.assertTrue(billed_async, "Async game-initiated bidirectional turn was not executed and billed")
+                self.assertTrue(billed_async, f"Async game-initiated turn not billed as expected: {usage_trace()}")
+                self.assertEqual(world_plat.opened_chests, ["chest_R"])
 
                 # Verify billing ledger records signup_grant, usage #1, topup, usage #2, async usage #3
                 _, ledger_res = _http_json(f"{plat_base}/api/v1/billing/ledger", token=user_token)
@@ -513,6 +596,54 @@ class TestFramework345EndToEnd(unittest.TestCase):
                     kinds,
                     ["companion_usage", "companion_usage", "topup", "companion_usage", "signup_grant"],
                 )
+                self.assertEqual(usage_trace(), [
+                    (1, "player_command", "completed", 2, 500),
+                    (2, "player_command", "completed", 3, 750),
+                    (3, "player_command", "completed", 2, 500),
+                ])
+
+                # Opting in is a separate paid session, not a way to disable
+                # the game-originated command or skip billing in this test.
+                bind_code, bind_res = _http_json(
+                    f"{plat_base}/api/v1/games/bind", method="POST", token=user_token,
+                    body={"slot_id":"slot-platform-game", "provider_id":"mot-rust-cloud-01", "allow_proactive":True},
+                )
+                self.assertEqual(bind_code, 200, bind_res)
+                self.assertIs(bind_res["binding"]["proactive_enabled"], True)
+                self.assertEqual(send(second)[0], 409, "stale command crossed the rebind")
+                # The Hub can start the next effect as soon as it receives a walk
+                # settlement, before the Origin's HTTP acknowledgement returns.
+                posted = sdk_plat.hub_transport.post_to_hub
+                overlap = threading.Event()
+                execute = sdk_plat.handle_origin_execute
+
+                def delayed_ack(operation, payload):
+                    result = posted(operation, payload)
+                    if operation == "origin.sync" and payload.get("settled_executions"):
+                        overlap.wait(0.5)
+                    return result
+
+                def observe_execute(req, *args, **kwargs):
+                    if req.method_id == "#02" and sdk_plat.pending_settled_executions:
+                        overlap.set()
+                    return execute(req, *args, **kwargs)
+
+                sdk_plat.hub_transport.post_to_hub = delayed_ack
+                sdk_plat.handle_origin_execute = observe_execute
+                world_plat.opened_chests.clear()
+                world_plat.poses["companion"].x = 0.0
+                sdk_plat.flush_dirty_sync(significant_event=True)
+                for _ in range(35):
+                    _, after = _http_json(f"{plat_base}/api/v1/billing/ledger", token=user_token)
+                    if after["user"]["credit_balance"] == 13:
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(after["user"]["credit_balance"], 13, usage_trace())
+                self.assertTrue(overlap.is_set(), "did not overlap settlement ACK with follow-up effect")
+                self.assertEqual(usage_trace(), [(1, "proactive", "completed", 2, 500)],
+                                 (_round_trace()[-2:], sorted(world_plat.opened_chests)))
+                self.assertEqual(world_plat.opened_chests, ["chest_R"])
+                self.assertEqual([e["delta_credits"] for e in after["ledger"]], [-11, -11, -17, 50, -11, 13])
 
             finally:
                 for s in sdks:

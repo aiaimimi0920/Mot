@@ -1,34 +1,142 @@
 //! Ephemeral input to the local decision, not a Hub grant or a memory record.
 use super::{Frame, Scope, Status};
-use crate::Result;
+use crate::{
+    short_str::{KeyStr, ShortStr},
+    Result,
+};
 use serde_json::{json, Map, Value};
+use std::sync::Arc;
+mod calibration_rule;
+mod compass_rule;
+mod effects;
+mod exposure_rule;
+mod phase_rule;
+mod reserve;
+pub(crate) use calibration_rule::{CalibrationRule, CalibrationState};
+pub(crate) use compass_rule::{CompassRule, CompassState};
+use effects::Preview;
+pub(crate) use effects::Review;
+pub(crate) use exposure_rule::{ExposureRule, ExposureState};
+pub(crate) use phase_rule::{PhaseRule, PhaseState, PhaseTiming};
+#[cfg(test)]
+pub(crate) use reserve::{DeadlinePhase, ReserveOp};
+pub(crate) use reserve::{Reserve, ReserveRule};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DecisionBoard {
     pub frame: Frame,
-    trial: Option<Value>,
+    trial: Option<Arc<Value>>,
+    pub preview: Preview,
+    pub reserve: Reserve,
+    pub phase: PhaseState,
+    pub calibration: CalibrationState,
+    pub exposure: ExposureState,
+    pub compass: CompassState,
+    pub player_step: Option<PlayerStep>,
+}
+
+/// A local button shown by the hall, not an execution receipt. A null
+/// choice is an explicit baseline (restart or non-button transition).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlayerStep {
+    pub scene: ShortStr,
+    pub choice: Option<KeyStr>,
+}
+
+impl PlayerStep {
+    fn project(frame: &Frame, wire: &Value) -> Option<Self> {
+        let step = wire.get("player_step")?.as_object()?;
+        if step.len() != 2 || step.get("turn")?.as_u64()? != frame.turn {
+            return None;
+        }
+        let choice = match step.get("choice")? {
+            Value::Null => None,
+            Value::String(name)
+                if frame.turn > 0
+                    && !name.is_empty()
+                    && name.chars().count() <= 64
+                    && !name.chars().any(char::is_control) =>
+            {
+                Some(KeyStr::from_str(name))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            scene: ShortStr::try_new(crate::learning::scene_id(wire)?)?,
+            choice,
+        })
+    }
 }
 
 impl DecisionBoard {
     pub fn project(scope: &Scope, context: &Value) -> Result<Self> {
         let frame = scope.project(context)?;
-        let trial = if matches!(scope.slot.as_str(), "trial" | "slot-field-trials") {
-            Some(panel(&frame, &context["state_brief"]["trial"])?)
-        } else {
-            None
-        };
-        Ok(Self { frame, trial })
+        let (trial, preview, reserve, phase, calibration, exposure, compass, player_step) =
+            if matches!(scope.slot.as_str(), "trial" | "slot-field-trials") {
+                let wire = &context["state_brief"]["trial"];
+                let trial = panel(&frame, wire)?;
+                let preview = Preview::project(&frame, &trial, wire);
+                let reserve = Reserve::project(&frame, &trial, wire);
+                let phase = PhaseState::project(&frame, &trial, wire);
+                let calibration = CalibrationState::project(&frame, &trial, wire);
+                let exposure = ExposureState::project(&frame, &trial, wire);
+                let compass = CompassState::project(&frame, &trial, wire);
+                let player_step = PlayerStep::project(&frame, wire);
+                (
+                    Some(Arc::new(trial)),
+                    preview,
+                    reserve,
+                    phase,
+                    calibration,
+                    exposure,
+                    compass,
+                    player_step,
+                )
+            } else {
+                (
+                    None,
+                    Preview::Absent,
+                    Reserve::Absent,
+                    PhaseState::Absent,
+                    CalibrationState::Absent,
+                    ExposureState::Absent,
+                    CompassState::Absent,
+                    None,
+                )
+            };
+        Ok(Self {
+            frame,
+            trial,
+            preview,
+            reserve,
+            phase,
+            calibration,
+            exposure,
+            compass,
+            player_step,
+        })
     }
 
     pub fn trial(&self) -> Option<&Value> {
+        self.trial.as_deref()
+    }
+
+    pub(crate) fn trial_arc(&self) -> Option<&Arc<Value>> {
         self.trial.as_ref()
+    }
+
+    pub fn has_preview(&self) -> bool {
+        !matches!(self.preview, Preview::Absent)
     }
 
     /// The public brief reserves a resource before an event. Neither a positive
     /// integer gauge nor an enabled button declares that reservation satisfied.
     /// Until a rule binds the resource, unit and threshold, no offer is sound.
     pub fn unresolved_reservation(&self) -> bool {
-        if self.frame.status != Status::Playing || self.frame.legal.is_empty() {
+        if self.frame.status != Status::Playing
+            || self.frame.legal.is_empty()
+            || !self.reserve.is_absent()
+        {
             return false;
         }
         self.trial()

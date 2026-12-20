@@ -1,5 +1,6 @@
 pub mod asr;
 pub mod audio_io;
+mod cloud_voice;
 pub mod engine;
 pub mod http;
 mod resampler;

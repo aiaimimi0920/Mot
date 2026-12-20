@@ -360,13 +360,13 @@ func advance_epoch() -> void:
 		publish_cold_catalog("full")
 	flush_full_sync()
 
-func report_player_command(command_text: String) -> void:
+func report_player_command(command_text: String, request_id: String = "") -> bool:
 	flush_dirty_sync(true)
-	_post_to_hub("origin.player_event", {
+	return _post_to_hub("origin.player_event", {
 		"slot_id": slot_id,
 		"kind": "player_command",
 		"text": command_text,
-	})
+	}, request_id)
 
 func report_player_presence(online: bool, remaining_online_humans: int = 0) -> void:
 	_offline_reported = not online and remaining_online_humans == 0
@@ -705,19 +705,19 @@ static func _merge_grant(grants: Dictionary, incoming: Dictionary) -> void:
 func _collect_current_view() -> Dictionary:
 	return StateView.collect(_signal_modules)
 
-func _post_to_hub(operation: String, payload: Dictionary) -> void:
+func _post_to_hub(operation: String, payload: Dictionary, request_id: String = "") -> bool:
 	if not _discovery_blocked and not G2AStrictJson.is_json_value(payload):
 		push_error("G2A refused non-JSON outbound payload")
-		return
-	_enqueue_validated_payload(operation, payload)
+		return false
+	return _enqueue_validated_payload(operation, payload, true, request_id)
 
-func _enqueue_validated_payload(operation: String, payload: Dictionary, pump: bool = true) -> bool:
+func _enqueue_validated_payload(operation: String, payload: Dictionary, pump: bool = true, request_id: String = "") -> bool:
 	if _discovery_blocked:
-		outbound_failed.emit(operation, "", payload.duplicate(true), 0, ERR_UNAUTHORIZED)
+		outbound_failed.emit(operation, request_id, payload.duplicate(true), 0, ERR_UNAUTHORIZED)
 		return false
 	var env := {
 		"g2a_version": G2A_WIRE_VERSION,
-		"request_id": "gd-%d-%d" % [Time.get_ticks_usec(), _outbound_queue.size()],
+		"request_id": request_id if not request_id.is_empty() else "gd-%d-%d" % [Time.get_ticks_usec(), _outbound_queue.size()],
 		"timestamp_ms": int(Time.get_unix_time_from_system() * 1000.0),
 		"operation": operation,
 		"payload": payload.duplicate(true),
@@ -735,6 +735,9 @@ func _resume_outbound() -> void:
 		_retry_paused = false
 		_retry_attempts = 0
 	_pump_outbound_queue()
+
+func player_event_delivery_needs_reconciliation() -> bool:
+	return _delivery_needs_reconciliation
 
 ## Call only after reconciling an uncertain player event. Never silently replay it.
 func resume_outbound_delivery(retry_uncertain_event: bool) -> void:

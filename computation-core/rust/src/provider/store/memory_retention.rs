@@ -7,6 +7,17 @@ const KEEP_RECENT: i64 = 64;
 // the same scoped observation first, then supplemental updates and assistant
 // reports, then oldest first.
 pub(super) fn prune(tx: &Transaction<'_>, namespace: &str) -> rusqlite::Result<()> {
+    let over_capacity = tx
+        .prepare_cached(
+            "SELECT 1 FROM provider_memories WHERE namespace = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2",
+        )?
+        .query_row(params![namespace, CAPACITY], |_| Ok(true));
+    match over_capacity {
+        Ok(true) => {}
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(false) => return Ok(()),
+    }
     let size: i64 = tx
         .prepare_cached("SELECT count(*) FROM provider_memories WHERE namespace = ?1")?
         .query_row([namespace], |row| row.get(0))?;

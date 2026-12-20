@@ -9,6 +9,15 @@ func (e *Engine) OnTrustedConfirmationResult(sessionID, queueID, queueDigest, fi
 	return e.applyQueueConfirmation(nil, sessionID, queueID, queueDigest, fingerprint, approved)
 }
 
+// A signed-in web client is not the trusted native security UI. Keep slot
+// ownership and real-money restrictions inside the same atomic decision.
+func (e *Engine) OnSlotConfirmationResult(slotID, sessionID, queueID, queueDigest, fingerprint string, approved bool) *model.G2AError {
+	if fingerprint == "" {
+		return model.NewError(model.ErrInvalidArguments, 400, "Confirmation fingerprint required")
+	}
+	return e.applyQueueConfirmation(&slotID, sessionID, queueID, queueDigest, fingerprint, approved)
+}
+
 // originSlot is nil only for the trusted native security UI. Validate and commit
 // before consuming the prompt or publishing a confirmation to the Core.
 func (e *Engine) applyQueueConfirmation(originSlot *string, sessionID, queueID, queueDigest, fingerprint string, approved bool) *model.G2AError {

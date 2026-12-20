@@ -3,7 +3,6 @@
 //! is inferred from a previous suggestion.
 use super::{budget, meter, Basis, Step};
 use serde_json::Value;
-use std::collections::VecDeque;
 
 const A: u8 = 1;
 const B: u8 = 2;
@@ -35,10 +34,15 @@ fn first(
     time: i64,
     legal: &[String],
 ) -> Option<&'static str> {
-    let mut queue = VecDeque::from([(start, 0, None)]);
+    // Three binary flags give at most eight unique queued states.
+    let mut queue = [(0, 0, None); 8];
+    queue[0] = (start, 0, None);
+    let (mut head, mut tail) = (0, 1);
     let mut seen = [false; 8];
     seen[start as usize] = true;
-    while let Some((state, depth, first)) = queue.pop_front() {
+    while head < tail {
+        let (state, depth, first) = queue[head];
+        head += 1;
         if state & on == on && state & off == 0 {
             return first;
         }
@@ -55,7 +59,8 @@ fn first(
             let next = (state | set) & !clear;
             if !seen[next as usize] {
                 seen[next as usize] = true;
-                queue.push_back((next, depth + 1, first.or(Some(name))));
+                queue[tail] = (next, depth + 1, first.or(Some(name)));
+                tail += 1;
             }
         }
     }

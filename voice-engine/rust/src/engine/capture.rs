@@ -1,7 +1,12 @@
 use super::{VadConfig, VoiceEngine};
-use crate::asr::{transcribe_cloud_openai, AsrConfig, LocalSherpaSupervisor, SherpaStreamSession};
+use crate::asr::{AsrConfig, SherpaStreamSession};
 use crate::audio_io::{now_epoch_ms, MIC_FRAME_SAMPLES_16K};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Instant;
+
+#[cfg(test)]
+mod cold_tests;
 
 const SHERPA_PUSH_BATCH_FRAMES: usize = 4; // 80 ms = 1,280 samples @ 16 kHz
 
@@ -39,10 +44,13 @@ pub(super) fn take_capture_of_kind(
 #[test]
 fn ptt_release_does_not_consume_vad_and_mode_off_disallows_both() {
     let mut active = Some(ActiveUtteranceCapture {
+        vad_epoch: 0,
+        capture_id: None,
         kind: CaptureKind::HandsFreeVad,
         barge_in_triggered: false,
         started_at: Instant::now(),
         sherpa_stream: None,
+        deferred: false,
         sherpa_batch_buf: Vec::new(),
         all_pcm_16k: Vec::new(),
         trailing_silence_ms: 0,
@@ -61,11 +69,14 @@ fn ptt_release_does_not_consume_vad_and_mode_off_disallows_both() {
 }
 
 pub(super) struct ActiveUtteranceCapture {
+    pub(super) vad_epoch: u64,
+    pub(super) capture_id: Option<Arc<str>>,
     pub(super) kind: CaptureKind,
     pub(super) barge_in_triggered: bool,
     pub(super) started_at: Instant,
     sherpa_stream: Option<SherpaStreamSession>,
     sherpa_batch_buf: Vec<i16>,
+    deferred: bool,
     pub(super) all_pcm_16k: Vec<i16>,
     pub(super) trailing_silence_ms: u64,
     pub(super) voiced_ms: u64,
@@ -119,10 +130,13 @@ fn live_capture_reads_sherpa_partial_between_audio_uploads() {
 
     let stream = SherpaStreamSession::connect(addr.port(), "test", "fixture").unwrap();
     let mut capture = ActiveUtteranceCapture {
+        vad_epoch: 0,
+        capture_id: None,
         kind: CaptureKind::HandsFreeVad,
         barge_in_triggered: false,
         started_at: Instant::now(),
         sherpa_stream: Some(stream),
+        deferred: false,
         sherpa_batch_buf: Vec::new(),
         all_pcm_16k: Vec::new(),
         trailing_silence_ms: 0,
@@ -144,26 +158,107 @@ fn live_capture_reads_sherpa_partial_between_audio_uploads() {
 
 impl ActiveUtteranceCapture {
     pub(super) fn start(
-        sherpa: &LocalSherpaSupervisor,
+        engine: &Arc<VoiceEngine>,
         asr_cfg: &AsrConfig,
         kind: CaptureKind,
         barge_in_triggered: bool,
     ) -> Self {
         let sess_id = format!("{}-{}", kind.as_str(), now_epoch_ms());
-        // Open real-time Sherpa-ONNX streaming WebSocket whenever local Sherpa is available
-        // so live partial subtitles appear even if Cloud STT is also configured for finalization!
-        let sherpa_stream = sherpa.open_stream(asr_cfg, &sess_id).ok();
+        let mut deferred = engine.sherpa_booting.load(Ordering::Acquire)
+            && !asr_cfg.provider.trim().eq_ignore_ascii_case("cloud");
+        let cloud = asr_cfg.cloud_first();
+        let required = !cloud && asr_cfg.requires_sherpa();
+        let preview = if deferred {
+            Ok(None)
+        } else if cloud || required {
+            engine.sherpa.warm_preview(asr_cfg, &sess_id)
+        } else {
+            engine.sherpa.open_stream(asr_cfg, &sess_id).map(Some)
+        };
+        let sherpa_stream = preview.unwrap_or_else(|error| {
+            eprintln!("[mot-voiced] live preview unavailable ({error})");
+            None
+        });
+        if required && !deferred && sherpa_stream.is_none() {
+            // After a worker crash the capture thread must not hash the
+            // model or wait for ONNX to load. Reuse the cold prefix path.
+            deferred = true;
+            if let Err(error) = engine.start_sherpa_warmup(Instant::now()) {
+                eprintln!("[mot-voiced] local recovery unavailable ({error})");
+            }
+        }
         Self {
+            vad_epoch: 0,
+            capture_id: None,
             kind,
             barge_in_triggered,
             started_at: Instant::now(),
             sherpa_stream,
+            deferred,
             sherpa_batch_buf: Vec::with_capacity(MIC_FRAME_SAMPLES_16K * SHERPA_PUSH_BATCH_FRAMES),
             all_pcm_16k: Vec::with_capacity(16_000 * 4),
             trailing_silence_ms: 0,
             voiced_ms: 60,
             elapsed_ms: 0,
         }
+    }
+
+    fn current(&self, engine: &VoiceEngine) -> bool {
+        engine.capture_is_current(self.capture_id.as_ref(), self.vad_epoch)
+    }
+
+    fn attach(
+        &mut self,
+        engine: &VoiceEngine,
+        mut stream: SherpaStreamSession,
+    ) -> Result<(), String> {
+        // Only the startup prefix needs replay. Hand its unfinished packet
+        // back to the ordinary live path, retaining just one full recording.
+        let batches = self
+            .all_pcm_16k
+            .chunks_exact(MIC_FRAME_SAMPLES_16K * SHERPA_PUSH_BATCH_FRAMES);
+        let remainder = batches.remainder();
+        for batch in batches {
+            if !self.current(engine) {
+                stream.cancel();
+                return Err("sherpa_capture_canceled".into());
+            }
+            stream.send_pcm16(batch)?;
+        }
+        self.sherpa_batch_buf.extend_from_slice(remainder);
+        self.sherpa_stream = Some(stream);
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn resume_preview(&mut self, engine: &VoiceEngine) -> bool {
+        if !self.deferred || engine.sherpa_booting.load(Ordering::Acquire) {
+            return true;
+        }
+        self.resume_after_boot(engine)
+    }
+
+    #[cold]
+    fn resume_after_boot(&mut self, engine: &VoiceEngine) -> bool {
+        // One attempt after boot, never a discovery or a retry per audio frame.
+        self.deferred = false;
+        if !self.current(engine) {
+            return false;
+        }
+        let id = format!("{}-{}", self.kind.as_str(), now_epoch_ms());
+        match engine
+            .sherpa
+            .warm_preview(&engine.current_config().asr, &id)
+        {
+            Ok(Some(stream)) => {
+                if let Err(e) = self.attach(engine, stream) {
+                    eprintln!("[mot-voiced] deferred Sherpa preview failed ({e})");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("[mot-voiced] live preview unavailable ({e})"),
+        }
+        self.current(engine)
     }
 
     pub(super) fn push_frame_20ms(&mut self, samples: &[i16]) -> Option<String> {
@@ -202,22 +297,26 @@ impl ActiveUtteranceCapture {
 
     pub(super) fn finalize(
         mut self,
-        engine: &VoiceEngine,
+        engine: &Arc<VoiceEngine>,
         asr_cfg: &AsrConfig,
     ) -> Result<(String, String, bool), String> {
-        let route = asr_cfg.provider.trim().to_ascii_lowercase();
         let barged = self.barge_in_triggered;
 
         // If Cloud STT is explicitly selected (or configured in `auto` mode), try Cloud STT first
-        if route == "cloud" || (route != "local" && asr_cfg.cloud_is_configured()) {
-            match transcribe_cloud_openai(asr_cfg, &self.all_pcm_16k) {
+        if asr_cfg.cloud_first() {
+            let result = engine.transcribe_live_cloud(&self, asr_cfg);
+            if !self.current(engine) {
+                self.cancel();
+                return Err("cloud_stt_canceled".into());
+            }
+            match result {
                 Ok((txt, eng)) => {
                     if let Some(s) = self.sherpa_stream.take() {
                         s.cancel();
                     }
                     return Ok((txt, eng, barged));
                 }
-                Err(e) if route == "cloud" => {
+                Err(e) if asr_cfg.provider.trim().eq_ignore_ascii_case("cloud") => {
                     if let Some(s) = self.sherpa_stream.take() {
                         s.cancel();
                     }
@@ -231,6 +330,31 @@ impl ActiveUtteranceCapture {
             }
         }
 
+        // Only a local final (including an actual auto fallback) may wait on boot.
+        // Cancellation must interrupt that wait without killing the shared worker.
+        if self.deferred {
+            let id = format!("{}-{}", self.kind.as_str(), now_epoch_ms());
+            let stream = engine
+                .sherpa
+                .open_stream_while(asr_cfg, &id, &|| self.current(engine));
+            match stream {
+                Ok(stream) => {
+                    if let Err(e) = self.attach(engine, stream) {
+                        // Same full-recording fallback as a broken live stream below.
+                        eprintln!("[mot-voiced] deferred Sherpa upload failed ({e})");
+                    }
+                }
+                Err(e) if !self.current(engine) => return Err(e),
+                Err(e) => {
+                    let (txt, eng) = VoiceEngine::local_asr_failure(asr_cfg, &self.all_pcm_16k, e)?;
+                    return Ok((txt, eng, barged));
+                }
+            }
+        }
+        if !self.current(engine) {
+            self.cancel();
+            return Err("sherpa_capture_canceled".into());
+        }
         if let Some(mut stream) = self.sherpa_stream.take() {
             let model_id = stream.model_id.clone();
             if let Ok(txt) = stream
@@ -238,6 +362,9 @@ impl ActiveUtteranceCapture {
                 .and_then(|()| stream.finish())
             {
                 return Ok((txt, format!("sherpa-onnx/{model_id}"), barged));
+            }
+            if !self.current(engine) {
+                return Err("sherpa_capture_canceled".into());
             }
         }
 

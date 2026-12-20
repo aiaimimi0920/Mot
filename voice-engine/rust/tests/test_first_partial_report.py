@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from probe_first_partial import compare, read_stages, report, run_probe, summarize
+from paired_ptt_builds import ORDER, check_load
 
 
 def valid_stages():
@@ -53,6 +54,42 @@ class FirstPartialReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "worker clock"):
             read_fixture(value)
 
+    def test_tail_only_partial_is_not_a_live_subtitle(self):
+        value = valid_stages()
+        value["event_ticks"] = None
+        with self.assertRaisesRegex(ValueError, "no live subtitle emitted"):
+            read_fixture(value, wire_only=True)
+        value["received_ticks"] = None
+        with self.assertRaisesRegex(ValueError, "no nonempty partial received"):
+            read_fixture(value, wire_only=True)
+
+    def test_release_is_a_strict_boundary_even_if_an_event_was_enqueued(self):
+        value = dict(valid_stages(), release_ticks=1200, tail_ticks=1210, stop_ticks=1220)
+        self.assertEqual(read_fixture(value)["fixture.wav"]["first_partial_ms"], 1141)
+        with self.assertRaisesRegex(ValueError, "emitted after release"):
+            read_fixture(dict(value, event_ticks=1200))
+        for at, phase in [(1200, "release queue"), (1210, "tail poll"), (1221, "stop read")]:
+            with self.assertRaisesRegex(ValueError, phase):
+                read_fixture(dict(value, received_ticks=at, event_ticks=None))
+        for bad in [{"tail_ticks": None}, {"release_ticks": 1212}, {"stop_ticks": 1201}]:
+            with self.assertRaisesRegex(ValueError, "release anchors"):
+                read_fixture(dict(value, **bad))
+
+    def test_load_gate_rejects_missing_samples_and_mid_run_contention(self):
+        rows = [dict(leg=leg, stage=stage, available_mib=6144, compilers=0)
+                for leg in ORDER for stage in ("before", "after")]
+        def check(observations):
+            with patch.object(Path, "read_text", return_value="\n".join(map(json.dumps, observations))):
+                check_load(Path("load.jsonl"))
+        check(rows)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            check(rows[:-1])
+        for change in ({"available_mib": 6143}, {"compilers": 1}, {"compilers": -1}):
+            modified = copy.deepcopy(rows)
+            modified[3].update(change)
+            with self.assertRaises(ValueError):
+                check(modified)
+
     def test_wire_only_does_not_invent_internal_model_timing(self):
         value = valid_stages()
         value["worker"] = None
@@ -72,6 +109,12 @@ class FirstPartialReportTests(unittest.TestCase):
         value = valid_stages()
         value["worker"]["samples"] += 320
         with self.assertRaisesRegex(ValueError, "upload contract"):
+            read_fixture(value)
+
+    def test_coalesced_subtitle_cannot_stand_in_for_the_first_worker_result(self):
+        value = valid_stages()
+        value["worker"]["text"] = "向"
+        with self.assertRaisesRegex(ValueError, "first text"):
             read_fixture(value)
 
     def test_fallback_final_and_incomplete_run_are_rejected(self):
@@ -102,17 +145,18 @@ class FirstPartialReportTests(unittest.TestCase):
         child.poll.return_value = None
         process = MagicMock()
         process.__enter__.return_value = child
-        with patch("subprocess.Popen", return_value=process), patch("subprocess.run") as kill:
+        with patch("subprocess.Popen", return_value=process), patch("probe_first_partial.probe_scope") as scope:
             with self.assertRaises(subprocess.TimeoutExpired):
                 run_probe(["probe.exe"], {}, None)
-            self.assertEqual(kill.call_args.args[0], ["taskkill", "/PID", "1234", "/T", "/F"])
+            scope.assert_called_once_with(child)
+            self.assertIs(scope.return_value.__exit__.call_args.args[0], subprocess.TimeoutExpired)
 
     def test_nonzero_probe_exit_is_not_reported_as_success(self):
         child = MagicMock()
         child.wait.return_value = 101
         process = MagicMock()
         process.__enter__.return_value = child
-        with patch("subprocess.Popen", return_value=process):
+        with patch("subprocess.Popen", return_value=process), patch("probe_first_partial.probe_scope"):
             with self.assertRaises(subprocess.CalledProcessError):
                 run_probe(["probe.exe"], {}, None)
 

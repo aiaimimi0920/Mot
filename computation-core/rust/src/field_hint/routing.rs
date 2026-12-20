@@ -9,6 +9,17 @@ pub(super) fn select<'a>(
     t: &Value,
     objective: &str,
 ) -> Option<Option<Answer<'a>>> {
+    // Keep legacy snapshots without these fields usable, but an explicitly
+    // stopped or exhausted board must never reuse the previous legal mask.
+    let inactive =
+        t.get("status").is_some_and(|s| s != "playing") || t["remaining"].as_u64() == Some(0);
+    if inactive
+        && ["小车持续向前", "旧线第", "红蓝包裹", "一箱装镜片"]
+            .iter()
+            .any(|prefix| objective.starts_with(prefix))
+    {
+        return Some(None);
+    }
     let state = &t["state"];
     let bit = |key: &str| state[key].as_i64().filter(|b| matches!(b, 0 | 1));
     let pick = |name, reason, gauge| {
@@ -172,6 +183,22 @@ mod tests {
         t["status"] = json!("won");
         assert_eq!(ask(&f, &t), None);
     }
+    #[test]
+    fn stopped_or_exhausted_routing_never_reuses_old_buttons() {
+        let mask = ["保持".into(), "翻板".into()];
+        let rule = "红蓝包裹交替到达；闸板方向决定当前包裹去向，错投一次即退件。";
+        let mut t = json!({"status":"playing","remaining":1,"state":{"蓝包":0,"蓝向":0,"错投":0}});
+        assert_eq!(select(&mask, &t, rule).unwrap().unwrap().0, "保持");
+        for phase in ["won", "lost", "paused"] {
+            t["status"] = json!(phase);
+            assert_eq!(select(&mask, &t, rule), Some(None));
+            assert_eq!(select(&mask, &t, "无关任务"), None);
+        }
+        t["status"] = json!("playing");
+        t["remaining"] = json!(0);
+        assert_eq!(select(&mask, &t, rule), Some(None));
+    }
+
     #[test]
     fn parcel_uses_both_current_bits_not_turn_parity() {
         let mask = ["翻板".into(), "保持".into()];

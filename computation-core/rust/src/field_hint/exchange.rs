@@ -43,20 +43,32 @@ pub(super) fn pick<'a>(mask: &'a [String], t: &Value, rule: &str) -> Option<Opti
             }
         }
         for (primary, secondary) in [(&left, &right), (&right, &left)] {
-            let (p, s) = (primary.resource, secondary.resource);
-            let flow = format!(
-                "制{p}会把{s}转入{}舱，单独排{s}则丢失。",
-                secondary.consumer
-            );
-            if !["共享热泵", "共享换热器"]
-                .iter()
-                .any(|source| effects.strip_prefix(source) == Some(flow.as_str()))
-            {
+            let (prefix, suffix, vent, exchange) = if primary.resource == "冷" {
+                (
+                    "制冷会把热转入",
+                    "舱，单独排热则丢失。",
+                    "排热制冷",
+                    "热交换",
+                )
+            } else {
+                (
+                    "制热会把冷转入",
+                    "舱，单独排冷则丢失。",
+                    "排冷制热",
+                    "冷交换",
+                )
+            };
+            if !["共享热泵", "共享换热器"].iter().any(|source| {
+                effects
+                    .strip_prefix(source)
+                    .and_then(|rest| rest.strip_prefix(prefix))
+                    .and_then(|rest| rest.strip_prefix(secondary.consumer))
+                    == Some(suffix)
+            }) {
                 continue;
             }
-            let (vent, exchange) = (format!("排{s}制{p}"), format!("{s}交换"));
-            if mask.contains(&vent) {
-                return mask.iter().find(|c| **c == exchange).map(String::as_str);
+            if mask.iter().any(|c| c == vent) {
+                return mask.iter().find(|c| *c == exchange).map(String::as_str);
             }
         }
         None

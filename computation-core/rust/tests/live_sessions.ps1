@@ -16,12 +16,19 @@ function Start-TestAgent {
     if ($UnifiedCandidate){$binary="$crate/target/scene-recall/mot-companiond.exe"}
     if ($PaceUI){
         $binary="$crate/target/field-pace/mot-companiond.exe"
+        if($originEnv.MOT_TEST_RELEARN -or $originEnv.MOT_TEST_JOURNEY -or $env:MOT_TEST_PACE_PROFILE -cin 'player-steps','goal-replan','effect-estimate'){$binary="$crate/target/debug/mot-companiond.exe"}
+        if ($follow -and $followBuild -cne 'current') {
+            $kit=$suite.history[$followBuild]
+            if ($kit.id -cnotmatch '^[0-9a-f]{32}$') {throw 'invalid local kit id'}
+            $binary="$crate/target/test-$($kit.id).local-kit/mot-companiond.exe"
+        }
         if($TenRounds){$binary="$crate/target/ten-local/mot-companiond.exe"}
         if($TenRounds -and $env:MOT_TEST_PACE_PROFILE -cin 'arch-local','recipe-local','exchange-local'){$binary="$crate/target/$env:MOT_TEST_PACE_PROFILE/mot-companiond.exe"}
         $settings.MOT_MEMORY_DB="$work/$profileName.sqlite"
         $settings.MOT_FIELD_PANEL_TOKEN=$originEnv.MOT_FIELD_PANEL_TOKEN
     }
     $script:agentSha=(Get-FileHash -LiteralPath $binary).Hash
+    if ($follow -and $followBuild -cne 'current' -and $agentSha -cne $kit.sha256) {throw 'wrong historical Agent'}
     if ($UnifiedCandidate -and $agentSha -ne '6479D378269A51E7CAA881F940D462E03BA22DAECD983BA1A3E3622A05DC0480'){throw 'unified candidate SHA mismatch'}
     $script:agent=Launch $binary '' $settings
     $ready=$agent.StandardOutput.ReadLineAsync()

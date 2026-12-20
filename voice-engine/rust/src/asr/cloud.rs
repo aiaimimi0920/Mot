@@ -1,45 +1,15 @@
-use super::AsrConfig;
 #[cfg(windows)]
-use super::CREATE_NO_WINDOW;
+use super::launch::CREATE_NO_WINDOW;
+use super::AsrConfig;
 use crate::audio_io::encode_mono_16khz_wav;
+use crate::cloud_voice::Endpoint;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Read;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::OnceLock;
-use std::time::Duration;
-
-pub(crate) fn cloud_voice_agent(provider: &str) -> &'static ureq::Agent {
-    static AUTO: OnceLock<ureq::Agent> = OnceLock::new();
-    static CLOUD: OnceLock<ureq::Agent> = OnceLock::new();
-    let (pool, connect_ms, write_secs, read_secs) = if provider.trim().eq_ignore_ascii_case("cloud")
-    {
-        (&CLOUD, 4_000, 12, 20)
-    } else {
-        (&AUTO, 650, 10, 18)
-    };
-    pool.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_millis(connect_ms))
-            .timeout_write(Duration::from_secs(write_secs))
-            .timeout_read(Duration::from_secs(read_secs))
-            .build()
-    })
-}
-
-#[cfg(test)]
-#[test]
-fn cloud_voice_agents_are_shared_by_policy() {
-    let auto = cloud_voice_agent("auto");
-    let cloud = cloud_voice_agent(" CLOUD ");
-    assert!(std::ptr::eq(auto, cloud_voice_agent("fallback")));
-    assert!(std::ptr::eq(cloud, cloud_voice_agent("cloud")));
-    assert!(!std::ptr::eq(auto, cloud));
-}
 
 /// Transcribes 16 kHz mono PCM via `/audio/transcriptions` or `/chat/completions`.
 pub fn transcribe_cloud_openai(
@@ -86,24 +56,15 @@ pub fn transcribe_cloud_openai(
                 }
             ]
         });
-        let agent = cloud_voice_agent(&cfg.provider);
-        let mut req = agent.post(&url).set("Content-Type", "application/json");
-        if !cfg.cloud_api_key.trim().is_empty() {
-            req = req.set(
-                "Authorization",
-                &format!("Bearer {}", cfg.cloud_api_key.trim()),
-            );
-        }
-        let resp = req
-            .send_string(&body.to_string())
-            .map_err(|e| format!("cloud_chat_audio_stt_failed: {e}"))?;
-        let mut raw = String::new();
-        resp.into_reader()
-            .take(1 << 20)
-            .read_to_string(&mut raw)
-            .map_err(|e| format!("cloud_stt_read_failed: {e}"))?;
+        let raw = Endpoint::ChatAudio.post(
+            &cfg.provider,
+            &url,
+            &cfg.cloud_api_key,
+            "application/json",
+            body.to_string().as_bytes(),
+        )?;
         let parsed: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("cloud_stt_json_failed: {e}"))?;
+            serde_json::from_slice(&raw).map_err(|e| format!("cloud_stt_json_failed: {e}"))?;
         let txt = parsed["choices"][0]["message"]["content"]
             .as_str()
             .unwrap_or("")
@@ -145,27 +106,15 @@ pub fn transcribe_cloud_openai(
     mp.extend_from_slice(&wav_bytes);
     mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-    let agent = cloud_voice_agent(&cfg.provider);
-    let mut req = agent.post(&url).set(
-        "Content-Type",
+    let raw = Endpoint::Transcription.post(
+        &cfg.provider,
+        &url,
+        &cfg.cloud_api_key,
         &format!("multipart/form-data; boundary={boundary}"),
-    );
-    if !cfg.cloud_api_key.trim().is_empty() {
-        req = req.set(
-            "Authorization",
-            &format!("Bearer {}", cfg.cloud_api_key.trim()),
-        );
-    }
-    let resp = req
-        .send_bytes(&mp)
-        .map_err(|e| format!("cloud_audio_transcriptions_failed: {e}"))?;
-    let mut raw = String::new();
-    resp.into_reader()
-        .take(1 << 20)
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("cloud_stt_read_failed: {e}"))?;
+        &mp,
+    )?;
     let parsed: Value =
-        serde_json::from_str(&raw).map_err(|e| format!("cloud_stt_json_failed: {e}"))?;
+        serde_json::from_slice(&raw).map_err(|e| format!("cloud_stt_json_failed: {e}"))?;
     let txt = parsed["text"].as_str().unwrap_or("").trim().to_string();
     if txt.is_empty() {
         return Err("cloud_audio_transcriptions_empty".to_string());

@@ -34,7 +34,7 @@ type RelayReply = Result<(u16, Value), String>;
 const SEEN_EVENT_CAPACITY: usize = 512;
 
 struct RelayState {
-    downlinks: HashMap<String, Vec<SyncSender<String>>>,
+    downlinks: HashMap<String, Vec<Arc<SyncSender<String>>>>,
     pending_replies: HashMap<String, PendingReply>,
     seen_events: VecDeque<EventKey>,
     seen_events_set: HashSet<EventKey>,
@@ -48,6 +48,28 @@ struct PendingReply {
 
 pub struct RelayBridge {
     inner: Mutex<RelayState>,
+}
+
+// A stream can fail on its initial write or race another connection for the
+// same Hub. Remove only this registration, without waiting for another RPC.
+pub(super) struct HttpDownlink<'a> {
+    relay: &'a RelayBridge,
+    hub_id: &'a str,
+    tx: Arc<SyncSender<String>>,
+    pub(super) rx: Receiver<String>,
+}
+
+impl Drop for HttpDownlink<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.relay.inner.lock() {
+            if let Some(links) = state.downlinks.get_mut(self.hub_id) {
+                links.retain(|tx| !Arc::ptr_eq(tx, &self.tx));
+                if links.is_empty() {
+                    state.downlinks.remove(self.hub_id);
+                }
+            }
+        }
+    }
 }
 
 impl Default for RelayBridge {
@@ -93,9 +115,29 @@ impl RelayBridge {
                 .downlinks
                 .entry(hub_id.to_string())
                 .or_default()
-                .push(tx);
+                .push(Arc::new(tx));
         }
         rx
+    }
+
+    pub(super) fn http_downlink<'a>(&'a self, hub_id: &'a str) -> Result<HttpDownlink<'a>, String> {
+        let (tx, rx) = sync_channel(64);
+        let tx = Arc::new(tx);
+        // Prefer a new stream over an old TCP connection which may be waiting
+        // for its next keepalive to notice EOF. Never resend an accepted frame.
+        self.inner
+            .lock()
+            .map_err(|_| "relay_poisoned".to_string())?
+            .downlinks
+            .entry(hub_id.to_string())
+            .or_default()
+            .insert(0, tx.clone());
+        Ok(HttpDownlink {
+            relay: self,
+            hub_id,
+            tx,
+            rx,
+        })
     }
 
     pub fn handle_uplink(&self, hub_id: &str, mut frame: Value) -> Result<(), String> {

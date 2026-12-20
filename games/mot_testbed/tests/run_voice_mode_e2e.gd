@@ -19,11 +19,16 @@ func _process(_delta: float) -> bool:
 	return false
 
 func _http_json(method: int, url: String, payload: Variant = null) -> Dictionary:
+	var token := OS.get_environment("MOT_VOICE_ADMIN_TOKEN")
+	if not MotVoiceCompanionController.valid_token(token) or not url.begins_with("http://127.0.0.1:19450/voice/v1/"):
+		return {"ok": false, "error": "invalid_voice_test_endpoint_or_credential"}
 	var req := HTTPRequest.new()
+	req.max_redirects = 0
 	req.use_threads = true
 	req.timeout = 18.0
 	root.add_child(req)
 	var headers := PackedStringArray(["Content-Type: application/json; charset=utf-8"])
+	headers.append("Authorization: Bearer " + token)
 	var body_str := "" if payload == null else JSON.stringify(payload)
 	var err := req.request(url, headers, method, body_str)
 	if err != OK:
@@ -62,14 +67,7 @@ func _run_all_voice_cases() -> void:
 	root.add_child(_shell)
 	_shell.set("voice_tts_in_automated_tests", true)
 
-	# Ensure clean default Plan A config (`auto` + dual_active + tts_enabled)
-	await _http_json(HTTPClient.METHOD_POST, "http://127.0.0.1:19450/voice/v1/config", {
-		"asr": {"provider": "auto", "cloud_base_url": ""},
-		"tts": {"provider": "auto", "enabled": true, "cloud_base_url": ""},
-		"vad": {"voice_input_enabled": true, "hands_free_enabled": true, "barge_in_enabled": true},
-	})
-
-	# Wait for both Hub connection AND Voice Engine connection in `testbed_shell.gd`
+	# Configuration cannot grant microphone access before the controller is attached.
 	var ready_ok := await _wait_until(func() -> bool:
 		var vc: MotVoiceCompanionController = _shell.get("voice_ctrl")
 		return bool(_shell.get("hub_connected")) and vc != null and vc.online
@@ -78,6 +76,19 @@ func _run_all_voice_cases() -> void:
 		printerr("[FATAL] Shell failed connecting to Hub (19210) or mot-voiced (19450)")
 		quit(2)
 		return
+
+	# Ensure clean default Plan A config (`auto` + dual_active + tts_enabled)
+	var setup := await _http_json(HTTPClient.METHOD_POST, "http://127.0.0.1:19450/voice/v1/config", {
+		"controller_epoch": _shell.voice_ctrl._controller_epoch,
+		"asr": {"provider": "auto", "cloud_base_url": ""},
+		"tts": {"provider": "auto", "enabled": true, "cloud_base_url": ""},
+		"vad": {"voice_input_enabled": true, "hands_free_enabled": true, "barge_in_enabled": true},
+	})
+	if setup.get("ok") != true:
+		printerr("[FATAL] Voice fixture setup failed")
+		quit(2)
+		return
+
 	await _wait_seconds(0.8)
 
 	var results: Array[Dictionary] = []

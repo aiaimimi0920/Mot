@@ -109,14 +109,55 @@ class TestAuditRegressions(unittest.TestCase):
             effects.append("done")
             return {"done": True}
 
-        transport.sync_errors.append(G2AOriginError("unavailable", 503, "offline"))
+        for _ in range(2):
+            transport.sync_errors.append(G2AOriginError("unavailable", 503, "offline"))
         url = sdk.start_loopback_execute_listener()
-        status, reply = http_post(url, envelope())
-        self.assertEqual((status, reply["acceptance"]), (504, "unknown"))
-        self.assertEqual(reply["error"]["code"], "outcome_unknown")
+        for _ in range(2):
+            status, reply = http_post(url, envelope())
+            self.assertEqual((status, reply["acceptance"]), (504, "unknown"))
+            self.assertEqual(reply["error"]["code"], "outcome_unknown")
+            self.assertEqual(sdk.current_rev, 0)
         status, reply = http_post(url, envelope())
         self.assertEqual((status, reply["result"]["state"]), (200, "succeeded"))
+        self.assertEqual(sdk.current_rev, 1)
+        self.assertEqual(len(transport.posts), 3)
         self.assertEqual(effects, ["done"])
+
+    def test_followup_effect_waits_for_previous_ack_outside_dispatcher(self):
+        sdk, transport = self.make_sdk()
+        changed = threading.Event()
+        effects = []
+        sdk.bind_state_module("chest", lambda: {"opened":len(effects)}, lambda: [])
+
+        @sdk.capability("#01")
+        def effect():
+            effects.append("one")
+            changed.set()
+            return {"done": True}
+
+        url = sdk.start_loopback_execute_listener()
+        transport.entered, transport.release = threading.Event(), threading.Event()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            baseline = pool.submit(sdk.flush_full_sync)
+            try:
+                self.assertTrue(transport.entered.wait(3))
+                execution = pool.submit(http_post, url, envelope())
+                self.assertTrue(changed.wait(2))
+                self.assertFalse(execution.done())
+                # Direct calls from a game thread must still fail fast. Neither
+                # the original effect nor its unsynced receipt may be replayed.
+                with self.assertRaises(G2AOriginError) as pending:
+                    sdk.handle_origin_execute(request())
+                self.assertEqual(pending.exception.code,"outcome_unknown")
+            finally:
+                transport.release.set()
+            baseline.result(timeout=3)
+            status, reply = execution.result(timeout=3)
+        self.assertEqual((status,reply["result"]["state"]),(200,"succeeded"))
+        self.assertEqual(effects, ["one"])
+        self.assertEqual([frame["rev"] for _,frame in transport.posts], [1,2])
+        self.assertEqual(transport.posts[-1][1]["base_rev"], 1)
+        self.assertFalse(sdk._unsynced_effects)
 
     def test_chat_duplicate_is_delivered_once(self):
         chats = []

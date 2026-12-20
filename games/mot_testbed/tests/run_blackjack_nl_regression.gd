@@ -15,6 +15,10 @@ func _init() -> void:
 func _process(delta: float) -> bool:
 	if not _started:
 		_started = true
+		var target_indices := _parse_requested_cases()
+		if _exit_code != 0:
+			quit(_exit_code)
+			return true
 		var main_packed := load("res://main.tscn") as PackedScene
 		if main_packed == null:
 			printerr("[FATAL] Cannot load res://main.tscn")
@@ -29,7 +33,6 @@ func _process(delta: float) -> bool:
 		var runner: MotBlackjackNLTestRunner = _shell.get("blackjack_test_runner")
 		runner.suite_finished.connect(_on_suite_finished)
 
-		var target_indices := _parse_requested_cases()
 		runner.run_indices(target_indices)
 		return false
 
@@ -45,17 +48,34 @@ func _process(delta: float) -> bool:
 
 func _parse_requested_cases() -> Array[int]:
 	var indices: Array[int] = []
-	for arg in OS.get_cmdline_user_args():
-		if arg.begins_with("--cases=") or arg.begins_with("--case="):
-			var raw := arg.substr(arg.find("=") + 1).strip_edges()
-			for token in raw.split(",", false):
-				var idx := MotBlackjackNLTestSuite.find_index_by_id(token)
-				if idx >= 0 and not indices.has(idx):
-					indices.append(idx)
+	var args := OS.get_cmdline_user_args()
+	for n in range(args.size()):
+		var arg := args[n]
+		if arg.to_lower() in ["--visual", "--headless"]:
+			continue
+		var raw := arg
+		if arg.begins_with("--case=") or arg.begins_with("--cases="):
+			raw = arg.substr(arg.find("=") + 1)
+		elif arg.begins_with("-"):
+			return _invalid_selector(arg)
+		for tok in raw.split(",", true):
+			var id := tok.strip_edges()
+			var found := MotBlackjackNLTestSuite.find_index_by_id(id)
+			if id.is_empty() or found < 0:
+				return _invalid_selector(tok)
+			if not indices.has(found):
+				indices.append(found)
 	if indices.is_empty():
 		for i in range(MotBlackjackNLTestSuite.count()):
 			indices.append(i)
 	return indices
+
+
+func _invalid_selector(value: String) -> Array[int]:
+	printerr("REGRESSION_FATAL: Invalid Blackjack case selector '%s'. Use BJ03 or --cases=BJ03,BJ05." % value)
+	_exit_code = 2
+	return []
+
 
 func _on_suite_finished(passed_count: int, total: int, results: Array) -> void:
 	print("")

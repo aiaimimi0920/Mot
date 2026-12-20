@@ -63,6 +63,7 @@ computation-core/typescript/node_modules/
 /voice-engine/rust/target/
 intelligent-hub/bin/
 release-artifacts/
+/release/Talk/
 computation-core/*.db
 computation-core/*.db-wal
 computation-core/*.db-shm

@@ -23,7 +23,7 @@ func start(host: Node) -> void:
 		"sustained": false, "risk_flags": [], "default_policy": "allow"}, "effect")
 
 func snapshot_world() -> Dictionary:
-	return hall.world.observe()
+	return hall.snapshot_world()
 
 func active_methods() -> Array:
 	return [{"method_id":"#40", "actor":"player", "targets":[],

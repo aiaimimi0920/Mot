@@ -22,6 +22,15 @@ func TestMeteringWorkerAttachesOnPresenceWake(t *testing.T) {
 	}
 	defer persistence.Close()
 	engine := hub.NewEngine(hub.DefaultConfig(), persistence, nil, nil, nil)
+	billing, err := OpenStore("", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, _, err := billing.Register("fixture", "password123", "Fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantID := user.UserID
 	startupScanned := make(chan struct{}, 1)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /g2a/v1/relay/down", func(w http.ResponseWriter, r *http.Request) {
@@ -45,13 +54,13 @@ func TestMeteringWorkerAttachesOnPresenceWake(t *testing.T) {
 			}
 			return true, nil
 		})
-		fmt.Fprintf(w, `{"ok":true,"session":{"provider_session_id":%q,"g2a_session_id":%q,"state":"active"}}`, req.SlotID, req.SlotID)
+		fmt.Fprintf(w, `{"ok":true,"session":{"provider_session_id":%q,"g2a_session_id":%q,"state":"active","tenant_id":%q,"slot_id":%q,"proactive_enabled":false}}`, req.SlotID, req.SlotID, tenantID, req.SlotID)
 	})
 	mux.HandleFunc("DELETE /mot/v1/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"ok":true}`)
 	})
 	mux.HandleFunc("GET /mot/v1/sessions/{id}/activity", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"ok":true,"result":{"activities":[]}}`)
+		fmt.Fprintf(w, `{"ok":true,"result":{"provider_session_id":%q,"tenant_id":%q,"latest_seq":0,"activities":[]}}`, r.PathValue("id"), tenantID)
 		if r.PathValue("id") == "startup" {
 			select {
 			case startupScanned <- struct{}{}:
@@ -63,13 +72,6 @@ func TestMeteringWorkerAttachesOnPresenceWake(t *testing.T) {
 	defer peer.Close()
 	manager := providerbridge.NewManager(engine, nil)
 	defer manager.Close()
-	billing, err := OpenStore("", 20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := billing.Register("fixture", "password123", "Fixture"); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := billing.UpsertProvider(RegisteredProvider{ProviderID: "fixture", Name: "Fixture", BaseURL: peer.URL}); err != nil {
 		t.Fatal(err)
 	}

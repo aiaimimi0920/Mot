@@ -51,11 +51,9 @@ impl MemorySearchConfig {
         let (host, port) = authority
             .split_once(':')
             .map_or((authority, None), |(host, port)| (host, Some(port)));
-        let is_loopback = matches!(host, "127.0.0.1" | "localhost");
-        if host.is_empty()
-            || !host
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+        let lower_host = host.to_ascii_lowercase();
+        let is_loopback = matches!(lower_host.as_str(), "127.0.0.1" | "localhost");
+        if !valid_memory_host(&lower_host, is_loopback)
             || port.is_some_and(|p| !p.parse::<u16>().is_ok_and(|p| p > 0))
             || !(scheme == "https" || (scheme == "http" && is_loopback))
             || (!is_loopback && key.trim().is_empty())
@@ -334,6 +332,80 @@ fn post_json_bytes(
 
 fn bounded(text: &str) -> String {
     text.chars().take(512).collect()
+}
+
+fn valid_memory_host(lower_host: &str, is_loopback: bool) -> bool {
+    if lower_host.is_empty()
+        || lower_host.starts_with(['.', '-'])
+        || lower_host.ends_with(['.', '-'])
+        || lower_host.contains("..")
+        || !lower_host
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-'))
+    {
+        return false;
+    }
+    if is_loopback {
+        return true;
+    }
+    if !lower_host.contains('.')
+        || matches!(
+            lower_host,
+            "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+        )
+        || [
+            ".localhost",
+            ".local",
+            ".internal",
+            ".home.arpa",
+            ".lan",
+            ".intranet",
+            ".corp",
+            ".private",
+            ".svc",
+        ]
+        .iter()
+        .any(|suffix| lower_host.ends_with(suffix))
+    {
+        return false;
+    }
+    let last_label = lower_host.rsplit('.').next().unwrap_or("");
+    if last_label.bytes().all(|b| b.is_ascii_digit()) {
+        // Any host with an all-numeric final label must be a canonical 4-octet
+        // public IPv4 literal (rejects `2130706433`, `127.1`, octal `0177.0.0.1`,
+        // RFC1918, link-local IMDS `169.254.169.254`, and CGNAT `100.64.0.0/10`).
+        let mut octets = [0u8; 4];
+        let mut parts = lower_host.split('.');
+        for slot in &mut octets {
+            let Some(part) = parts.next() else {
+                return false;
+            };
+            if part.is_empty() || (part.len() > 1 && part.starts_with('0')) {
+                return false;
+            }
+            let Ok(val) = part.parse::<u8>() else {
+                return false;
+            };
+            *slot = val;
+        }
+        if parts.next().is_some() {
+            return false;
+        }
+        let [a, b, _, _] = octets;
+        if a == 0
+            || a == 10
+            || a == 127
+            || (a == 100 && (64..=127).contains(&b))
+            || (a == 169 && b == 254)
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 192 && (b == 0 || b == 168))
+            || (a == 198 && (b == 18 || b == 19))
+            || a >= 224
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(in crate::provider) fn unit_vector(value: &Value) -> Option<Vec<f64>> {

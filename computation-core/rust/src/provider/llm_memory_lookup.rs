@@ -1,5 +1,5 @@
 //! Query bindings over the already-authorized historical entity index.
-use crate::provider::memory_observation::entity_key;
+use crate::provider::{memory_mentions::IndependentMentions, memory_observation::entity_key};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
@@ -83,9 +83,6 @@ pub(super) fn query_observed_matches(index: &[Value], query: &str) -> Vec<Value>
         .take(2048)
         .flat_map(char::to_lowercase)
         .collect();
-    let words: HashSet<_> = query
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .collect();
     let ordered = mentions_list_order(&query);
     let mut terms = BTreeMap::<(&str, &str, &str), Vec<Value>>::new();
     for row in index {
@@ -110,27 +107,22 @@ pub(super) fn query_observed_matches(index: &[Value], query: &str) -> Vec<Value>
             }
         }
     }
-    let exact_offset = |value: &str| {
-        let value = value.to_lowercase();
-        if !value.is_ascii() {
-            return query.find(&value);
-        }
-        if !ordered && !words.contains(value.as_str()) {
-            return None;
-        }
-        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        query.match_indices(&value).find_map(|(start, hit)| {
-            let end = start + hit.len();
-            (!query[..start].ends_with(word) && !query[end..].starts_with(word)).then_some(start)
-        })
-    };
+    let normalized: Vec<_> = terms
+        .keys()
+        .map(|&(_, _, value)| value.to_lowercase())
+        .collect();
+    let mentions = IndependentMentions::new(&query, &normalized);
+    let offsets: Vec<_> = normalized
+        .iter()
+        .map(|value| mentions.first(value))
+        .collect();
     let exact_fields: HashSet<_> = terms
         .keys()
-        .filter_map(|&(part, field, value)| exact_offset(value).map(|_| (part, field)))
+        .zip(&offsets)
+        .filter_map(|(&(part, field, _), offset)| offset.map(|_| (part, field)))
         .collect();
     let mut matched = Vec::new();
-    for (&(part, field, value), ids) in &terms {
-        let exact = exact_offset(value);
+    for ((&(part, field, value), ids), exact) in terms.iter().zip(offsets) {
         let mut related = None;
         if ordered && exact.is_none() && exact_fields.contains(&(part, field)) {
             if let Some(head) = value
@@ -141,7 +133,7 @@ pub(super) fn query_observed_matches(index: &[Value], query: &str) -> Vec<Value>
                 // A reduplicated term is a weak lexical cue only. Keep the
                 // actual observed spelling, and never choose between labels.
                 let mention = format!("{head}{head}");
-                if let Some(offset) = query.find(&mention).filter(|_| {
+                if let Some(offset) = mentions.first_outside_exact(&mention).filter(|_| {
                     !terms.keys().any(|(domain, attribute, other)| {
                         *domain == part
                             && *attribute == field
@@ -246,6 +238,24 @@ mod tests {
         );
         assert_eq!(matches[0]["value"], "white pine");
         assert_eq!(matches[1]["value"], "red");
+    }
+
+    #[test]
+    fn literal_lookup_keeps_ambiguous_full_names_and_independent_other_fields() {
+        let row = |id, name, color| json!({"part":"gallery","entity":{"id":id,"name":name,"color":color}});
+        let index = [
+            row(1, "Amber Key", "silver"),
+            row(2, "Broken Amber Key", "orange"),
+            row(3, "Broken Amber Key", "white"),
+            row(4, "Map", "green"),
+        ];
+        let hits = query_observed_matches(&index, "What about the Broken Amber Key and green?");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0]["value"], "green");
+        assert_eq!(hits[1]["value"], "Broken Amber Key");
+        assert_eq!(hits[1]["identities"].as_array().unwrap().len(), 2);
+        let hits = query_observed_matches(&index, "Broken Amber Keyboard");
+        assert!(hits.is_empty());
     }
 
     #[test]

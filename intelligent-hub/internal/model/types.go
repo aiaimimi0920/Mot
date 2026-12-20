@@ -211,6 +211,7 @@ type ContextQueryReply struct {
 }
 
 type OriginPlayerEvent struct {
+	AuthenticatedRequestID string `json:"-"`
 	SlotID                string `json:"slot_id"`
 	Kind                  string `json:"kind"` // "presence_changed" | "emergency_stop" | "player_command" | "queue_approval" | "host_handoff"
 	Online                bool   `json:"online,omitempty"`
@@ -225,6 +226,8 @@ type OriginPlayerEvent struct {
 }
 
 type ProjectedContext struct {
+	ActionWindow string `json:"mot_action_window,omitempty"`
+	ActionWithdrawal bool `json:"mot_action_withdrawal,omitempty"`
 	SlotID                string                    `json:"slot_id"`
 	Epoch                 int64                     `json:"epoch"`
 	Rev                   int64                     `json:"rev"`
@@ -248,6 +251,7 @@ type QueueStep struct {
 }
 
 type MethodCallQueue struct {
+	ActionWindow string `json:"mot_action_window,omitempty"`
 	QueueID       string      `json:"queue_id"`
 	Epoch         int64       `json:"epoch"`
 	BasedOnRev    int64       `json:"based_on_rev"`

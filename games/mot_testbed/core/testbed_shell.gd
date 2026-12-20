@@ -4,17 +4,14 @@ extends Control
 ## and a clean 2-tab right sidebar (`伴玩` | `用例 (10)`) for 1-click visual & daily regression testing.
 
 const PixelSkin = MotTestbedTheme.PixelSkin
+const VoiceStatus = preload("res://core/voice_status.gd")
 const _VOICE_METER := [
 	"▯▯▯▯▯▯▯▯", "▮▯▯▯▯▯▯▯", "▮▮▯▯▯▯▯▯", "▮▮▮▯▯▯▯▯", "▮▮▮▮▯▯▯▯",
 	"▮▮▮▮▮▯▯▯", "▮▮▮▮▮▮▯▯", "▮▮▮▮▮▮▮▯", "▮▮▮▮▮▮▮▮",
 ]
-const _VOICE_ONLINE_TEXT := [
-	["● Sherpa 流式离线 · 仅按住 V 说话", "● Sherpa 流式离线 · 双模全开 (自由麦+按V)"],
-	["● 云端 STT · 仅按住 V 说话", "● 云端 STT · 双模全开 (自由麦+按V)"],
-	["● 本地 SAPI · 仅按住 V 说话", "● 本地 SAPI · 双模全开 (自由麦+按V)"],
-]
 
 var origin_url: String = "http://127.0.0.1:19210"
+var _origin_token := OS.get_environment("MOT_SESSION_ORIGIN_TOKEN")
 var slot_override: String = ""
 
 var sdk: G2AOriginSDK = null
@@ -26,6 +23,7 @@ var current_game_idx: int = 0
 var current_scene_idx: int = 0
 var active_scene: MotTestSceneBase = null
 var active_slot_id: String = ""
+var _retired_slot_epochs: Dictionary = {}
 
 var test_runner: MotSokobanNLTestRunner = null
 var memory_test_runner: MotMemoryNLTestRunner = null
@@ -66,6 +64,8 @@ var _status_bar_label: Label
 var _hint_bar_label: Label
 var _feedback_panel: PanelContainer
 var _feedback_label: Label
+var _voice_stop_feedback := ""
+var _live_feedback_mode := ""
 
 # Right sidebar mode switcher (`伴玩` vs `用例`)
 var _mode_bar: HBoxContainer
@@ -82,6 +82,8 @@ var _case_run_btns: Array[Button] = []
 var _primary_quick_box: VBoxContainer
 var _secondary_quick_grid: GridContainer
 var _cmd_input: LineEdit
+var _pending_text_request_id := ""
+var _pending_text_feedback := ""
 var _log_box: RichTextLabel
 
 func _ready() -> void:
@@ -89,6 +91,14 @@ func _ready() -> void:
 	_configure_window()
 
 	var env_url := OS.get_environment("MOT_ORIGIN_URL").strip_edges()
+	if OS.has_environment("MOT_SESSION_ORIGIN_TOKEN"):
+		OS.unset_environment("MOT_SESSION_ORIGIN_TOKEN")
+		var port := env_url.trim_prefix("http://127.0.0.1:")
+		if not MotVoiceCompanionController.valid_token(_origin_token) or not env_url.begins_with("http://127.0.0.1:") \
+				or port != str(port.to_int()) or port.to_int() < 1 or port.to_int() > 65535:
+			push_error("Invalid private Origin session")
+			get_tree().quit(1)
+			return
 	if env_url != "":
 		origin_url = env_url
 	slot_override = OS.get_environment("MOT_SLOT_ID").strip_edges()
@@ -96,6 +106,8 @@ func _ready() -> void:
 	_build_shell_ui()
 	_init_loopback_listener()
 	_init_voice_companion()
+	if not _origin_token.is_empty():
+		OS.unset_environment("MOT_VOICE_TOKEN")
 	_init_automated_test_runner()
 
 	var initial_pair := _resolve_initial_selection()
@@ -215,12 +227,14 @@ func _build_shell_ui() -> void:
 
 	var reset_btn := Button.new()
 	reset_btn.text = "重置"
+	reset_btn.tooltip_text = "重开当前场景，清除本局进度"
 	reset_btn.custom_minimum_size = Vector2(78, 42)
 	reset_btn.pressed.connect(_on_reset_scene_pressed)
 	nav_row.add_child(reset_btn)
 
 	var stop_btn := Button.new()
 	stop_btn.text = "停止"
+	stop_btn.tooltip_text = "停止伴玩动作与语音（Ctrl+Shift+F12）"
 	stop_btn.custom_minimum_size = Vector2(78, 42)
 	MotTestbedTheme.style_pixel_button(
 		stop_btn,
@@ -241,6 +255,7 @@ func _build_shell_ui() -> void:
 	_endpoint_btn.text = "● 连接中..."
 	_endpoint_btn.tooltip_text = "点击切换连接终端（聚合平台 19210 ⇄ 终端 CLI 19211）"
 	_endpoint_btn.custom_minimum_size = Vector2(175, 42)
+	_endpoint_btn.disabled = not _origin_token.is_empty()
 	_endpoint_btn.pressed.connect(_on_toggle_endpoint)
 	nav_row.add_child(_endpoint_btn)
 
@@ -342,6 +357,11 @@ func _build_shell_ui() -> void:
 	_play_controls_box.add_theme_constant_override("separation", 10)
 	right_vbox.add_child(_play_controls_box)
 
+	var quick_heading := Label.new()
+	quick_heading.text = "伴玩快捷指令 · 不直接操作牌桌或棋盘"
+	quick_heading.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_play_controls_box.add_child(quick_heading)
+
 	_primary_quick_box = VBoxContainer.new()
 	_primary_quick_box.add_theme_constant_override("separation", 8)
 	_play_controls_box.add_child(_primary_quick_box)
@@ -370,7 +390,7 @@ func _build_shell_ui() -> void:
 
 	_ptt_btn = Button.new()
 	_ptt_btn.text = "🎙 按住说话 (V)"
-	_ptt_btn.tooltip_text = "按住鼠标左键或键盘 V 键说话，松开即刻发送（伴玩说话时按住可直接打断！）"
+	_ptt_btn.tooltip_text = "按住此按钮或 V 键说话。松开后结束录音，有识别结果才会尝试发送给伴玩。"
 	_ptt_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_ptt_btn.custom_minimum_size = Vector2(0, 40)
 	_ptt_btn.add_theme_font_size_override("font_size", 16)
@@ -379,15 +399,19 @@ func _build_shell_ui() -> void:
 	_ptt_btn.button_up.connect(_end_ptt_interaction)
 	voice_btn_row.add_child(_ptt_btn)
 
-	_vad_btn = Button.new()
-	_vad_btn.text = "🟢 自由麦"
-	_vad_btn.tooltip_text = "自由麦自动检测收音（支持伴玩播报中随时开口打断 Barge-in；可随时切换为仅按住 V 说话）"
+	var mic_menu := MenuButton.new()
+	_vad_btn = mic_menu
+	_vad_btn.text = "麦克风关"
+	_vad_btn.tooltip_text = "选择本次收音模式。仅按 V 也会打开麦克风保留短暂预录；选择关闭可停止采集。"
 	_vad_btn.custom_minimum_size = Vector2(104, 40)
 	_vad_btn.add_theme_font_size_override("font_size", 15)
-	_vad_btn.pressed.connect(func():
-		if voice_ctrl != null:
-			voice_ctrl.toggle_hands_free()
-			_refresh_voice_ui()
+	var menu := mic_menu.get_popup()
+	menu.add_item("关闭麦克风", 0)
+	menu.add_item("开启麦克风，仅按住 V 发送", 1)
+	menu.add_item("开启自由麦，自动识别并发送", 2)
+	menu.id_pressed.connect(func(id: int):
+		if voice_ctrl != null and id >= 0 and id <= 2:
+			voice_ctrl.set_interaction_mode(["off", "push_to_talk_only", "dual_active"][id])
 	)
 	voice_btn_row.add_child(_vad_btn)
 
@@ -426,10 +450,11 @@ func _build_shell_ui() -> void:
 	_play_controls_box.add_child(input_row)
 
 	_cmd_input = LineEdit.new()
+	_cmd_input.keep_editing_on_text_submit = true
 	_cmd_input.placeholder_text = "输入伴玩指令..."
 	_cmd_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_cmd_input.custom_minimum_size = Vector2(0, 44)
-	_cmd_input.text_submitted.connect(func(txt: String): _send_player_command(txt))
+	_cmd_input.text_submitted.connect(func(txt: String): _send_player_command(txt, true))
 	input_row.add_child(_cmd_input)
 
 	var send_btn := Button.new()
@@ -442,7 +467,7 @@ func _build_shell_ui() -> void:
 		Color("#1E3A8A"),
 		Color("#60A5FA")
 	)
-	send_btn.pressed.connect(func(): _send_player_command(_cmd_input.text))
+	send_btn.pressed.connect(func(): _send_player_command(_cmd_input.text, true))
 	input_row.add_child(send_btn)
 
 	# Tab B: Automated 10-Case Test Suite Drawer (hidden by default to keep main UI minimal!)
@@ -532,6 +557,7 @@ func _build_shell_ui() -> void:
 
 func _init_loopback_listener() -> void:
 	listener = G2ALoopbackServer.new()
+	listener.shared_token = _origin_token
 	add_child(listener)
 	execute_url = listener.start_listener()
 
@@ -543,10 +569,11 @@ func _init_voice_companion() -> void:
 	)
 	voice_ctrl.partial_subtitle_changed.connect(func(ptxt: String, mode_str: String):
 		var tag := "按住说话" if mode_str == "push_to_talk" else "自由麦"
-		_set_feedback("🎙 正在听 (%s)：「%s…」" % [tag, ptxt], false)
+		_set_feedback("🎙 正在听 (%s)：「%s…」" % [tag, ptxt], false, mode_str)
 	)
 	voice_ctrl.utterance_committed.connect(_on_voice_utterance_committed)
 	voice_ctrl.barge_in_triggered.connect(_on_voice_barge_in)
+	voice_ctrl.tts_stop_outcome_changed.connect(_on_voice_stop_outcome)
 	voice_ctrl.tts_speaking_changed.connect(func(_speaking: bool, _txt: String):
 		_refresh_voice_ui()
 	)
@@ -555,6 +582,11 @@ func _init_voice_companion() -> void:
 func _input(event: InputEvent) -> void:
 	if event is InputEventKey:
 		var kev := event as InputEventKey
+		if kev.keycode == KEY_F12 and kev.ctrl_pressed and kev.shift_pressed and not kev.alt_pressed and not kev.meta_pressed:
+			get_viewport().set_input_as_handled()
+			if kev.pressed and not kev.echo:
+				_on_emergency_stop_pressed()
+			return
 		if kev.keycode == KEY_V and not kev.pressed and _key_v_ptt_active:
 			_key_v_ptt_active = false
 			_end_ptt_interaction()
@@ -572,17 +604,28 @@ func _input(event: InputEvent) -> void:
 func _begin_ptt_interaction() -> void:
 	if voice_ctrl == null:
 		return
+	if voice_ctrl.scene_reset_pending():
+		_set_feedback("正在切换收音场景，请稍后重新按住说话", true)
+		return
+	if not voice_ctrl.online or voice_ctrl.interaction_mode == "off":
+		_set_feedback("请先在麦克风菜单中开启收音" if voice_ctrl.online else VoiceStatus.OFFLINE_RECOVERY, true)
+		return
 	_ptt_stop_sent = sdk != null and (not sdk._in_flight_steps.is_empty() or voice_ctrl.tts_speaking)
 	if _ptt_stop_sent:
 		sdk.report_emergency_stop()
 	voice_ctrl.start_push_to_talk()
-	_set_feedback("🎙 正在收音（松开 V 键或按钮立即发送）…", false)
+	if voice_ctrl.ptt_held:
+		_set_feedback(VoiceStatus.HOLD_PROMPT, false, "push_to_talk")
 	_refresh_voice_ui()
 
 func _end_ptt_interaction() -> void:
 	if voice_ctrl == null:
 		return
-	voice_ctrl.stop_push_to_talk()
+	if voice_ctrl.ptt_held:
+		# Keep an existing partial visible until the final arrives.
+		if _feedback_label != null and _feedback_label.text == VoiceStatus.HOLD_PROMPT:
+			_set_feedback("本次按住说话已结束", false)
+		voice_ctrl.stop_push_to_talk()
 	_refresh_voice_ui()
 
 func _on_voice_barge_in(reason: String) -> void:
@@ -622,14 +665,23 @@ func _on_voice_utterance_committed(transcript: String, trigger_mode: String, asr
 func _refresh_voice_ui() -> void:
 	if _ptt_btn == null or voice_ctrl == null:
 		return
-	if voice_ctrl.ptt_held or (voice_ctrl.capturing and voice_ctrl.capture_mode == "push_to_talk"):
+	if VoiceStatus.retired(voice_ctrl, _live_feedback_mode):
+		_set_feedback("本次收音已结束", false)
+	if voice_ctrl.ptt_held:
 		_set_button_visual(_ptt_btn, "🔴 松开发送...", PixelSkin.PTT_HELD)
+	elif voice_ctrl.capturing and voice_ctrl.capture_mode == "push_to_talk":
+		_set_button_visual(_ptt_btn, "等待识别…", PixelSkin.MUTED)
 	elif voice_ctrl.capturing and voice_ctrl.capture_mode == "hands_free_vad":
 		_set_button_visual(_ptt_btn, "🎙 正在听 (或按V)", PixelSkin.PTT_LISTENING)
 	else:
 		_set_button_visual(_ptt_btn, "🎙 按住说话 (V)", PixelSkin.PTT_IDLE)
 
-	if voice_ctrl.hands_free_enabled:
+	_vad_btn.disabled = not voice_ctrl.online
+	if not voice_ctrl.online:
+		_set_button_visual(_vad_btn, "未连接", PixelSkin.MUTED)
+	elif voice_ctrl.interaction_mode == "off":
+		_set_button_visual(_vad_btn, "麦克风关", PixelSkin.MUTED)
+	elif voice_ctrl.hands_free_enabled:
 		_set_button_visual(_vad_btn, "🟢 自由麦", PixelSkin.GREEN)
 	else:
 		_set_button_visual(_vad_btn, "⚪ 仅按V", PixelSkin.MUTED)
@@ -646,14 +698,8 @@ func _refresh_voice_ui() -> void:
 		_set_label_visual(_voice_level_label, _VOICE_METER[bars], Color("#4ADE80") if voice_ctrl.capturing else Color("#38BDF8"))
 
 	if _voice_status_label != null:
-		if not voice_ctrl.online:
-			_set_label_visual(_voice_status_label, "○ 本地语音引擎未连接 (19450)", Color("#FBBF24"))
-		elif voice_ctrl.tts_speaking:
-			_set_label_visual(_voice_status_label, "🔊 伴玩说话中 · 随时开口或按 V 即刻打断", Color("#FDE68A"))
-		else:
-			var route := voice_ctrl.active_asr_route
-			var route_index := 0 if route.contains("sherpa") else (1 if route.contains("cloud") else 2)
-			_set_label_visual(_voice_status_label, _VOICE_ONLINE_TEXT[route_index][int(voice_ctrl.hands_free_enabled)], Color("#A7F3D0"))
+		var status := VoiceStatus.describe(voice_ctrl)
+		_set_label_visual(_voice_status_label, status[0], status[1])
 
 func _set_button_visual(btn: Button, txt: String, skin: MotTestbedTheme.PixelSkin) -> void:
 	if btn.text != txt:
@@ -1055,6 +1101,19 @@ func _populate_subscene_dropdown(game_idx: int, selected_scene_idx: int) -> void
 		_subscene_selector.select(clampi(selected_scene_idx, 0, total - 1))
 	_prev_scene_btn.disabled = total <= 1
 	_next_scene_btn.disabled = total <= 1
+	_update_subscene_navigation_labels()
+
+func _update_subscene_navigation_labels() -> void:
+	var total := _subscene_selector.item_count
+	if total <= 1:
+		_prev_scene_btn.tooltip_text = ""
+		_next_scene_btn.tooltip_text = ""
+		return
+	var current := _subscene_selector.selected
+	var prev_title := _subscene_selector.get_item_text(posmod(current - 1, total))
+	var next_title := _subscene_selector.get_item_text(posmod(current + 1, total))
+	_prev_scene_btn.tooltip_text = ("循环到最后一关：" if current == 0 else "上一关：") + prev_title
+	_next_scene_btn.tooltip_text = ("循环到第一关：" if current == total - 1 else "下一关：") + next_title
 
 func _select_and_mount(game_idx: int, scene_idx: int, force_rebuild_dropdown: bool) -> void:
 	if MotSceneRegistry.game_count() == 0:
@@ -1065,7 +1124,35 @@ func _select_and_mount(game_idx: int, scene_idx: int, force_rebuild_dropdown: bo
 	if total_scenes == 0:
 		return
 	var target_scene_idx := clampi(scene_idx, 0, total_scenes - 1)
-	var game_changed := (target_game_idx != current_game_idx) or force_rebuild_dropdown
+	var game_changed := (target_game_idx != current_game_idx) or force_rebuild_dropdown or not is_instance_valid(active_scene)
+
+	var game_entry := MotSceneRegistry.get_game(target_game_idx)
+	var scene_entry := MotSceneRegistry.get_scene(target_game_idx, target_scene_idx)
+	var scene_path := str(scene_entry.get("scene_path", ""))
+	var desired_slot := slot_override if slot_override != "" else str(game_entry.get("slot_id", "slot-mot-testbed"))
+	var gid := str(game_entry.get("game_id", ""))
+
+	# Validate the replacement before changing selection, voice input, or SDK state.
+	var packed: PackedScene = null
+	if not scene_path.is_empty() and ResourceLoader.exists(scene_path, "PackedScene"):
+		packed = load(scene_path) as PackedScene
+	var inst: Node = null
+	if packed != null and packed.can_instantiate():
+		inst = packed.instantiate()
+	if not (inst is MotTestSceneBase):
+		if inst != null:
+			inst.free()
+		if not is_instance_valid(active_scene):
+			# Startup has no previous mounted scene; leave the requested game navigable.
+			current_game_idx = target_game_idx
+			current_scene_idx = target_scene_idx
+			_game_selector.select(current_game_idx)
+			_populate_subscene_dropdown(current_game_idx, current_scene_idx)
+		else:
+			_game_selector.select(current_game_idx)
+			_subscene_selector.select(current_scene_idx)
+		_set_feedback("场景加载失败: " + scene_path, true)
+		return
 
 	current_game_idx = target_game_idx
 	current_scene_idx = target_scene_idx
@@ -1075,12 +1162,7 @@ func _select_and_mount(game_idx: int, scene_idx: int, force_rebuild_dropdown: bo
 		_populate_subscene_dropdown(current_game_idx, current_scene_idx)
 	else:
 		_subscene_selector.select(current_scene_idx)
-
-	var game_entry := MotSceneRegistry.get_game(current_game_idx)
-	var scene_entry := MotSceneRegistry.get_scene(current_game_idx, current_scene_idx)
-	var scene_path := str(scene_entry.get("scene_path", ""))
-	var desired_slot := slot_override if slot_override != "" else str(game_entry.get("slot_id", "slot-mot-testbed"))
-	var gid := str(game_entry.get("game_id", ""))
+		_update_subscene_navigation_labels()
 
 	var has_suite := (gid in ["sokoban", "memory_match", "treasure_chest", "minesweeper", "rune_cipher", "gomoku", "blackjack", "dungeon_extraction", "pixel_merchant", "lights_out", "hanoi_tower", "card_24", "nim_stones", "water_jugs", "connect_four", "arcane_expedition"])
 	if game_changed and has_suite:
@@ -1091,18 +1173,9 @@ func _select_and_mount(game_idx: int, scene_idx: int, force_rebuild_dropdown: bo
 			_switch_sidebar_tab(false)
 
 	if active_scene != null and is_instance_valid(active_scene):
+		_reset_scene_input()
 		active_scene.queue_free()
 		active_scene = null
-
-	var packed := load(scene_path) as PackedScene
-	if packed == null:
-		_set_feedback("场景加载失败: " + scene_path, true)
-		return
-
-	var inst := packed.instantiate()
-	if not (inst is MotTestSceneBase):
-		inst.queue_free()
-		return
 
 	active_scene = inst as MotTestSceneBase
 	active_scene.status_updated.connect(_on_scene_status_updated)
@@ -1131,7 +1204,7 @@ func _select_and_mount(game_idx: int, scene_idx: int, force_rebuild_dropdown: bo
 		elif gid == "dungeon_extraction":
 			_hint_bar_label.text = "WASD 移动 · Space/E 拾取 · Enter 登梯撤离"
 		elif gid == "blackjack":
-			_hint_bar_label.text = "点击底部【要牌 / 停牌 / 双倍】或交由伴玩决策"
+			_hint_bar_label.text = "手动出牌：点击牌桌底部【要牌 / 停牌 / 双倍】"
 		elif gid == "gomoku":
 			_hint_bar_label.text = "鼠标左键点击棋盘交叉点落黑子"
 		elif gid == "rune_cipher":
@@ -1141,9 +1214,11 @@ func _select_and_mount(game_idx: int, scene_idx: int, force_rebuild_dropdown: bo
 		elif gid == "treasure_chest":
 			_hint_bar_label.text = "鼠标点击宝箱开启 · 再点合上"
 		elif gid == "memory_match":
-			_hint_bar_label.text = "鼠标点击卡牌翻面"
+			_hint_bar_label.text = "手动翻牌：点击背面卡牌；未配对的两张牌盖回后可继续"
 		elif gid == "switch_maze":
 			_hint_bar_label.text = "WASD 移动 · E 拉杆"
+		elif gid == "sokoban":
+			_hint_bar_label.text = "WASD / 方向键移动 · 将箱子推到目标格 · 卡住可点上方「重置」"
 		else:
 			_hint_bar_label.text = "WASD / 方向键移动"
 
@@ -1169,7 +1244,8 @@ func _select_and_mount(game_idx: int, scene_idx: int, force_rebuild_dropdown: bo
 		sdk = G2AOriginSDK.new()
 		sdk.slot_id = active_slot_id
 		sdk.hub_origin_url = origin_url
-		sdk.current_epoch = maxi(int(Time.get_unix_time_from_system()), 1)
+		sdk.origin_token = _origin_token
+		sdk.current_epoch = maxi(int(Time.get_unix_time_from_system()), int(_retired_slot_epochs.get(active_slot_id, 0)) + 1)
 		add_child(sdk)
 
 		listener.origin_sdk = sdk
@@ -1189,6 +1265,9 @@ func _retire_current_sdk() -> void:
 		sdk = null
 		return
 	var retiring := sdk
+	_retired_slot_epochs[retiring.slot_id] = maxi(
+		retiring.current_epoch, int(_retired_slot_epochs.get(retiring.slot_id, 0))
+	)
 	sdk = null
 	if retiring.outbound_accepted.is_connected(_on_sdk_accepted):
 		retiring.outbound_accepted.disconnect(_on_sdk_accepted)
@@ -1218,6 +1297,7 @@ func _rebuild_quick_commands(commands: Array) -> void:
 		var is_primary := bool(item.get("primary", false))
 		var btn := Button.new()
 		btn.text = label_txt
+		btn.tooltip_text = "发送给伴玩：" + cmd_txt
 		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		btn.custom_minimum_size = Vector2(0, 48 if is_primary else 42)
 		if is_primary:
@@ -1235,21 +1315,28 @@ func _rebuild_quick_commands(commands: Array) -> void:
 			btn.add_theme_font_size_override("font_size", 16)
 			btn.clip_text = true
 			btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-			btn.tooltip_text = cmd_txt
 			btn.pressed.connect(func(): _send_player_command(cmd_txt))
 			_secondary_quick_grid.add_child(btn)
 
-func _send_player_command(raw_text: String) -> void:
+func _send_player_command(raw_text: String, consume_draft: bool = false) -> void:
 	var cleaned := raw_text.strip_edges()
 	if cleaned == "" or sdk == null:
 		return
-	if _cmd_input != null:
-		_cmd_input.text = ""
-		_cmd_input.release_focus()
+	if sdk.player_event_delivery_needs_reconciliation():
+		_set_feedback("文字指令未发送：上条指令送达状态未知，请先检查伴玩连接", true)
+		return
 	sdk.attach_audio_segment({}, false)
 	_append_log("你 ▸ " + cleaned)
-	sdk.report_player_command(cleaned)
-	_set_feedback("执行中：" + cleaned, false)
+	_pending_text_request_id = "gd-text-%d-%d" % [get_instance_id(), Time.get_ticks_usec()]
+	_pending_text_feedback = "正在发送：" + cleaned
+	_set_feedback(_pending_text_feedback, false)
+	if not sdk.report_player_command(cleaned, _pending_text_request_id):
+		_pending_text_request_id = ""
+		_set_feedback("文字指令未发送：请检查伴玩连接与授权", true)
+		return
+	if consume_draft and _cmd_input != null:
+		_cmd_input.clear()
+		_cmd_input.release_focus()
 
 func _on_reset_scene_pressed() -> void:
 	if active_scene == null:
@@ -1261,22 +1348,45 @@ func _on_scene_epoch_reset_requested(reason: String) -> void:
 	_advance_sdk_epoch(reason if reason != "" else "已重置")
 
 func _advance_sdk_epoch(reason: String) -> void:
+	_reset_scene_input()
 	if sdk == null:
 		return
 	sdk.advance_epoch()
 	_append_log("↺ " + reason)
 
 func _on_emergency_stop_pressed() -> void:
+	_reset_scene_input()
 	_stop_any_running_tests(true)
-	if voice_ctrl != null:
-		voice_ctrl.stop_tts()
-	if sdk == null:
+	if sdk != null:
+		sdk.report_emergency_stop()
+		_append_log("■ 已请求停止伴玩动作")
+	if voice_ctrl == null:
+		_set_feedback("已请求停止伴玩动作" if sdk != null else "没有可用的伴玩连接", true)
 		return
-	sdk.report_emergency_stop()
-	_set_feedback("已停止当前动作与语音", true)
-	_append_log("■ 已停止伴玩队列与播报")
+	_voice_stop_feedback = "已请求停止播报"
+	_set_feedback(_voice_stop_feedback, true)
+	voice_ctrl.stop_tts()
+
+func _on_voice_stop_outcome(state: String) -> void:
+	if _voice_stop_feedback.is_empty() or _feedback_label == null or _feedback_label.text != _voice_stop_feedback:
+		return
+	match state:
+		"pending":
+			return
+		"acknowledged":
+			_set_feedback("语音服务已确认收到停止播报指令", false)
+		"rejected":
+			_set_feedback("语音服务拒绝了停止播报指令", true)
+		"unknown":
+			_set_feedback("停止播报尚未确认", true)
+		_:
+			return
+	_voice_stop_feedback = ""
 
 func _on_toggle_endpoint() -> void:
+	if not _origin_token.is_empty():
+		return
+	_reset_scene_input()
 	_stop_any_running_tests(true)
 	if origin_url.ends_with(":19210"):
 		origin_url = "http://127.0.0.1:19211"
@@ -1290,13 +1400,23 @@ func _on_toggle_endpoint() -> void:
 	sdk.publish_capabilities_and_baseline(execute_url)
 	sdk.report_player_presence(true, 1)
 
-func _on_sdk_accepted(_operation: String, _req_id: String, _payload: Dictionary) -> void:
+func _on_sdk_accepted(_operation: String, req_id: String, _payload: Dictionary) -> void:
+	if _operation == "origin.player_event" and _payload.get("kind") == "player_command" \
+			and not req_id.is_empty() and req_id == _pending_text_request_id:
+		_pending_text_request_id = ""
+		if _feedback_label != null and _feedback_label.text == _pending_text_feedback:
+			_set_feedback("伴玩服务已接收请求", false)
 	if not hub_connected:
 		hub_connected = true
 		_update_endpoint_pill("● " + _endpoint_short_name(), true)
 		_append_log("✓ 已连接 " + _endpoint_short_name())
 
-func _on_sdk_failed(operation: String, _req_id: String, _payload: Dictionary, status: int, _transport: int) -> void:
+func _on_sdk_failed(operation: String, req_id: String, payload: Dictionary, status: int, _transport: int) -> void:
+	if operation == "origin.player_event" and payload.get("kind") == "player_command" \
+			and req_id != "" and req_id == _pending_text_request_id:
+		_pending_text_request_id = ""
+		if _feedback_label != null and _feedback_label.text == _pending_text_feedback:
+			_set_feedback("文字指令送达状态未知：请先检查伴玩连接，避免重复发送", true)
 	hub_connected = false
 	_update_endpoint_pill("○ 离线 " + _endpoint_short_name(), false)
 	_append_log("! 连接失败 (%s %d)" % [operation, status])
@@ -1314,7 +1434,8 @@ func _on_scene_status_updated(text: String) -> void:
 	if _status_bar_label != null:
 		_status_bar_label.text = text
 
-func _set_feedback(msg: String, is_blocked: bool) -> void:
+func _set_feedback(msg: String, is_blocked: bool, live_mode: String = "") -> void:
+	_live_feedback_mode = live_mode
 	if _feedback_label != null:
 		_set_label_visual(_feedback_label, msg, Color("#FFE4E6") if is_blocked else Color("#E0F2FE"))
 	if _feedback_panel != null:
@@ -1337,13 +1458,27 @@ func _append_log(line: String) -> void:
 	if _log_box != null:
 		_log_box.append_text(line + "\n")
 
+func _reset_scene_input() -> void:
+	_voice_stop_feedback = ""
+	_pending_text_request_id = ""
+	_key_v_ptt_active = false
+	if is_instance_valid(voice_ctrl):
+		voice_ctrl.reset_scene_input()
+		if _live_feedback_mode != "":
+			_set_feedback("本次收音已结束", false)
+		_refresh_voice_ui()
+
+func _cancel_scene_ptt() -> void:
+	_key_v_ptt_active = false
+	if is_instance_valid(voice_ctrl):
+		voice_ctrl.cancel_push_to_talk()
+		_refresh_voice_ui()
+
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
-		_key_v_ptt_active = false
-		if is_instance_valid(voice_ctrl):
-			voice_ctrl.cancel_push_to_talk()
-			_refresh_voice_ui()
+		_cancel_scene_ptt()
 	elif what == NOTIFICATION_WM_CLOSE_REQUEST:
+		_cancel_scene_ptt()
 		if sdk != null and is_instance_valid(sdk):
 			sdk.report_player_presence(false, 0)
 		if listener != null and is_instance_valid(listener):

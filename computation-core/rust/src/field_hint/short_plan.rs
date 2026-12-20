@@ -2,12 +2,14 @@
 //! transitions are hypothetical and must be projected again on a fresh turn.
 use super::constraints::digit;
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
 mod appointment;
 pub(super) mod approach;
+pub(super) mod estimate;
 mod interlock;
-mod pair;
+pub(super) mod pair;
+pub(super) mod priority;
 pub(super) mod retrieval;
+mod search;
 
 type Basis = (&'static str, i64);
 type Step = (&'static str, Basis);
@@ -115,47 +117,61 @@ fn photographs(t: &Value, text: &str, time: i64, legal: &[String]) -> Option<Ste
     let (delay, tail) = number(tail, "", "拍，观测必须安静并消耗")?;
     let (cost, tail) = number(tail, "", "格电。要拍")?;
     let (goal, tail) = number(tail, "", "张。")?;
+    // The legacy brief assumes charging only in quiet; do not extrapolate
+    // repeatable charging from buttons or meter readings alone.
+    let reset_while_noisy = match tail {
+        "" => false,
+        "可连续发电；每次发电都会重新计时。" => true,
+        _ => return None,
+    };
     let start = (meter(t, "电")?, meter(t, "噪声")?, goal - meter(t, "照片")?);
-    if !tail.is_empty() || gain == 0 || cost == 0 || start.2 <= 0 || start.1 > delay {
+    if gain == 0 || cost == 0 || start.2 <= 0 || start.1 > delay {
         return None;
     }
     // Breadth first: minimize turns, prefer work to charging when equally
     // feasible. No idle self-loop or charge beyond the unfinished workload.
-    let mut q = VecDeque::from([(start, 0, None)]);
-    let mut seen = HashSet::from([start]);
-    while let Some(((power, noise, left), depth, first)) = q.pop_front() {
-        if left == 0 {
-            return first;
-        }
-        if depth + left > time {
-            continue;
-        }
-        for (ok, name, next, basis) in [
-            (
-                noise == 0 && power >= cost,
-                "拍摄",
-                (power - cost, 0, left - 1),
-                ("电", start.0),
-            ),
-            (
-                noise > 0,
-                "静候",
-                (power, noise - 1, left),
-                ("噪声", start.1),
-            ),
-            (
-                noise == 0 && power < cost * left,
-                "发电",
-                (power + gain, delay, left),
-                ("电", start.0),
-            ),
-        ] {
-            if ok && (depth != 0 || legal.iter().any(|s| s == name)) && seen.insert(next) {
-                q.push_back((next, depth + 1, first.or(Some((name, basis)))));
-            }
-        }
+    let (power, noise, left) = start;
+    let shortage = (cost * left - power).max(0);
+    // Each missing charge costs a turn. If any charge is needed, at
+    // least its final cooldown must elapse before the last photograph.
+    // Charge resets may overlap other cooldowns, so do not sum them here.
+    let charges = (shortage + gain - 1) / gain;
+    let quiet_turns = if charges > 0 { delay } else { noise };
+    if left + charges + quiet_turns > time {
+        return None;
     }
-    None
+    // With enough power, charge edges are disabled and shooting keeps
+    // power sufficient. Waiting out current noise and then shooting is
+    // the only route; decide() still checks the current legal mask.
+    if charges == 0 {
+        return Some(if noise > 0 {
+            ("静候", ("噪声", noise))
+        } else {
+            ("拍摄", ("电", power))
+        });
+    }
+    let route = search::shortest(
+        start,
+        time,
+        legal,
+        |s| s.2 == 0,
+        |(power, noise, left)| {
+            [
+                (noise == 0 && power >= cost).then_some(("拍摄", (power - cost, 0, left - 1))),
+                (noise > 0).then_some(("静候", (power, noise - 1, left))),
+                ((noise == 0 || reset_while_noisy) && power < cost * left)
+                    .then_some(("发电", (power + gain, delay, left))),
+            ]
+            .into_iter()
+            .flatten()
+        },
+    )?;
+    let basis = if route.first == "静候" {
+        ("噪声", start.1)
+    } else {
+        ("电", start.0)
+    };
+    Some((route.first, basis))
 }
 
 #[cfg(test)]
@@ -192,7 +208,14 @@ mod tests {
         t["state"]["噪声"] = json!(2);
         t["state"]["电"] = json!(4);
         assert_eq!(hint(&t, &mask).as_deref(), Some("静候"));
+        assert!(hint(&t, &["发电", "拍摄"]).is_none());
+        t["remaining"] = json!(3);
+        assert!(hint(&t, &mask).is_none());
+        t["remaining"] = json!(4);
+        assert_eq!(hint(&t, &mask).as_deref(), Some("静候"));
+        t["remaining"] = json!(5);
         t["state"]["噪声"] = json!(0);
+        assert!(hint(&t, &["发电", "静候"]).is_none());
         assert_eq!(hint(&t, &mask).as_deref(), Some("拍摄"));
         t["objective"] =
             json!("发电机给电池充三格但振动延续两拍，观测必须安静并消耗四格电。要拍两张。");
