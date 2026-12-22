@@ -35,7 +35,9 @@ impl<'a> IndependentMentions<'a> {
     }
 
     pub(super) fn first_outside_exact(&self, term: &str) -> Option<usize> {
-        offsets(self.query, term).find(|&start| self.covering_end[start] < start + term.len())
+        // The prefix maximum at the last byte includes exact terms starting
+        // inside the candidate. Only a wholly disjoint interval is evidence.
+        offsets(self.query, term).find(|&start| self.covering_end[start + term.len() - 1] <= start)
     }
 }
 
@@ -43,14 +45,45 @@ fn offsets<'a>(query: &'a str, term: &'a str) -> impl Iterator<Item = usize> + '
     // ASCII identifiers and words have explicit boundaries. Other scripts
     // can appear without separators, so only check the ASCII edges.
     let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
-    query.match_indices(term).filter_map(move |(start, hit)| {
-        let end = start + hit.len();
+    // match_indices skips overlapping hits. A repeated name or a weak cue
+    // can start again one character after the rejected occurrence.
+    let mut from = 0;
+    let first = term.chars().next();
+    let last = term.chars().next_back();
+    std::iter::from_fn(move || {
+        let width = first?.len_utf8();
+        let start = from + query[from..].find(term)?;
+        from = start + width;
+        Some(start)
+    })
+    .filter(move |&start| {
+        let end = start + term.len();
         let boundary = |neighbor: Option<char>, edge: Option<char>| {
             !edge.is_some_and(word) || !neighbor.is_some_and(word)
         };
-        (!hit.is_empty()
-            && boundary(query[..start].chars().next_back(), hit.chars().next())
-            && boundary(query[end..].chars().next(), hit.chars().next_back()))
-        .then_some(start)
+        boundary(query[..start].chars().next_back(), first)
+            && boundary(query[end..].chars().next(), last)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weak_cues_respect_overlapping_exact_hits_and_ascii_edges() {
+        let mentions =
+            IndependentMentions::new("松松松树 松树 old_keykey key", ["松松", "old_key"]);
+        assert_eq!(
+            mentions.first_outside_exact("松树"),
+            Some("松松松树 ".len())
+        );
+        assert_eq!(
+            mentions.first_outside_exact("key"),
+            Some("松松松树 松树 old_keykey ".len())
+        );
+        assert_eq!(mentions.first_outside_exact(""), None);
+        let mentions = IndependentMentions::new("雪松松松", ["雪松"]);
+        assert_eq!(mentions.first_outside_exact("松松"), Some("雪松".len()));
+    }
 }

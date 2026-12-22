@@ -3,9 +3,22 @@ use std::collections::HashSet;
 
 type Terms = HashSet<String>;
 
+#[cfg(test)]
+#[path = "memory_lexical_tests.rs"]
+mod tests;
+
 #[inline]
 fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0x20000..=0x2fa1f)
+}
+
+fn prefix(text: &str, chars: usize) -> &str {
+    if text.len() <= chars {
+        return text;
+    }
+    text.char_indices()
+        .nth(chars)
+        .map_or(text, |(end, _)| &text[..end])
 }
 
 fn visit_tokens(
@@ -15,172 +28,84 @@ fn visit_tokens(
     word: &mut String,
     mut on_token: impl FnMut(&str),
 ) -> usize {
-    word.clear();
-    let mut count = 0usize;
-    let mut previous_cjk: Option<char> = None;
-    let mut cjk_paired = false;
-    let mut cjk_buf = [0u8; 8];
-    if text.len() <= char_limit {
-        let bytes = text.as_bytes();
-        let mut i = 0usize;
+    let text = prefix(text, char_limit);
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut count = 0;
+    while i < bytes.len() && count < token_limit {
+        let start = i;
+        let mut fold = false;
         while i < bytes.len() {
-            if count >= token_limit {
-                return count;
-            }
-            if word.is_empty() && previous_cjk.is_none() && bytes[i] < 0x80 {
-                while i < bytes.len()
-                    && bytes[i] < 0x80
-                    && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                {
-                    i += 1;
-                }
-                if i >= bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii() {
+                if !(b.is_ascii_alphanumeric() || b == b'_') {
                     break;
                 }
-                if bytes[i] < 0x80 {
-                    let start = i;
-                    let mut has_upper = false;
-                    while i < bytes.len()
-                        && bytes[i] < 0x80
-                        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                    {
-                        has_upper |= bytes[i].is_ascii_uppercase();
-                        i += 1;
-                    }
-                    if i == bytes.len() || bytes[i] < 0x80 {
-                        if !has_upper {
-                            on_token(&text[start..i]);
-                        } else {
-                            for &b in &bytes[start..i] {
-                                word.push(b.to_ascii_lowercase() as char);
-                            }
-                            on_token(word.as_str());
-                            word.clear();
-                        }
-                        count += 1;
-                        continue;
-                    }
-                    for &b in &bytes[start..i] {
-                        word.push(b.to_ascii_lowercase() as char);
-                    }
-                }
-            }
-            let c = if bytes[i] < 0x80 {
-                let ch = bytes[i] as char;
+                fold |= b.is_ascii_uppercase();
                 i += 1;
-                ch
             } else {
-                let ch = text[i..].chars().next().expect("valid UTF-8 slice");
-                i += ch.len_utf8();
-                ch
-            };
-            if is_cjk(c) {
-                if !word.is_empty() {
-                    on_token(word.as_str());
-                    word.clear();
-                    count += 1;
+                let c = text[i..].chars().next().unwrap();
+                if is_cjk(c) || !c.is_alphanumeric() {
+                    break;
                 }
-                if let Some(previous) = previous_cjk {
-                    if count < token_limit {
-                        let n1 = previous.encode_utf8(&mut cjk_buf).len();
-                        let n2 = c.encode_utf8(&mut cjk_buf[n1..]).len();
-                        let bigram =
-                            std::str::from_utf8(&cjk_buf[..n1 + n2]).expect("valid CJK UTF-8");
-                        on_token(bigram);
-                        count += 1;
-                    }
-                    cjk_paired = true;
+                fold = true;
+                i += c.len_utf8();
+            }
+        }
+        if start != i {
+            let raw = &text[start..i];
+            if fold {
+                word.clear();
+                if raw.is_ascii() {
+                    word.push_str(raw);
+                    word.make_ascii_lowercase();
                 } else {
-                    cjk_paired = false;
+                    word.extend(raw.chars().flat_map(char::to_lowercase));
                 }
-                previous_cjk = Some(c);
+                on_token(word);
             } else {
-                if let Some(solo) = previous_cjk.take() {
-                    if !cjk_paired && count < token_limit {
-                        let n1 = solo.encode_utf8(&mut cjk_buf).len();
-                        let uni = std::str::from_utf8(&cjk_buf[..n1]).expect("valid CJK UTF-8");
-                        on_token(uni);
-                        count += 1;
-                    }
-                    cjk_paired = false;
-                }
-                if c.is_alphanumeric() || c == '_' {
-                    if c.is_ascii() {
-                        word.push(c.to_ascii_lowercase());
-                    } else {
-                        word.extend(c.to_lowercase());
-                    }
-                } else if !word.is_empty() && count < token_limit {
-                    on_token(word.as_str());
-                    word.clear();
-                    count += 1;
-                }
+                on_token(raw);
             }
-        }
-        if let Some(solo) = previous_cjk.take() {
-            if !cjk_paired && count < token_limit {
-                let n1 = solo.encode_utf8(&mut cjk_buf).len();
-                let uni = std::str::from_utf8(&cjk_buf[..n1]).expect("valid CJK UTF-8");
-                on_token(uni);
-                count += 1;
-            }
-        }
-        if !word.is_empty() && count < token_limit {
-            on_token(word.as_str());
-            word.clear();
             count += 1;
+            if i == bytes.len() || count == token_limit {
+                break;
+            }
         }
-        return count;
-    }
-    for c in text.chars().take(char_limit).chain(std::iter::once(' ')) {
-        if count >= token_limit {
-            break;
+        if bytes[i].is_ascii() {
+            i += 1;
+            continue;
         }
-        if is_cjk(c) {
-            if !word.is_empty() {
-                on_token(word.as_str());
-                word.clear();
-                count += 1;
+        let first = text[i..].chars().next().unwrap();
+        let mut previous = i;
+        i += first.len_utf8();
+        if !is_cjk(first) {
+            continue;
+        }
+        // Adjacent Han scalars already form a contiguous UTF-8 slice. Borrow
+        // that slice, including when a supplementary character spans four bytes.
+        let first_end = i;
+        for next in text[first_end..].chars() {
+            if !is_cjk(next) {
+                break;
             }
-            if let Some(previous) = previous_cjk {
-                if count < token_limit {
-                    let n1 = previous.encode_utf8(&mut cjk_buf).len();
-                    let n2 = c.encode_utf8(&mut cjk_buf[n1..]).len();
-                    let bigram = std::str::from_utf8(&cjk_buf[..n1 + n2]).expect("valid CJK UTF-8");
-                    on_token(bigram);
-                    count += 1;
-                }
-                cjk_paired = true;
-            } else {
-                cjk_paired = false;
+            let end = i + next.len_utf8();
+            on_token(&text[previous..end]);
+            count += 1;
+            if count == token_limit {
+                return count;
             }
-            previous_cjk = Some(c);
-        } else {
-            if let Some(solo) = previous_cjk.take() {
-                if !cjk_paired && count < token_limit {
-                    let n1 = solo.encode_utf8(&mut cjk_buf).len();
-                    let uni = std::str::from_utf8(&cjk_buf[..n1]).expect("valid CJK UTF-8");
-                    on_token(uni);
-                    count += 1;
-                }
-                cjk_paired = false;
-            }
-            if c.is_alphanumeric() || c == '_' {
-                if c.is_ascii() {
-                    word.push(c.to_ascii_lowercase());
-                } else {
-                    word.extend(c.to_lowercase());
-                }
-            } else if !word.is_empty() && count < token_limit {
-                on_token(word.as_str());
-                word.clear();
-                count += 1;
-            }
+            previous = i;
+            i = end;
+        }
+        if i == first_end {
+            on_token(&text[previous..i]);
+            count += 1;
         }
     }
     count
 }
 
+#[cfg(test)]
 pub(super) fn tokens(text: &str, char_limit: usize, token_limit: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
@@ -192,12 +117,11 @@ pub(super) fn tokens(text: &str, char_limit: usize, token_limit: usize) -> Vec<S
 
 pub(super) fn query_terms(query: &str) -> Terms {
     let mut terms = HashSet::new();
-    for term in tokens(query, 2048, 2048) {
-        terms.insert(term);
-        if terms.len() == 128 {
-            break;
+    visit_tokens(query, 2048, 2048, &mut String::new(), |term| {
+        if terms.len() < 128 && !terms.contains(term) {
+            terms.insert(term.to_owned());
         }
-    }
+    });
     terms
 }
 
@@ -207,13 +131,14 @@ pub(super) struct QueryRoutes {
 }
 
 pub(super) fn query_routes(primary: &str, reference_state: &str) -> QueryRoutes {
-    let primary: String = primary.chars().take(2048).collect();
-    let mut routes = vec![query_terms(&primary)];
+    let primary = prefix(primary, 2048);
+    let mut routes = vec![query_terms(primary)];
     // Split multi-intent prompts without letting a verbose clause dominate
     // every original term. Cap each alternate route and count.
     let separators = ['，', '。', '；', ',', ';', '?', '？', '\n'];
-    if primary.contains(separators) {
-        for clause in primary
+    let clauses = primary.trim_matches(separators);
+    if clauses.contains(separators) {
+        for clause in clauses
             .split(separators)
             .map(query_terms)
             .filter(|terms| terms.len() >= 2)
@@ -266,6 +191,14 @@ pub(super) fn lexical(
     lexical_by(records.len(), |i| records[i].as_str(), routes, clause_count)
 }
 
+// Most Han tokens share a handful of UTF-8 lead bytes. Use the tail as
+// a second cheap discriminator; collisions still require an exact map hit.
+#[inline]
+fn token_edges(term: &str) -> (usize, u64) {
+    let bytes = term.as_bytes();
+    (bytes[0] as usize, 1u64 << (bytes[bytes.len() - 1] & 63))
+}
+
 pub(super) fn lexical_by<'a>(
     doc_count: usize,
     doc_at: impl Fn(usize) -> &'a str,
@@ -280,13 +213,13 @@ pub(super) fn lexical_by<'a>(
     }
     let num_terms = unique_terms.len();
     let mut term_to_id = FxHashMap::with_capacity_and_hasher(num_terms, Default::default());
-    let mut first_bytes = [0u64; 4];
+    let mut edges = [0u64; 256];
     let mut min_len = usize::MAX;
     let mut max_len = 0usize;
     for (idx, &term) in unique_terms.iter().enumerate() {
         term_to_id.insert(term, idx as u32);
-        let b = term.as_bytes()[0];
-        first_bytes[usize::from(b >> 6)] |= 1u64 << (b & 63);
+        let (first, tail) = token_edges(term);
+        edges[first] |= tail;
         min_len = min_len.min(term.len());
         max_len = max_len.max(term.len());
     }
@@ -308,8 +241,8 @@ pub(super) fn lexical_by<'a>(
             if len < min_len || len > max_len {
                 return;
             }
-            let b0 = tok.as_bytes()[0];
-            if (first_bytes[usize::from(b0 >> 6)] & (1u64 << (b0 & 63))) == 0 {
+            let (first, tail) = token_edges(tok);
+            if edges[first] & tail == 0 {
                 return;
             }
             if let Some(&tid) = term_to_id.get(tok) {

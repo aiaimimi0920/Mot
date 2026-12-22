@@ -209,6 +209,33 @@ fn evaluate(
             actual.is_subset(known),
             "{id}: cross-scope or unseen fact {actual:?}"
         );
+        if matches!(
+            id,
+            "royal-first"
+                | "royal-ordinal"
+                | "royal-fullwidth"
+                | "royal-center"
+                | "golden-number"
+                | "royal-two"
+                | "golden-middle"
+                | "royal-right"
+                | "golden-english"
+        ) {
+            assert_eq!(hybrid, expected, "{id}: unrelated object in selection");
+            assert_eq!(actual, expected, "{id}: unrelated object in prompt");
+        }
+        if id == "royal-center" {
+            let mut matching = pool
+                .iter()
+                .filter(|row| facts(std::slice::from_ref(*row), module) == expected);
+            let first = matching.next().unwrap();
+            let last = matching.next_back().unwrap();
+            assert_eq!(
+                prompt,
+                [first.clone(), last.clone()],
+                "{id}: keep original endpoints"
+            );
+        }
         if !expected.is_subset(&hybrid) || !expected.is_subset(&actual) {
             report.misses.push(id);
         }

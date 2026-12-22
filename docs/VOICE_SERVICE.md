@@ -100,6 +100,19 @@ Windows x64 的[伴玩启动器](COMPANION_DESKTOP.md)已按下表分发凭据�
 此处是本地进程间的调用授权，不是完整的桌面交付方案：仍需由正式启动器安全分发凭据、
 验证运行时来源和进程身份；不能据此宣称能隔离同一系统账户下具有调试权限的进程。
 
+### 自由麦短音与空闲开销（2026-12-21）
+
+[20 ms 帧处理](../voice-engine/rust/src/engine/frames.rs)只读取 VAD 参数，在起声和终稿识别边界才复制 ASR 配置，
+不再每帧复制整份服务设置。无临时字幕时，累计发声不足 140 ms 仍在静音 480 ms 后取消；
+140 或 160 ms 现在等到 `silence_commit_ms + 160`（默认 700 ms）后取消，不再一直采到下一句。
+宽限内继续发声仍按同一句累计，达到 180 ms 才走无字幕的静音终稿路径。PTT 的松键要求不变。
+
+[回归与基准](../voice-engine/rust/src/engine/frame_endpoint_tests.rs)使用合成帧，不开设备、不调用云端。
+同机 release 新旧交替 5 组，每组 5 批、每批 100,000 次，批均值的组内、组间中位数为
+**478 → 59 ns/空闲帧**（含构造和预录缓冲）。这不是 ASR 首字幕、终稿或游戏延迟的测量。
+在 `voice-engine/rust` 下用 `cargo nextest run --locked --offline --release --lib --run-ignored only --success-output immediate -E 'test(perf_idle_mic_frame)'` 复跑。
+禁用硬件音频的常规 release 回归 `4b92a538-3629-4c14-87f5-aa0f9cd0ef1c`：79 通过、12 跳过。
+
 ## 云端识别与合成的边界
 
 - 使用系统证书信任和主机名校验的原生 TLS，生产服务不接受测试根证书覆盖。远程地址仅允许

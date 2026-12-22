@@ -64,8 +64,7 @@ func (g *Gateway) decideQueue(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	user, ok := g.requireUser(w, r)
-	if !ok {
+	if _, ok := g.requireUser(w, r); !ok {
 		return
 	}
 	var body struct {
@@ -80,6 +79,10 @@ func (g *Gateway) decideQueue(w http.ResponseWriter, r *http.Request) {
 	if decoder.Decode(&body) != nil || decoder.Decode(new(any)) != io.EOF || body.Approved == nil ||
 		body.SessionID == "" || body.QueueID == "" || body.QueueDigest == "" || body.Fingerprint == "" {
 		writeErr(w, http.StatusBadRequest, "invalid confirmation")
+		return
+	}
+	user, ok := g.requireUser(w, r)
+	if !ok {
 		return
 	}
 	for _, b := range g.bridge.ListBindings() {

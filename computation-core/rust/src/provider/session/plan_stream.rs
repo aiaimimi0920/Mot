@@ -15,6 +15,7 @@ use std::sync::mpsc::channel;
 // interrupted round drops both even when the goal, epoch and revision stay live.
 pub(super) struct PlanStream {
     pub(super) events: Receiver<StreamPlanEvent>,
+    pub(super) step_cap: usize,
     handoff: Arc<Mutex<Option<PlanStream>>>,
 }
 
@@ -82,6 +83,7 @@ impl GoalPlanner {
         query_round: Option<QueryRound>,
     ) -> PlanStream {
         let planner = Arc::clone(self);
+        let step_cap = view.step_cap();
         let (tx, events) = channel();
         let handoff = Arc::new(Mutex::new(None));
         let next = Arc::downgrade(&handoff);
@@ -142,7 +144,11 @@ impl GoalPlanner {
             }
             let _ = tx.send(StreamPlanEvent::Done(result));
         });
-        PlanStream { events, handoff }
+        PlanStream {
+            events,
+            handoff,
+            step_cap,
+        }
     }
 }
 

@@ -4,7 +4,7 @@ use super::{ActiveGoalPromptView, PlanOutput, PlannedStep, UsageMetrics};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-pub(super) const NO_ACTIONS: &str = "goal_action_budget_exhausted";
+pub(in crate::provider) const NO_ACTIONS: &str = "goal_action_budget_exhausted";
 pub(super) const GUIDANCE: &str = concat!(
     "\nPlan a justified subgoal within remaining_actions (including this turn). ",
     "Use the current state and this goal's receipts, not the previous plan, as evidence. ",
@@ -22,7 +22,7 @@ impl ActiveGoalPromptView {
         self.round >= self.max_rounds
     }
 
-    pub(super) fn step_cap(&self) -> usize {
+    pub(in crate::provider) fn step_cap(&self) -> usize {
         self.max_plan_steps
             .min(self.tempo.default_step_cap())
             .min(self.remaining_actions)

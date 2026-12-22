@@ -11,13 +11,31 @@ use std::time::{Duration, Instant};
 
 #[path = "llm_goal.rs"]
 mod goal;
-pub(super) use goal::{bounded_example, receipt_window};
+pub(super) use goal::{bounded_example, receipt_window, NO_ACTIONS};
 #[path = "llm_memory_focus.rs"]
 mod memory_focus;
 #[path = "llm_memory_lookup.rs"]
 mod memory_lookup;
 #[path = "llm_memory_relation.rs"]
 mod memory_relation;
+#[path = "llm_prerequisite.rs"]
+mod prerequisite;
+#[path = "llm_responses_stream.rs"]
+mod responses_stream;
+#[path = "llm_stream.rs"]
+mod stream;
+use stream::LiveStepStream;
+#[cfg(test)]
+use stream::StepStreamScanner;
+pub use stream::{
+    extract_newly_completed_steps_from_stream, try_extract_completed_json_string_field,
+};
+#[cfg(test)]
+#[path = "llm_grant_tests.rs"]
+mod grant_tests;
+#[cfg(test)]
+#[path = "llm_stream_tests.rs"]
+mod stream_tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ApiProto {
@@ -485,17 +503,14 @@ pub fn plan_turn(
     )
 }
 
-fn extract_clean_json_payload(raw: &str) -> &str {
+fn extract_clean_json_payload(raw: &str) -> Result<&str, &'static str> {
     let mut s = raw.trim();
-    while let Some(start_idx) = s.find("<think>") {
-        if let Some(end_rel) = s[start_idx + 7..].find("</think>") {
-            let after = start_idx + 7 + end_rel + 8;
-            if start_idx == 0 {
-                s = s[after..].trim();
-                continue;
-            }
-        }
-        break;
+    // Never salvage braces from unfinished reasoning as a decision or probe.
+    while let Some(thinking) = s.strip_prefix("<think>") {
+        let (_, after) = thinking
+            .split_once("</think>")
+            .ok_or("unclosed <think> block")?;
+        s = after.trim_start();
     }
 
     if let Some(rest) = s.strip_prefix("```") {
@@ -505,104 +520,27 @@ fn extract_clean_json_payload(raw: &str) -> &str {
             .unwrap_or(rest)
             .trim_start();
         if let Some(body) = after_lang.strip_suffix("```") {
-            return body.trim();
+            return Ok(body.trim());
         }
     }
 
     if let (Some(first_brace), Some(last_brace)) = (s.find('{'), s.rfind('}')) {
         if first_brace < last_brace {
-            return &s[first_brace..=last_brace];
+            return Ok(&s[first_brace..=last_brace]);
         }
     }
-    s
+    Ok(s)
 }
 
-/// Strips any leading `<think>...</think>` or markdown code fence prefix from an incomplete streaming buffer.
-/// Returns `None` if an open `<think>` block has not closed yet so `<think>` text is never mistaken for JSON!
-fn locate_stream_json_object_prefix(raw: &str) -> Option<&str> {
-    let mut s = raw.trim_start();
-    while s.starts_with("<think>") {
-        let end = s.find("</think>")?;
-        s = s[end + 8..].trim_start();
+// Early delivery and the final plan must agree even for an oversized reply.
+fn reply_prefix(text: &str) -> &str {
+    const MAX_CHARS: usize = 400;
+    if text.len() <= MAX_CHARS {
+        return text;
     }
-    if let Some(rest) = s.strip_prefix("```") {
-        s = rest
-            .strip_prefix("json")
-            .or_else(|| rest.strip_prefix("JSON"))
-            .unwrap_or(rest)
-            .trim_start();
-    }
-    s.starts_with('{').then_some(s)
-}
-
-/// Incrementally scans a partially-streamed JSON text buffer for a completed top-level string property
-/// (e.g. `"reply_text": "..."`). Safe against `<think>` prefixes and nested objects.
-pub fn try_extract_completed_json_string_field(buf: &str, field_name: &str) -> Option<String> {
-    let obj_str = locate_stream_json_object_prefix(buf)?;
-    let bytes = obj_str.as_bytes();
-    let mut i = 0;
-    let mut brace_depth: i32 = 0;
-    let mut bracket_depth: i32 = 0;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            let is_key = is_top_level_key(bytes, i, brace_depth, bracket_depth);
-            let (parsed_str, next_i) = parse_json_string_at(obj_str, i)?;
-            i = next_i;
-            if is_key && parsed_str == field_name {
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i >= bytes.len() || bytes[i] != b':' {
-                    continue;
-                }
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i >= bytes.len() {
-                    return None;
-                }
-                if obj_str[i..].starts_with("null") {
-                    return None;
-                }
-                if bytes[i] == b'"' {
-                    let (val_str, _) = parse_json_string_at(obj_str, i)?;
-                    let trimmed = val_str.trim().to_string();
-                    return if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed)
-                    };
-                }
-                return None;
-            }
-            continue;
-        }
-        match b {
-            b'{' => brace_depth += 1,
-            b'}' if brace_depth == 1 && bracket_depth == 0 => break,
-            b'}' => brace_depth -= 1,
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth -= 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn is_top_level_key(bytes: &[u8], quote: usize, braces: i32, brackets: i32) -> bool {
-    braces == 1
-        && brackets == 0
-        && matches!(
-            bytes[..quote]
-                .iter()
-                .rev()
-                .find(|b| !b.is_ascii_whitespace()),
-            Some(b'{' | b',')
-        )
+    text.char_indices()
+        .nth(MAX_CHARS)
+        .map_or(text, |(i, _)| &text[..i])
 }
 
 /// Expands a legacy object or explicit-actor tuple without scope or schema metadata.
@@ -728,245 +666,6 @@ fn expand_positional_args(
         }
     }
     Some(args)
-}
-
-/// Incrementally extracts newly completed step elements (`{...}` or compact `[...]`) from the top-level
-/// `"steps": [ ... ]` array in a partially streamed JSON buffer, advancing `*already_emitted_elements`
-/// by raw top-level element count and returning expanded canonical step objects!
-pub fn extract_newly_completed_steps_from_stream(
-    buf: &str,
-    already_emitted_elements: &mut usize,
-) -> Vec<Value> {
-    let mut scanner = StepStreamScanner::default();
-    let steps = scanner.extract(buf, *already_emitted_elements);
-    *already_emitted_elements = (*already_emitted_elements).max(scanner.elements);
-    steps
-}
-
-fn locate_steps_array(buf: &str) -> Option<usize> {
-    let obj_str = locate_stream_json_object_prefix(buf)?;
-    let bytes = obj_str.as_bytes();
-    let mut i = 0;
-    let mut brace_depth: i32 = 0;
-    let mut bracket_depth: i32 = 0;
-
-    // 1. Locate the opening `[` of the top-level `"steps"` property
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            let is_key = is_top_level_key(bytes, i, brace_depth, bracket_depth);
-            let (parsed_str, next_i) = parse_json_string_at(obj_str, i)?;
-            i = next_i;
-            if is_key && parsed_str == "steps" {
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] == b':' {
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    if i < bytes.len() && bytes[i] == b'[' {
-                        return Some(buf.len() - obj_str.len() + i + 1);
-                    }
-                }
-            }
-            continue;
-        }
-        match b {
-            b'{' => brace_depth += 1,
-            b'}' if brace_depth == 1 && bracket_depth == 0 => break,
-            b'}' => brace_depth -= 1,
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth -= 1,
-            _ => {}
-        }
-        i += 1;
-    }
-
-    None
-}
-
-/// Cursor over the append-only upstream accumulation. Once the array is found,
-/// a byte is scanned once, even when a string escape is split between callbacks.
-#[derive(Default)]
-struct StepStreamScanner {
-    cursor: Option<usize>,
-    element_start: usize,
-    elements: usize,
-    depth: usize,
-    in_string: bool,
-    escaped: bool,
-    needs_separator: bool,
-    done: bool,
-    closed: bool,
-}
-
-impl StepStreamScanner {
-    fn is_closed(&self) -> bool {
-        self.closed
-    }
-
-    fn extract(&mut self, buf: &str, skip_elements: usize) -> Vec<Value> {
-        self.extract_with(buf, skip_elements, |elem| Ok(expand_step_element(elem)))
-    }
-
-    fn extract_with(
-        &mut self,
-        buf: &str,
-        skip_elements: usize,
-        mut expand: impl FnMut(&Value) -> Result<Vec<Value>, &'static str>,
-    ) -> Vec<Value> {
-        if self.done {
-            return Vec::new();
-        }
-        let Some(start) = self.cursor.or_else(|| locate_steps_array(buf)) else {
-            return Vec::new();
-        };
-        self.cursor = Some(start);
-        let mut out = Vec::new();
-        for (offset, &b) in buf
-            .as_bytes()
-            .get(start..)
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-        {
-            let idx = start + offset;
-            self.cursor = Some(idx + 1);
-            if self.in_string {
-                if self.escaped {
-                    self.escaped = false;
-                } else if b == b'\\' {
-                    self.escaped = true;
-                } else if b == b'"' {
-                    self.in_string = false;
-                }
-                continue;
-            }
-            if self.depth == 0 {
-                if b.is_ascii_whitespace() {
-                    continue;
-                }
-                if self.needs_separator && b == b',' {
-                    self.needs_separator = false;
-                } else if !self.needs_separator && matches!(b, b'{' | b'[') {
-                    self.element_start = idx;
-                    self.depth = 1;
-                } else {
-                    self.done = true;
-                    self.closed = b == b']' && (self.needs_separator || self.elements == 0);
-                    break;
-                }
-            } else {
-                match b {
-                    b'"' => self.in_string = true,
-                    b'{' | b'[' => self.depth += 1,
-                    b'}' | b']' => {
-                        self.depth -= 1;
-                        if self.depth == 0 {
-                            let Ok(v) =
-                                serde_json::from_str::<Value>(&buf[self.element_start..=idx])
-                            else {
-                                self.done = true;
-                                break;
-                            };
-                            if self.elements >= skip_elements {
-                                match expand(&v) {
-                                    Ok(steps) => out.extend(steps),
-                                    Err(_) => {
-                                        self.done = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            self.elements += 1;
-                            self.needs_separator = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        out
-    }
-}
-
-#[derive(Default)]
-struct LiveStepStream {
-    scanner: StepStreamScanner,
-    emitted: usize,
-    notified_closed: bool,
-    early_fired: bool,
-}
-
-impl LiveStepStream {
-    fn advance(
-        &mut self,
-        buf: &str,
-        max_steps: usize,
-        expand: impl FnMut(&Value) -> Result<Vec<Value>, &'static str>,
-    ) -> Option<StreamPlanEvent> {
-        if self.notified_closed {
-            return None;
-        }
-        let mut steps = self.scanner.extract_with(buf, 0, expand);
-        steps.truncate(max_steps - self.emitted);
-        self.emitted += steps.len();
-        if self.scanner.is_closed() || self.emitted >= max_steps {
-            self.notified_closed = true;
-            Some(StreamPlanEvent::StepsClosed(steps))
-        } else if steps.is_empty() {
-            None
-        } else {
-            Some(StreamPlanEvent::Steps(steps))
-        }
-    }
-
-    fn emit_progress(
-        &mut self,
-        buf: &str,
-        max_steps: usize,
-        expand: impl FnMut(&Value) -> Result<Vec<Value>, &'static str>,
-        mut on_stream_steps: impl FnMut(StreamPlanEvent),
-        mut on_early_reply: impl FnMut(&str),
-    ) {
-        if let Some(event) = self.advance(buf, max_steps, expand) {
-            on_stream_steps(event);
-        }
-        if !self.early_fired {
-            if let Some(reply) = try_extract_completed_json_string_field(buf, "reply_text") {
-                self.early_fired = true;
-                on_early_reply(&reply);
-            }
-        }
-    }
-}
-
-fn parse_json_string_at(s: &str, quote_byte_idx: usize) -> Option<(String, usize)> {
-    let end = json_string_end(s.as_bytes(), quote_byte_idx)?;
-    let parsed = serde_json::from_str::<String>(&s[quote_byte_idx..end]).ok()?;
-    Some((parsed, end))
-}
-
-fn json_string_end(bytes: &[u8], quote_byte_idx: usize) -> Option<usize> {
-    if bytes.get(quote_byte_idx).copied() != Some(b'"') {
-        return None;
-    }
-    let mut i = quote_byte_idx + 1;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if escaped {
-            escaped = false;
-        } else if b == b'\\' {
-            escaped = true;
-        } else if b == b'"' {
-            return Some(i + 1);
-        }
-        i += 1;
-    }
-    None
 }
 
 fn estimate_tokens(text: &str) -> u64 {
@@ -1437,11 +1136,11 @@ pub(super) fn plan_with_snapshot(
         active_goal,
         ..
     } = turn;
-    let mut step_stream = LiveStepStream::default();
     // Steps can still stream. On the last round, wait for the query field
     // before letting a partial reply claim a lookup that cannot run.
     let hold_reply =
         active_goal.is_some_and(ActiveGoalPromptView::last_round) || max_steps_this_round == 0;
+    let mut step_stream = LiveStepStream::new(hold_reply);
 
     let (content, prompt_tokens, completion_tokens, total_tokens) = call_upstream_ai_streaming(
         negotiation,
@@ -1455,11 +1154,7 @@ pub(super) fn plan_with_snapshot(
                 max_steps_this_round,
                 |elem| expand_step_element_with_scope(elem, capabilities, frozen_scope),
                 &mut on_stream_steps,
-                |text| {
-                    if !hold_reply {
-                        on_early_reply(text);
-                    }
-                },
+                &mut on_early_reply,
             );
         },
     )?;
@@ -1480,7 +1175,7 @@ pub(super) fn plan_with_snapshot(
             billable_calls: 1,
         },
     )?;
-    if hold_reply || !step_stream.early_fired {
+    if !step_stream.early_fired {
         if let Some(ref rt) = result.reply_text {
             on_early_reply(rt);
         }
@@ -1497,7 +1192,8 @@ fn parse_plan_decision(
     active_goal: Option<&ActiveGoalPromptView>,
     usage: UsageMetrics,
 ) -> Result<PlanOutput, String> {
-    let cleaned = extract_clean_json_payload(content);
+    let cleaned =
+        extract_clean_json_payload(content).map_err(|e| format!("ai_plan_not_json: {e}"))?;
     let decision: Value = serde_json::from_str(cleaned).map_err(|e| {
         let preview: String = cleaned.chars().take(160).collect();
         format!("ai_plan_not_json: {e} (preview: {preview})")
@@ -1570,7 +1266,7 @@ fn parse_plan_decision(
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(400).collect());
+        .map(|s| reply_prefix(s).to_owned());
 
     let audience = match decision["audience"].as_str() {
         Some("room_public") => "room_public",
@@ -1898,8 +1594,7 @@ fn send_responses_once(
     if ctype.contains("text/event-stream") {
         let mut reader = BufReader::new(resp.into_reader().take(2 << 20));
         let mut line = String::new();
-        let mut acc = String::new();
-        let mut fallback_completed_text: Option<String> = None;
+        let mut text = responses_stream::Text::default();
         let mut ttft_ms: Option<u128> = None;
         let mut sse_chunks = 0usize;
         let mut usage_p = None;
@@ -1929,73 +1624,31 @@ fn send_responses_once(
             let Ok(ev) = serde_json::from_str::<Value>(payload) else {
                 continue;
             };
-            let ev_type = ev["type"].as_str().unwrap_or("");
-            let delta_opt = if ev_type == "response.output_text.delta"
-                || ev_type == "response.content_part.delta"
-            {
-                ev["delta"]
-                    .as_str()
-                    .or_else(|| ev["delta"]["text"].as_str())
-            } else {
-                ev["choices"][0]["delta"]["content"].as_str()
-            };
-            if let Some(delta) = delta_opt {
-                if !delta.is_empty() {
-                    if ttft_ms.is_none() {
-                        ttft_ms = Some(started.elapsed().as_millis());
-                    }
-                    sse_chunks += 1;
-                    acc.push_str(delta);
-                    on_buffer_progress(&acc);
-                }
+            if let Some(buf) = text.push(&ev)? {
+                ttft_ms.get_or_insert_with(|| started.elapsed().as_millis());
+                sse_chunks += 1;
+                on_buffer_progress(buf);
             }
-            if ev_type == "response.output_text.done" && acc.trim().is_empty() {
-                if let Some(full_txt) = ev["text"].as_str() {
-                    fallback_completed_text = Some(full_txt.to_string());
+            // Text can be sealed while a compatible gateway still owes us
+            // usage. Preserve the per-field precedence of top-level trailers.
+            for usage in [&ev["response"]["usage"], &ev["usage"]] {
+                if !usage.is_object() {
+                    continue;
                 }
-            }
-            if ev_type == "response.completed" || ev["response"].is_object() {
-                let r_obj = &ev["response"];
-                if r_obj["usage"].is_object() {
-                    usage_p = r_obj["usage"]["input_tokens"]
-                        .as_u64()
-                        .or_else(|| r_obj["usage"]["prompt_tokens"].as_u64())
-                        .or(usage_p);
-                    usage_c = r_obj["usage"]["output_tokens"]
-                        .as_u64()
-                        .or_else(|| r_obj["usage"]["completion_tokens"].as_u64())
-                        .or(usage_c);
-                    usage_t = r_obj["usage"]["total_tokens"].as_u64().or(usage_t);
-                    cached_tok = cached_input_tokens(&r_obj["usage"]).or(cached_tok);
-                }
-                if acc.trim().is_empty() {
-                    fallback_completed_text =
-                        extract_responses_text_from_obj(r_obj).or(fallback_completed_text);
-                }
-            }
-            if ev["usage"].is_object() {
-                usage_p = ev["usage"]["input_tokens"]
+                usage_p = usage["input_tokens"]
                     .as_u64()
-                    .or_else(|| ev["usage"]["prompt_tokens"].as_u64())
+                    .or_else(|| usage["prompt_tokens"].as_u64())
                     .or(usage_p);
-                usage_c = ev["usage"]["output_tokens"]
+                usage_c = usage["output_tokens"]
                     .as_u64()
-                    .or_else(|| ev["usage"]["completion_tokens"].as_u64())
+                    .or_else(|| usage["completion_tokens"].as_u64())
                     .or(usage_c);
-                usage_t = ev["usage"]["total_tokens"].as_u64().or(usage_t);
-                cached_tok = cached_input_tokens(&ev["usage"]).or(cached_tok);
+                usage_t = usage["total_tokens"].as_u64().or(usage_t);
+                cached_tok = cached_input_tokens(usage).or(cached_tok);
             }
         }
 
-        if acc.trim().is_empty() {
-            if let Some(fb) = fallback_completed_text {
-                acc = fb;
-                on_buffer_progress(&acc);
-            }
-        }
-        if acc.trim().is_empty() {
-            return Err("ai_empty_responses_stream".to_string());
-        }
+        let acc = text.finish(on_buffer_progress)?;
         let p_tok = usage_p.unwrap_or_else(|| estimate_tokens(&req_str));
         let c_tok = usage_c.unwrap_or_else(|| estimate_tokens(&acc));
         let t_tok = usage_t.unwrap_or(p_tok + c_tok);
@@ -2053,8 +1706,22 @@ fn extract_responses_text_from_obj(resp_val: &Value) -> Option<String> {
             let mut buf = Vec::new();
             if let Some(items) = resp_val["output"].as_array() {
                 for item in items {
+                    // Compatible gateways sometimes omit these tags. Explicit
+                    // reasoning, tool material or echoed input is not a plan.
+                    if item.get("type").is_some_and(|t| t != "message")
+                        || item.get("role").is_some_and(|r| r != "assistant")
+                        || item.get("status").is_some_and(|s| s != "completed")
+                    {
+                        continue;
+                    }
                     if let Some(parts) = item["content"].as_array() {
                         for part in parts {
+                            if part
+                                .get("type")
+                                .is_some_and(|t| t != "output_text" && t != "text")
+                            {
+                                continue;
+                            }
                             if let Some(txt) = part["text"].as_str() {
                                 if !txt.is_empty() {
                                     buf.push(txt);
@@ -2114,7 +1781,8 @@ pub fn verify_ai_connectivity(
         EffortTier::Instant,
         &mut |_| {},
     )?;
-    let cleaned = extract_clean_json_payload(&content);
+    let cleaned = extract_clean_json_payload(&content)
+        .map_err(|e| format!("probe_response_not_json: {e}"))?;
     let v: Value =
         serde_json::from_str(cleaned).map_err(|e| format!("probe_response_not_json: {e}"))?;
     if v.is_object() {
@@ -2302,11 +1970,11 @@ fn validate_steps(
     }
     let active_grants = context["active_methods"]
         .as_array()
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let permitted = &frozen_scope["permitted_methods"];
 
-    let mut out: Vec<PlannedStep> = Vec::new();
+    let mut out = Vec::with_capacity(arr.len().min(cap_limit));
     for (idx, item) in arr.iter().take(cap_limit).enumerate() {
         let Some(method_id) = item["method_id"].as_str() else {
             return Err(format!("step_{idx}_missing_method_id"));
@@ -2349,18 +2017,23 @@ fn validate_steps(
             if !step_ready {
                 if let Some(prereq) = allow_implicit_prerequisite
                     .then(|| {
-                        find_ready_protocol_prerequisite(
+                        prerequisite::resolve(
                             method_id,
                             actor,
                             grant,
                             target_id,
-                            &active_grants,
+                            active_grants,
                             capabilities,
                             permitted,
                         )
                     })
                     .flatten()
                 {
+                    // An implicit action is still a real action. Do not drop
+                    // the requested tail to make room for it.
+                    if arr.len() >= cap_limit {
+                        return Err(goal::NO_ACTIONS.into());
+                    }
                     out.push(prereq);
                 } else {
                     return Err(format!("step_0_not_ready: {method_id}/{actor}"));
@@ -2368,13 +2041,11 @@ fn validate_steps(
             }
         }
 
-        if out.len() < 32 {
-            out.push(PlannedStep {
-                method_id: method_id.to_string(),
-                actor: actor.to_string(),
-                args,
-            });
-        }
+        out.push(PlannedStep {
+            method_id: method_id.to_string(),
+            actor: actor.to_string(),
+            args,
+        });
     }
     Ok(out)
 }
@@ -2406,66 +2077,6 @@ fn is_grant_ready_for_target(grant: &Value, target_id: Option<&str>) -> bool {
         }
     }
     grant["readiness"] == "ready"
-}
-
-fn find_ready_protocol_prerequisite(
-    staged_method_id: &str,
-    actor: &str,
-    staged_grant: &Value,
-    target_id: Option<&str>,
-    active_grants: &[Value],
-    capabilities: &[Value],
-    permitted: &Value,
-) -> Option<PlannedStep> {
-    let hint = target_id.and_then(|tid| {
-        staged_grant["targets"]
-            .as_array()?
-            .iter()
-            .find(|t| t["target_id"].as_str() == Some(tid))?["prerequisite_hint"]
-            .as_str()
-    });
-
-    for g in active_grants {
-        let Some(mid) = g["method_id"].as_str() else {
-            continue;
-        };
-        if mid == staged_method_id || g["actor"].as_str() != Some(actor) {
-            continue;
-        };
-        let ok_perm = permitted[mid]
-            .as_array()
-            .is_some_and(|list| list.iter().any(|a| a.as_str() == Some(actor)));
-        if !ok_perm {
-            continue;
-        }
-        let Some(cap) = capabilities
-            .iter()
-            .find(|c| c["method_id"].as_str() == Some(mid))
-        else {
-            continue;
-        };
-        if let Some(tid) = target_id {
-            let has_ready_same_target = g["targets"].as_array().is_some_and(|ts| {
-                ts.iter()
-                    .any(|t| t["target_id"].as_str() == Some(tid) && t["readiness"] == "ready")
-            });
-            let hint_matches = hint.is_none_or(|h| {
-                let cap_name = cap["name"].as_str().unwrap_or("");
-                h.contains(mid) || (!cap_name.is_empty() && h.contains(cap_name))
-            });
-            if has_ready_same_target && (hint_matches || g["readiness"] == "ready") {
-                let candidate_args = json!({ "target_id": tid });
-                if validate_step_schema(&candidate_args, &cap["params_schema"]).is_ok() {
-                    return Some(PlannedStep {
-                        method_id: mid.to_string(),
-                        actor: actor.to_string(),
-                        args: candidate_args,
-                    });
-                }
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -2821,7 +2432,7 @@ mod tests {
     #[test]
     fn extract_clean_json_handles_think_tags_and_markdown_fences() {
         let raw = "<think>\nLet's reason step by step.\n</think>\n```json\n{\"intent_summary\":\"ok\",\"goal_status\":\"completed\",\"steps\":[]}\n```";
-        let cleaned = extract_clean_json_payload(raw);
+        let cleaned = extract_clean_json_payload(raw).unwrap();
         let parsed: Value = serde_json::from_str(cleaned).expect("valid json");
         assert_eq!(parsed["intent_summary"], "ok");
         assert_eq!(parsed["goal_status"], "completed");

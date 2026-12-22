@@ -1,20 +1,44 @@
 //! Narrow, turn-local refusal recognition. Never grants action permission.
+const HINTS: &[&str] = &[
+    "只给提示",
+    "只给我提示",
+    "只提示",
+    "只说下一步",
+    "只告诉我下一步",
+    "给个提示就好",
+    "给个提示就行",
+    "仅给提示",
+];
+
+fn player_keeps_control(line: &str) -> bool {
+    let Some(advice) = ["我自己来", "我自己操作", "我来操作"]
+        .into_iter()
+        .find_map(|actor| line.strip_prefix(actor))
+    else {
+        return false;
+    };
+    // ASR may omit both the comma and the space. Only the whole remaining
+    // request qualifies; a quote, a question or a later reversal does not.
+    let advice = advice
+        .trim_start()
+        .trim_end_matches(['。', '.', '！', '!'])
+        .trim_end();
+    let advice = advice
+        .strip_prefix([',', '，'])
+        .unwrap_or(advice)
+        .trim_start();
+    let advice = advice.strip_prefix('你').unwrap_or(advice).trim_start();
+    HINTS.iter().any(|hint| {
+        advice
+            .strip_prefix(hint)
+            .is_some_and(|tail| matches!(tail.trim(), "" | "就好" | "就行" | "即可"))
+    })
+}
+
 pub(super) fn requested(command: &str) -> bool {
     let line = command.trim();
     let zh = line.strip_prefix("请").unwrap_or(line).trim_start();
-    // When the player explicitly keeps the controls, require a complete paired
-    // advice request. Extra clauses (including a change of mind) do not match.
-    if zh
-        .trim_end_matches(['。', '.', '！', '!'])
-        .split_once([',', '，'])
-        .is_some_and(|(actor, advice)| {
-            matches!(actor.trim(), "我自己来" | "我自己操作" | "我来操作")
-                && matches!(
-                    advice.trim(),
-                    "你只告诉我下一步" | "只告诉我下一步" | "你只给我提示" | "只给我提示"
-                )
-        })
-    {
+    if player_keeps_control(zh) {
         return true;
     }
 
@@ -27,14 +51,6 @@ pub(super) fn requested(command: &str) -> bool {
         .unwrap_or_default()
         .trim_end();
     if [
-        "只给提示",
-        "只给我提示",
-        "只提示",
-        "只说下一步",
-        "只告诉我下一步",
-        "给个提示就好",
-        "给个提示就行",
-        "仅给提示",
         "先别操作",
         "先不要操作",
         "不要操作",
@@ -55,6 +71,7 @@ pub(super) fn requested(command: &str) -> bool {
         "不要替我推箱子",
     ]
     .iter()
+    .chain(HINTS)
     .any(|phrase| {
         lead == *phrase
             || lead.strip_prefix(*phrase).is_some_and(|tail| {
@@ -67,7 +84,15 @@ pub(super) fn requested(command: &str) -> bool {
         return true;
     }
 
-    let en = line.to_lowercase().replace('’', "'");
+    // Every supported English instruction starts with an ASCII letter. Don't
+    // allocate a lowercased copy of an unrelated Chinese command or a quote.
+    if !line.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let mut en = line.to_ascii_lowercase();
+    if en.contains('’') {
+        en = en.replace('’', "'");
+    }
     let en = en.strip_prefix("please ").unwrap_or(&en).trim_start();
     if matches!(
         en.trim_end_matches(['.', '!']),
@@ -155,6 +180,13 @@ mod tests {
         for text in [
             "我自己操作，你只告诉我下一步。",
             "我自己来，只给我提示！",
+            "我自己来，只给提示！",
+            "我来操作，你只给提示就好。",
+            "我自己操作，只说下一步就行。",
+            "我自己来 只给提示",
+            "我自己来你只给提示",
+            "我来操作， 你仅给提示即可！",
+            "我自己操作，你只给我提示。",
             "我来操作, 你只给我提示",
         ] {
             assert!(requested(text), "{text}");
@@ -165,6 +197,11 @@ mod tests {
             "你来操作，告诉我下一步。",
             "他说：‘我自己操作，你只告诉我下一步。’",
             "我自己操作，你只告诉我下一步吗？",
+            "我自己来，只给提示，然后你来做。",
+            "我自己来只给提示按钮换个颜色。",
+            "我自己来，你只给提示就好，算了还是你来。",
+            "我自己来，，只给提示",
+            "我自己来，只给提示？",
         ] {
             assert!(!requested(text), "{text}");
         }

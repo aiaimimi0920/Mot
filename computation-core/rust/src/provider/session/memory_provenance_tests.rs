@@ -70,6 +70,56 @@ fn memory_recall_preserves_identity_when_a_known_entity_changes() {
 }
 
 #[test]
+fn refresh_recall_disambiguates_hot_and_stored_ids_only_within_authorized_history() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (service, session) = fixture(&listener);
+    let ns = session.lock().unwrap().namespace.clone();
+    let row = |rev, id: &str| json!({"rev":rev,"entity_refresh":true,"seen":{"valves":[{"id":id,"pressure":rev}]}});
+    for (timeline, update) in [
+        ("hall", row(1, "北侧压力阀")),
+        ("hidden", row(2, "一层北侧压力阀")),
+    ] {
+        service
+            .store
+            .append_memory_for_epoch_and_timeline(
+                &ns,
+                "t",
+                "p",
+                "s",
+                2,
+                timeline,
+                "entity_refresh",
+                &update.to_string(),
+            )
+            .unwrap();
+    }
+    {
+        let mut s = session.lock().unwrap();
+        s.memory_epoch = 3;
+        s.epoch_refreshes.push_back(row(3, "压力阀"));
+    }
+    let mut ctx = context(4, 0);
+    ctx["epoch"] = json!(3);
+    ctx["allowed_timeline_tags"] = json!(["hall"]);
+    let read = |command| {
+        service
+            .compose_epoch_memories(&session, &ns, 3, &ctx, &[], &HashSet::new(), Some(command))
+            .into_iter()
+            .filter(|s| s.contains("\"entity_refresh\""))
+            .collect::<Vec<_>>()
+    };
+    // Durable recall attaches the authorized timeline tag. A hidden longer
+    // identifier must not suppress a visible match or reach the prompt.
+    let mut stored = row(1, "北侧压力阀");
+    stored["timeline"] = json!("hall");
+    assert_eq!(read("一层北侧压力阀 pressure"), [stored.to_string()]);
+    assert_eq!(
+        read("压力阀 和 北侧压力阀 pressure"),
+        [stored.to_string(), row(3, "压力阀").to_string()]
+    );
+}
+
+#[test]
 fn memory_recall_reopened_timeline_keeps_latest_observation_after_a_gap() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (service, session) = fixture(&listener);

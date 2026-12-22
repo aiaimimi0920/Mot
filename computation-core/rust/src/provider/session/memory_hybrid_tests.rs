@@ -649,6 +649,17 @@ fn perf_memory_hybrid_recall_384() {
     let ref_state = "azure conduit copper latch";
     let out = memory_recall::select_hybrid(candidates.clone(), query, ref_state, None);
     assert!(!out.is_empty() && out.len() <= 24);
+    let selected: Vec<_> = out
+        .iter()
+        .map(|text| candidates.iter().rposition(|r| r == text).unwrap())
+        .collect();
+    assert_eq!(
+        selected,
+        [
+            18, 73, 199, 306, 312, 318, 324, 330, 336, 342, 348, 350, 354, 360, 366, 372, 376, 377,
+            378, 379, 380, 381, 382, 383
+        ]
+    );
     crate::provider::perf::measure("memory-hybrid-recall-384", 120, || {
         std::hint::black_box(memory_recall::select_hybrid(
             std::hint::black_box(candidates.clone()),

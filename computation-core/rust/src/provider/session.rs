@@ -2,7 +2,7 @@ use crate::id;
 use crate::provider::llm::{
     plan_turn, sanitize_and_validate_steps, validate_followup_steps, verify_ai_connectivity,
     warm_up_ai_endpoint_async, ActiveGoalPromptView, AiEndpointConfig, EndpointNegotiation,
-    StreamPlanEvent, ThinkingTempo,
+    StreamPlanEvent, ThinkingTempo, NO_ACTIONS,
 };
 use crate::provider::memory_remote::MemoryRemote;
 use crate::provider::store::{ProviderStore, MEMORY_HISTORY_LIMIT};
@@ -38,6 +38,7 @@ mod memory_recall;
 mod memory_refresh;
 use memory_capture::{record_entity_refresh, record_passive_epistemic_delta};
 use memory_recall::Ranking as MemoryRanking;
+mod plan_batch;
 mod plan_stream;
 use plan_stream::{opening_handoff, GoalPlanner, PlanStream, RoundInput};
 #[cfg(test)]
@@ -1085,6 +1086,8 @@ impl ProviderService {
             frozen_scope
         };
         let planner_command = (trigger == "player_command").then(|| objective.clone());
+        let player_requested_actions =
+            !read_only && current_instruction.is_some_and(|s| !s.trim().is_empty());
 
         let auto_submit = req["auto_submit"].as_bool().unwrap_or(default_auto_submit);
         let one_direction = (auto_submit && !read_only)
@@ -1487,17 +1490,15 @@ impl ProviderService {
             rounds_executed = round;
             let mut early_chat_sent_this_round = false;
             let mut deferred_early_reply = None;
-            let mut pending_raw_steps: VecDeque<Value> = VecDeque::new();
+            let mut batch = plan_batch::Pending::default();
+            let mut implicit_action = false;
             let mut waiting_for_branch = 0;
             let mut checking_detour = false;
-            let mut steps_closed = false;
-            let mut stream_done: Option<Result<PlanOutput, String>> = None;
             let mut dispatched_steps_this_round = 0usize;
             let mut round_interrupted_replan = false;
             let mut round_interrupted_terminal = false;
 
-            // Sub-90ms Non-Blocking Reflex Companion Presence:
-            // Fires asynchronously without delaying Step-0 `queue.submit` by even 1 millisecond!
+            // Any planner event wakes this timer. The reflex itself is asynchronous.
             if round == 1
                 && trigger == "player_command"
                 && allow_chat
@@ -1505,17 +1506,7 @@ impl ProviderService {
                 && one_direction.is_none()
             {
                 match rx.recv_timeout(Duration::from_millis(85)) {
-                    Ok(first_ev) => match first_ev {
-                        StreamPlanEvent::EarlyReply(rt) => deferred_early_reply = Some(rt),
-                        StreamPlanEvent::Steps(steps) => pending_raw_steps.extend(steps),
-                        StreamPlanEvent::StepsClosed(steps) => {
-                            pending_raw_steps.extend(steps);
-                            steps_closed = true;
-                        }
-                        StreamPlanEvent::Done(done_res) => {
-                            stream_done = Some(done_res);
-                        }
-                    },
+                    Ok(first_ev) => batch.accept(first_ev, |rt| deferred_early_reply = Some(rt)),
                     Err(RecvTimeoutError::Timeout) => {
                         let reflex = "⚡ 收到！马上行动～";
                         if goal_fence.is_live() {
@@ -1531,9 +1522,7 @@ impl ProviderService {
                             }
                         }
                     }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        stream_done = Some(Err("ai_stream_worker_disconnected".to_string()));
-                    }
+                    Err(RecvTimeoutError::Disconnected) => batch.disconnected(),
                 }
             }
 
@@ -1581,141 +1570,53 @@ impl ProviderService {
                     break;
                 }
 
-                // 1. Non-blocking drain of all already-buffered events in channel
-                while stream_done.is_none() {
-                    match rx.try_recv() {
-                        Ok(StreamPlanEvent::EarlyReply(rt)) => {
-                            handle_early_reply(
-                                rt,
-                                dispatched_steps_this_round > 0,
-                                &mut deferred_early_reply,
-                            );
-                        }
-                        Ok(StreamPlanEvent::Steps(steps)) => pending_raw_steps.extend(steps),
-                        Ok(StreamPlanEvent::StepsClosed(steps)) => {
-                            pending_raw_steps.extend(steps);
-                            steps_closed = true;
-                        }
-                        Ok(StreamPlanEvent::Done(done_res)) => {
-                            stream_done = Some(done_res);
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-
-                // 2. If nothing ready to execute yet and stream is still open, wait for next streamed event!
-                if (pending_raw_steps.is_empty()
-                    || (!steps_closed && pending_raw_steps.len() < waiting_for_branch))
-                    && stream_done.is_none()
-                {
-                    match rx.recv_timeout(Duration::from_millis(25)) {
-                        Ok(StreamPlanEvent::EarlyReply(rt)) => {
-                            handle_early_reply(
-                                rt,
-                                dispatched_steps_this_round > 0,
-                                &mut deferred_early_reply,
-                            );
-                            continue;
-                        }
-                        Ok(StreamPlanEvent::Steps(steps)) => {
-                            pending_raw_steps.extend(steps);
-                            continue; // Drain a closure that may already be buffered before dispatch.
-                        }
-                        Ok(StreamPlanEvent::StepsClosed(steps)) => {
-                            pending_raw_steps.extend(steps);
-                            steps_closed = true;
-                        }
-                        Ok(StreamPlanEvent::Done(done_res)) => {
-                            stream_done = Some(done_res);
-                        }
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => {
-                            stream_done = Some(Err("ai_stream_worker_disconnected".to_string()));
-                        }
-                    }
-                }
-
-                // 2b. Coalesce only while the steps array is still open.
-                let cushion_window_ms = if dispatched_steps_this_round == 0 {
-                    24
-                } else {
-                    130
-                };
-                if !pending_raw_steps.is_empty() && !steps_closed && stream_done.is_none() {
-                    let cushion_deadline =
-                        Instant::now() + Duration::from_millis(cushion_window_ms);
-                    while !steps_closed && stream_done.is_none() {
-                        let now = Instant::now();
-                        if !goal_fence.is_live() {
-                            break;
-                        }
-                        // Prefer a buffered closure even after reaching four steps;
-                        // never wait for one once the open-stream batch is ready.
-                        let event = match rx.try_recv() {
-                            Ok(event) => Ok(event),
-                            Err(_) if pending_raw_steps.len() >= 4 || now >= cushion_deadline => {
-                                break;
-                            }
-                            Err(_) => rx.recv_timeout(
-                                (cushion_deadline - now).min(Duration::from_millis(25)),
-                            ),
-                        };
-                        match event {
-                            Ok(StreamPlanEvent::EarlyReply(rt)) => {
-                                handle_early_reply(
-                                    rt,
-                                    dispatched_steps_this_round > 0,
-                                    &mut deferred_early_reply,
-                                );
-                            }
-                            Ok(StreamPlanEvent::Steps(steps)) => pending_raw_steps.extend(steps),
-                            Ok(StreamPlanEvent::StepsClosed(steps)) => {
-                                pending_raw_steps.extend(steps);
-                                steps_closed = true;
-                            }
-                            Ok(StreamPlanEvent::Done(done_res)) => {
-                                stream_done = Some(done_res);
-                                break;
-                            }
-                            Err(RecvTimeoutError::Timeout) => {}
-                            Err(RecvTimeoutError::Disconnected) => break,
-                        }
-                    }
+                let first = dispatched_steps_this_round == 0;
+                if !batch.collect(
+                    rx,
+                    &goal_fence,
+                    waiting_for_branch,
+                    plan_batch::window(first, round == 1 && player_requested_actions),
+                    |rt| {
+                        handle_early_reply(
+                            rt,
+                            !first && !implicit_action,
+                            &mut deferred_early_reply,
+                        )
+                    },
+                ) {
+                    continue;
                 }
 
                 // Do not admit any model action for this read-only generation,
                 // even if an adapter emits Steps before its final plan arrives.
                 if read_only {
-                    pending_raw_steps.clear();
+                    batch.steps.clear();
                 }
                 // 3. Dispatch ready streamed steps IMMEDIATELY while remaining tokens continue streaming!
-                if !pending_raw_steps.is_empty() {
-                    if remaining_actions == 0 {
-                        final_goal_status = "continue".to_string();
-                        round_interrupted_terminal = true;
-                        break;
+                if !batch.steps.is_empty() {
+                    // The stream limits model steps, but an implicit prerequisite
+                    // also consumes a slot, even when the tail arrives later.
+                    let round_left = stream
+                        .step_cap
+                        .saturating_sub(dispatched_steps_this_round)
+                        .min(remaining_actions);
+                    if batch.steps.len() > round_left {
+                        // The final parser reports a blocked plan including
+                        // usage. Keep collecting Done, not the excess action.
+                        batch.steps.clear();
+                        continue;
                     }
-                    let micro_cap = if dispatched_steps_this_round == 0
-                        && !steps_closed
-                        && stream_done.is_none()
-                        && waiting_for_branch == 0
-                    {
+                    let micro_cap = if first && batch.open() && waiting_for_branch == 0 {
                         4
                     } else {
                         16
                     }
-                    .min(remaining_actions);
-                    let mut raw_chunk = Vec::with_capacity(micro_cap);
-                    while raw_chunk.len() < micro_cap {
-                        let Some(st) = pending_raw_steps.pop_front() else {
-                            break;
-                        };
-                        raw_chunk.push(st);
-                    }
-
-                    let chunk_len = raw_chunk.len();
-                    let raw_chunk = Value::Array(raw_chunk);
+                    .min(round_left);
+                    let chunk_len = micro_cap.min(batch.steps.len());
+                    let raw_chunk = Value::Array(batch.steps.drain(..chunk_len).collect());
+                    // Reserve every already-buffered tail step. Never knowingly
+                    // turn an oversized batch into a partial command.
+                    let available = round_left - batch.steps.len();
                     let mut refresh_attempts = 0;
                     let validate = if dispatched_steps_this_round == 0 {
                         sanitize_and_validate_steps
@@ -1728,7 +1629,7 @@ impl ProviderService {
                             &planner.capabilities,
                             &planner.frozen_scope,
                             &cur_context,
-                            micro_cap,
+                            available,
                         );
                         if dispatched_steps_this_round == 0
                             || refresh_attempts == 3
@@ -1779,6 +1680,10 @@ impl ProviderService {
                     let mut validated_chunk = match validation {
                         Ok(v) if !v.is_empty() => v,
                         Ok(_) => continue,
+                        Err(e) if e == NO_ACTIONS => {
+                            batch.steps.clear();
+                            continue;
+                        }
                         Err(val_err) => {
                             if was_prestarted && dispatched_steps_this_round == 0 {
                                 // Speculative pre-started stream saw stale active_methods grants; cleanly re-stream on fresh context!
@@ -1825,13 +1730,17 @@ impl ProviderService {
                         break;
                     }
 
-                    let open = !steps_closed && stream_done.is_none();
+                    if first {
+                        // An inserted prerequisite can exhaust the budget before
+                        // the model finishes. Publish only the final checked reply.
+                        implicit_action = validated_chunk.len() > chunk_len;
+                    }
                     match recovery.branch(
                         &cur_context["state_brief"],
                         &before_evidence,
                         &validated_chunk,
-                        chunk_len < remaining_actions.min(16)
-                            && (open || !pending_raw_steps.is_empty()),
+                        validated_chunk.len() < round_left.min(16)
+                            && (batch.open() || !batch.steps.is_empty()),
                     ) {
                         Branch::Normal => {}
                         Branch::NeedMore => {
@@ -1840,7 +1749,7 @@ impl ProviderService {
                                 unreachable!()
                             };
                             for item in raw.into_iter().rev() {
-                                pending_raw_steps.push_front(item);
+                                batch.steps.push_front(item);
                             }
                             continue;
                         }
@@ -1864,7 +1773,7 @@ impl ProviderService {
                             goal_recovery::defer_tail(
                                 &mut validated_chunk,
                                 through,
-                                &mut pending_raw_steps,
+                                &mut batch.steps,
                             );
                             // Keep the guard through the dependent tail, even
                             // after the detour changes the current scene.
@@ -1872,6 +1781,13 @@ impl ProviderService {
                         }
                     }
 
+                    if validated_chunk.len() > micro_cap {
+                        goal_recovery::defer_tail(
+                            &mut validated_chunk,
+                            micro_cap,
+                            &mut batch.steps,
+                        );
+                    }
                     let chunk_queue_steps: Vec<Value> = validated_chunk
                         .iter()
                         .enumerate()
@@ -1879,7 +1795,7 @@ impl ProviderService {
                         .collect();
 
                     // Only a completed plan's final batch can fund a look-ahead.
-                    if pending_raw_steps.is_empty()
+                    if batch.steps.is_empty()
                         && !checking_detour
                         && prestarted.is_none()
                         && chunk_queue_steps.len() >= 3
@@ -1887,7 +1803,7 @@ impl ProviderService {
                         && remaining_actions > chunk_queue_steps.len()
                         && extract_allowed_timeline_tags(&cur_context).is_empty()
                     {
-                        if let Some(fin_p) = stream.tail_plan(&stream_done)? {
+                        if let Some(fin_p) = stream.tail_plan(&batch.done)? {
                             let la_recalled = self.compose_epoch_memories_ranked(
                                 &arc_s,
                                 &namespace,
@@ -1961,20 +1877,11 @@ impl ProviderService {
                     last_queue_id = Some(qid.clone());
                     // StepsClosed can end the wait with its same-chunk reply still buffered.
                     // Drain without waiting before the blocking submission.
-                    while steps_closed && stream_done.is_none() {
-                        match rx.try_recv() {
-                            Ok(StreamPlanEvent::EarlyReply(rt)) => deferred_early_reply = Some(rt),
-                            Ok(
-                                StreamPlanEvent::Steps(steps) | StreamPlanEvent::StepsClosed(steps),
-                            ) => {
-                                pending_raw_steps.extend(steps);
-                            }
-                            Ok(StreamPlanEvent::Done(done_res)) => stream_done = Some(done_res),
-                            Err(_) => break,
-                        }
+                    if batch.closed {
+                        batch.drain(rx, |rt| deferred_early_reply = Some(rt));
                     }
                     if let Some(rt) = deferred_early_reply.take() {
-                        handle_early_reply(rt, true, &mut deferred_early_reply);
+                        handle_early_reply(rt, !implicit_action, &mut deferred_early_reply);
                     }
                     let receipt =
                         endpoint.call_core("queue.submit", Some(&g2a_sid), queue_payload.clone());
@@ -2215,7 +2122,7 @@ impl ProviderService {
                     }
                 }
 
-                if pending_raw_steps.is_empty() && stream_done.is_some() {
+                if batch.steps.is_empty() && batch.done.is_some() {
                     break;
                 }
             }
@@ -2261,7 +2168,8 @@ impl ProviderService {
             }
 
             // Stream finished cleanly and all streamed steps of this round settled without friction!
-            let mut plan = match stream_done
+            let mut plan = match batch
+                .done
                 .unwrap_or_else(|| Err("ai_stream_incomplete".to_string()))
             {
                 Ok(p) => p,

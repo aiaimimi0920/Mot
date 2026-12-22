@@ -92,17 +92,20 @@ fn snapshot_consumers_reject_delayed_frames_and_accept_scene_and_session_reset()
         a.command(&open).unwrap();
         set(1, 1, 0);
         assert_eq!(a.command(&observe).unwrap()["epoch"], 1);
-        assert!(h.0.borrow().calls.iter().all(|(op, _)| !matches!(
-            op.as_str(), "queue.submit" | "chat.send"
-        )));
+        assert!(h
+            .0
+            .borrow()
+            .calls
+            .iter()
+            .all(|(op, _)| !matches!(op.as_str(), "queue.submit" | "chat.send")));
     }
 }
 
 #[test]
 fn newer_learning_view_does_not_allow_confirmation_from_a_delayed_board() {
     let h = Mock::default();
-    let mut a = Agent::new(h.clone(), "trial".into(), Memory(db_path()), None)
-        .local_policy(false, true);
+    let mut a =
+        Agent::new(h.clone(), "trial".into(), Memory(db_path()), None).local_policy(false, true);
     a.command(&json!({"op":"open"})).unwrap();
     let first = a.command(&json!({"op":"observe"})).unwrap();
     let ticket = &first["suggestion"]["ticket"];
@@ -116,7 +119,12 @@ fn newer_learning_view_does_not_allow_confirmation_from_a_delayed_board() {
         matches!(result, Err("stale_context" | "no_suggestion")),
         "{result:?}"
     );
-    assert!(h.0.borrow().calls.iter().all(|(op, _)| op != "queue.submit"));
+    assert!(h
+        .0
+        .borrow()
+        .calls
+        .iter()
+        .all(|(op, _)| op != "queue.submit"));
 }
 #[test]
 fn projected_choices_keep_schema_order_and_exact_strings() {

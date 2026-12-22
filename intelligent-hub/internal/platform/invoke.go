@@ -24,8 +24,7 @@ func (g *Gateway) invokeCommand(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	user, ok := g.requireUser(w, r)
-	if !ok {
+	if _, ok := g.requireUser(w, r); !ok {
 		return
 	}
 	var req commandRequest
@@ -33,6 +32,10 @@ func (g *Gateway) invokeCommand(w http.ResponseWriter, r *http.Request) {
 	d.DisallowUnknownFields()
 	if d.Decode(&req) != nil || d.Decode(new(any)) != io.EOF {
 		writeErr(w, http.StatusBadRequest, "invalid command request")
+		return
+	}
+	user, ok := g.requireUser(w, r)
+	if !ok {
 		return
 	}
 	req.Command = strings.TrimSpace(req.Command)

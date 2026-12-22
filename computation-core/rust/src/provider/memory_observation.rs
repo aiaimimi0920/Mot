@@ -354,6 +354,17 @@ struct BorrowedObsEnvelope<'a> {
 }
 
 pub(crate) fn observation_borrowed(text: &str) -> Option<(Option<Cow<'_, str>>, SeenVal<'_>)> {
+    let row = observation_with_revision(text)?;
+    Some((row.timeline, row.seen))
+}
+
+pub(super) struct BorrowedObservation<'a> {
+    pub rev: u64,
+    pub timeline: Option<Cow<'a, str>>,
+    pub seen: SeenVal<'a>,
+}
+
+pub(super) fn observation_with_revision(text: &str) -> Option<BorrowedObservation<'_>> {
     let trimmed = text.trim_start();
     if text.len() > MAX_ROW_BYTES
         || !trimmed.starts_with('{')
@@ -371,7 +382,11 @@ pub(crate) fn observation_borrowed(text: &str) -> Option<(Option<Cow<'_, str>>, 
         BorrowedTimeline::Tag(tag) => Some(tag),
         BorrowedTimeline::Invalid => return None,
     };
-    Some((timeline, SeenVal::Obj(env.seen.0)))
+    Some(BorrowedObservation {
+        rev: env.rev,
+        timeline,
+        seen: SeenVal::Obj(env.seen.0),
+    })
 }
 
 #[derive(Default)]

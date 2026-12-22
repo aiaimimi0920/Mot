@@ -27,6 +27,10 @@ impl Onset {
 }
 
 #[cfg(test)]
+#[path = "frame_endpoint_tests.rs"]
+mod endpoint_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -124,7 +128,9 @@ impl VoiceEngine {
         active_capture: &mut Option<ActiveUtteranceCapture>,
         force_barge_allowance: bool,
     ) {
-        let cfg = {
+        // The 20 ms path needs only scalar VAD settings. Copy ASR configuration
+        // at capture boundaries, never the TTS settings or keys on every frame.
+        let vad = {
             let guard = self.config.read().expect("voice config lock poisoned");
             if !guard.vad.voice_input_enabled || vad_epoch != self.vad_epoch() {
                 return;
@@ -132,7 +138,7 @@ impl VoiceEngine {
             let mut t = self.telemetry.lock().expect("telemetry lock poisoned");
             t.mic_peak = frame.peak.max(t.mic_peak * 0.72);
             t.mic_rms = frame.rms.max(t.mic_rms * 0.72);
-            guard.clone()
+            guard.vad.clone()
         };
         onset.sync(vad_epoch);
         let Onset {
@@ -143,7 +149,7 @@ impl VoiceEngine {
         } = onset;
 
         if active_capture.as_ref().is_some_and(|cap| {
-            !cap.kind.allowed(&cfg.vad)
+            !cap.kind.allowed(&vad)
                 || (cap.kind == CaptureKind::HandsFreeVad && cap.vad_epoch != vad_epoch)
         }) {
             if let Some(cap) = active_capture.take() {
@@ -173,7 +179,7 @@ impl VoiceEngine {
             }
 
             // Hands-Free Auto-VAD endpointing using `segmenter.rs` (`evaluate_segment_readiness`)
-            let is_voice_frame = frame.rms >= cfg.vad.speech_rms_threshold * 0.75;
+            let is_voice_frame = frame.rms >= vad.speech_rms_threshold * 0.75;
             if is_voice_frame {
                 cap.trailing_silence_ms = 0;
                 cap.voiced_ms += 20;
@@ -183,8 +189,8 @@ impl VoiceEngine {
             cap.elapsed_ms += 20;
 
             let seg_cfg = SegmenterConfig {
-                punctuation_pause_ms: cfg.vad.punctuation_commit_ms,
-                soft_pause_ms: cfg.vad.silence_commit_ms,
+                punctuation_pause_ms: vad.punctuation_commit_ms,
+                soft_pause_ms: vad.silence_commit_ms,
                 min_soft_chars: 1,
                 max_segment_ms: 14_000,
                 max_pending_chars: 110,
@@ -196,28 +202,33 @@ impl VoiceEngine {
                 cap.elapsed_ms,
                 &seg_cfg,
             );
-            let energy_fallback_commit = current_partial.is_empty()
-                && cap.voiced_ms >= 180
-                && cap.trailing_silence_ms >= cfg.vad.silence_commit_ms + 160;
-            let noise_abort =
+            // Give borderline bursts (140–160 ms) the full preview grace
+            // period, but never join them to a later utterance or lower the
+            // threshold for sending audio without a transcript.
+            let energy_endpoint = current_partial.is_empty()
+                && cap.voiced_ms >= 140
+                && cap.trailing_silence_ms >= vad.silence_commit_ms.saturating_add(160);
+            let short_noise =
                 current_partial.is_empty() && cap.voiced_ms < 140 && cap.trailing_silence_ms >= 480;
-
-            if noise_abort {
+            if short_noise || (energy_endpoint && cap.voiced_ms < 180) {
                 cap.cancel();
-                if let Ok(mut t) = self.telemetry.lock() {
-                    t.capturing = false;
-                    t.capture_mode = "none".to_string();
-                    t.partial_text.clear();
-                }
+                self.clear_capture_telemetry();
                 return;
             }
 
             if readiness != SegmentReadiness::Hold
-                || energy_fallback_commit
+                || energy_endpoint
                 || cap.all_pcm_16k.len() >= MAX_UTTERANCE_SAMPLES_16K
             {
                 let started = cap.started_at;
-                self.finalize_vad(cap, &cfg.asr, started);
+                // finalize_vad rechecks the capture epoch after this snapshot.
+                let asr = self
+                    .config
+                    .read()
+                    .expect("voice config lock poisoned")
+                    .asr
+                    .clone();
+                self.finalize_vad(cap, &asr, started);
             } else {
                 *active_capture = Some(cap);
             }
@@ -230,7 +241,7 @@ impl VoiceEngine {
         }
         pre_roll.push_back(frame.samples_i16);
 
-        if !cfg.vad.hands_free_enabled {
+        if !vad.hands_free_enabled {
             *consecutive_speech_frames = 0;
             *consecutive_barge_frames = 0;
             return;
@@ -241,14 +252,13 @@ impl VoiceEngine {
 
         if tts_active_or_tail {
             *consecutive_speech_frames = 0;
-            if !cfg.vad.barge_in_enabled && !force_barge_allowance {
+            if !vad.barge_in_enabled && !force_barge_allowance {
                 *consecutive_barge_frames = 0;
                 return;
             }
-            let barge_thresh = cfg
-                .vad
+            let barge_thresh = vad
                 .barge_in_rms_threshold
-                .max(cfg.vad.speech_rms_threshold * 2.4);
+                .max(vad.speech_rms_threshold * 2.4);
             if frame.rms >= barge_thresh {
                 *consecutive_barge_frames += 1;
             } else {
@@ -260,7 +270,7 @@ impl VoiceEngine {
             *consecutive_barge_frames = 0;
         } else {
             *consecutive_barge_frames = 0;
-            if frame.rms >= cfg.vad.speech_rms_threshold {
+            if frame.rms >= vad.speech_rms_threshold {
                 *consecutive_speech_frames += 1;
             } else {
                 *consecutive_speech_frames = 0;
@@ -271,8 +281,8 @@ impl VoiceEngine {
             *consecutive_speech_frames = 0;
         }
 
-        let barged = {
-            let _guard = self.config.read().expect("voice config lock poisoned");
+        let (barged, asr) = {
+            let guard = self.config.read().expect("voice config lock poisoned");
             if self.vad_epoch() != vad_epoch {
                 return;
             }
@@ -280,10 +290,9 @@ impl VoiceEngine {
             if interrupted {
                 self.record_barge_in("hands_free_barge_in");
             }
-            interrupted
+            (interrupted, guard.asr.clone())
         };
-        let mut cap =
-            ActiveUtteranceCapture::start(self, &cfg.asr, CaptureKind::HandsFreeVad, barged);
+        let mut cap = ActiveUtteranceCapture::start(self, &asr, CaptureKind::HandsFreeVad, barged);
         cap.vad_epoch = vad_epoch;
         for pr in pre_roll.drain(..) {
             if !self.push_live_frame(&mut cap, &pr) {

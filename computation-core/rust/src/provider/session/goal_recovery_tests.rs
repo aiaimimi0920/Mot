@@ -7,6 +7,9 @@ mod settlement;
 #[path = "goal_handoff_tests.rs"]
 mod handoff;
 
+#[path = "goal_dispatch_tests.rs"]
+mod dispatch;
+
 struct Replay {
     service: Arc<ProviderService>,
     model: TcpListener,
@@ -46,6 +49,10 @@ impl Replay {
 
     fn settle(&self, ids: &[&str], failed: Option<usize>, context: Value) {
         let frame = self.recv("queue.submit");
+        self.ack(&frame, ids, failed, context);
+    }
+
+    fn ack(&self, frame: &Value, ids: &[&str], failed: Option<usize>, context: Value) {
         let sent = frame["body"]["payload"]["steps"].as_array().unwrap();
         let actual: Vec<_> = sent
             .iter()
@@ -68,7 +75,7 @@ impl Replay {
             .collect();
         reply(
             &self.service,
-            &frame,
+            frame,
             json!({
                 "queue_id":frame["body"]["payload"]["queue_id"],
                 "queue_state":if failed.is_some() { "aborted" } else { "completed" },

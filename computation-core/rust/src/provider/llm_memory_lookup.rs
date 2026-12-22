@@ -84,7 +84,10 @@ pub(super) fn query_observed_matches(index: &[Value], query: &str) -> Vec<Value>
         .flat_map(char::to_lowercase)
         .collect();
     let ordered = mentions_list_order(&query);
-    let mut terms = BTreeMap::<(&str, &str, &str), Vec<Value>>::new();
+    // Most indexed values are never requested. Keep identities borrowed until
+    // a term survives disambiguation, ordering and the group limit.
+    type Identity<'a> = (&'a Value, &'a str, &'a Value);
+    let mut terms = BTreeMap::<(&str, &str, &str), Vec<Identity<'_>>>::new();
     for row in index {
         let fields = row["entity"]
             .as_object()
@@ -96,12 +99,12 @@ pub(super) fn query_observed_matches(index: &[Value], query: &str) -> Vec<Value>
         for (field, value) in fields {
             let Some(text) = value
                 .as_str()
-                .filter(|v| v.chars().count() >= 2 && v.len() <= 96)
+                .filter(|v| v.len() <= 96 && v.chars().nth(1).is_some())
             else {
                 continue;
             };
             let ids = terms.entry((part, field, text)).or_default();
-            let identity = json!({"timeline":row["timeline"],"id_field":id_field,"id":id});
+            let identity = (&row["timeline"], id_field.as_str(), id);
             if !ids.contains(&identity) {
                 ids.push(identity);
             }
@@ -146,20 +149,24 @@ pub(super) fn query_observed_matches(index: &[Value], query: &str) -> Vec<Value>
             }
         }
         if let Some(offset) = exact.or_else(|| related.as_ref().map(|(offset, _)| *offset)) {
-            let mut row = json!({"part":part,"field":field,"value":value,"identities":ids});
-            if let Some((_, mention)) = related {
-                row["approximate_mention"] = json!(mention);
-            }
-            matched.push((offset, row));
+            matched.push((offset, part, field, value, ids, related));
         }
     }
     if ordered {
-        matched.sort_by_key(|(offset, _)| *offset);
+        matched.sort_by_key(|(offset, ..)| *offset);
     }
     let mut remaining = MAX_BYTES - 1;
     matched
         .into_iter()
-        .filter_map(|(_, row)| {
+        .filter_map(|(_, part, field, value, ids, related)| {
+            let identities = ids.iter().map(|&(timeline, id_field, id)| {
+                json!({"timeline":timeline,"id_field":id_field,"id":id})
+            }).collect();
+            let mut row = json!({"part":part,"field":field,"value":value});
+            row["identities"] = Value::Array(identities);
+            if let Some((_, mention)) = related {
+                row["approximate_mention"] = Value::String(mention);
+            }
             let bytes = row.to_string().len() + 1;
             remaining = remaining.checked_sub(bytes)?;
             Some(row)
@@ -224,6 +231,60 @@ mod tests {
         let matches = query_observed_matches(&sightings, "松松和银杏分别是几号？");
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0]["value"], "银杏");
+    }
+
+    #[test]
+    fn ordered_lookup_never_borrows_characters_from_exact_labels() {
+        let row =
+            |id, label| json!({"part":"garden","timeline":null,"entity":{"id":id,"label":label}});
+        let index = [row(1, "雪松"), row(2, "松树"), row(3, "银杏")];
+        let labels = |query| {
+            query_observed_matches(&index, query)
+                .into_iter()
+                .map(|r| r["value"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels("雪松松动了吗？银杏还在吗？请分别回答。"),
+            ["雪松", "银杏"]
+        );
+        assert_eq!(
+            labels("雪松松动了吗？银杏和松松分别是几号？"),
+            ["雪松", "银杏", "松树"]
+        );
+        assert_eq!(
+            labels("雪松松松和银杏分别是几号？"),
+            ["雪松", "松树", "银杏"]
+        );
+        // A weak mention can also end inside a different exact field.
+        let mut index = index;
+        index[0]["entity"]["zone"] = json!("松林");
+        let hits = query_observed_matches(&index, "银杏、松松林分别在哪里？");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[1]["value"], "松林");
+    }
+
+    #[test]
+    #[ignore = "manual paired release benchmark"]
+    fn perf_prompt_entity_bindings() {
+        let rows: Vec<_> = (0..16).map(|i| json!({"part":"lab", "timeline":"room", "entity":{
+            "id":format!("gauge-{i}"), "label":format!("仪表{i}号"), "color":format!("tone-{i}"),
+            "unit":"kPa", "reading":i + 9
+        }})).collect();
+        for (name, query, count) in [
+            ("absent", "之前看到了什么？", 0),
+            ("pair", "仪表15号和仪表3号的读数分别是多少？", 2),
+            ("shared", "Which ones used kPa?", 1),
+        ] {
+            let result = query_observed_matches(&rows, query);
+            assert_eq!(result.len(), count);
+            if name == "shared" {
+                assert_eq!(result[0]["identities"].as_array().unwrap().len(), 16);
+            }
+            crate::provider::perf::measure(&format!("bindings-{name}"), 1000, || {
+                std::hint::black_box(query_observed_matches(&rows, std::hint::black_box(query)));
+            });
+        }
     }
 
     #[test]

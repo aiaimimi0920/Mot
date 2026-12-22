@@ -1,11 +1,12 @@
 //! A transient evidence graph. Nodes are observed entities, edges point to
 //! records in the current authorized pool; no assertions are inferred or persisted.
-use super::memory_entity_rank::{self, Name};
+use super::memory_entity_rank::{Name, NameQuery, RecordNames};
 use crate::fx::{FxHashMap, FxHashSet};
 use crate::provider::memory_observation::{
     observation_borrowed, seen_entity_identity, seen_get, seen_get_mut, SeenVal,
 };
 use crate::provider::store::MEMORY_HISTORY_LIMIT;
+use std::borrow::Cow;
 
 pub(super) struct Evidence {
     timeline: String,
@@ -17,14 +18,28 @@ pub(super) struct Evidence {
 }
 
 impl Evidence {
+    #[cfg(test)]
     pub(super) fn parse(text: &str) -> Option<Self> {
-        let (timeline, mut seen) = observation_borrowed(text)?;
-        let (nodes, names) = entities(&seen);
-        let mut exact_buf = Vec::with_capacity(text.len());
+        Self::parse_for(text, &NameQuery::new(""))
+    }
+
+    pub(super) fn parse_for(text: &str, query: &NameQuery) -> Option<Self> {
+        let (timeline, seen) = observation_borrowed(text)?;
+        Some(Self::from_observation(text.len(), timeline, seen, query))
+    }
+
+    pub(super) fn from_observation(
+        size: usize,
+        timeline: Option<Cow<'_, str>>,
+        mut seen: SeenVal<'_>,
+        query: &NameQuery,
+    ) -> Self {
+        let (nodes, names) = entities(&seen, query);
+        let mut exact_buf = Vec::with_capacity(size);
         serde_json::to_writer(&mut exact_buf, &seen).expect("serializable seen");
         let exact_seen = String::from_utf8(exact_buf).expect("valid UTF-8 seen");
         let mut labels = Vec::new();
-        if !nodes.is_empty() && has_entity_label(&seen) {
+        if !nodes.is_empty() {
             extract_labels(&mut seen, &mut labels);
         }
         let (fingerprint, exact_seen_with_labels) = if labels.is_empty() {
@@ -37,14 +52,14 @@ impl Evidence {
                 Some(exact_seen),
             )
         };
-        Some(Self {
-            timeline: timeline.map_or_else(String::new, |t| t.into_owned()),
+        Self {
+            timeline: timeline.map_or_else(String::new, Cow::into_owned),
             nodes,
             fingerprint,
             labels,
             exact_seen_with_labels,
             names,
-        })
+        }
     }
 
     pub(super) fn near_repeat(&self, other: &Self) -> bool {
@@ -82,20 +97,6 @@ impl Evidence {
     }
 }
 
-fn has_entity_label(value: &SeenVal<'_>) -> bool {
-    match value {
-        SeenVal::Arr(values) => values.iter().any(has_entity_label),
-        SeenVal::Obj(values) => {
-            (seen_get(values, "label").is_some_and(SeenVal::is_string)
-                && values
-                    .iter()
-                    .any(|(key, val)| seen_entity_identity(key.as_ref(), val)))
-                || values.iter().any(|(_, val)| has_entity_label(val))
-        }
-        _ => false,
-    }
-}
-
 fn extract_labels(value: &mut SeenVal<'_>, labels: &mut Vec<String>) {
     match value {
         SeenVal::Arr(values) => {
@@ -106,16 +107,23 @@ fn extract_labels(value: &mut SeenVal<'_>, labels: &mut Vec<String>) {
         SeenVal::Obj(values) => {
             // Only explicit entity display labels get a separate comparison.
             // Everything else, including geometry and semantics, must match.
-            if values
-                .iter()
-                .any(|(key, val)| seen_entity_identity(key.as_ref(), val))
+            if seen_get(values, "label").is_some_and(SeenVal::is_string)
+                && values
+                    .iter()
+                    .any(|(key, val)| seen_entity_identity(key.as_ref(), val))
             {
-                if let Some(value @ SeenVal::Str(_)) = seen_get_mut(values, "label") {
-                    let label = value.as_str().unwrap();
-                    let trimmed = label.trim().trim_end_matches(['！', '!', '。']).trim();
-                    labels.push(trimmed.split_whitespace().collect::<Vec<_>>().join(" "));
-                    *value = SeenVal::Null;
+                let value = seen_get_mut(values, "label").unwrap();
+                let label = value.as_str().unwrap();
+                let trimmed = label.trim().trim_end_matches(['！', '!', '。']).trim();
+                let mut normalized = String::with_capacity(trimmed.len());
+                for word in trimmed.split_whitespace() {
+                    if !normalized.is_empty() {
+                        normalized.push(' ');
+                    }
+                    normalized.push_str(word);
                 }
+                labels.push(normalized);
+                *value = SeenVal::Null;
             }
             for (_, value) in values.iter_mut() {
                 extract_labels(value, labels);
@@ -152,13 +160,13 @@ fn near_label(a: &str, b: &str) -> bool {
     edited && left.next().is_none()
 }
 
-fn entities(seen: &SeenVal<'_>) -> (Vec<String>, Vec<Name>) {
+fn entities(seen: &SeenVal<'_>, query: &NameQuery) -> (Vec<String>, Vec<Name>) {
     fn walk<'a>(
         value: &'a SeenVal<'a>,
         path: &mut Vec<&'a str>,
         remaining: &mut usize,
         out: &mut Vec<String>,
-        names: &mut Vec<Name>,
+        names: &mut RecordNames<'_>,
     ) {
         if *remaining == 0 || path.len() > 6 || out.len() == 12 {
             return;
@@ -166,7 +174,7 @@ fn entities(seen: &SeenVal<'_>) -> (Vec<String>, Vec<Name>) {
         *remaining -= 1;
         match value {
             SeenVal::Obj(fields) => {
-                memory_entity_rank::collect_seen(fields, path, names);
+                names.collect_seen(fields, path);
                 for (key, val) in fields {
                     if *remaining == 0 || out.len() == 12 {
                         break;
@@ -197,9 +205,9 @@ fn entities(seen: &SeenVal<'_>) -> (Vec<String>, Vec<Name>) {
         }
     }
     let mut out = Vec::new();
-    let mut names = Vec::new();
+    let mut names = query.record();
     walk(seen, &mut Vec::new(), &mut 96, &mut out, &mut names);
-    (out, names)
+    (out, names.matches)
 }
 
 pub(super) fn ranking_representatives(evidence: &[Option<Evidence>]) -> Vec<usize> {
@@ -217,20 +225,24 @@ pub(super) fn ranking_representatives(evidence: &[Option<Evidence>]) -> Vec<usiz
 }
 
 pub(super) fn related(evidence: &[Option<&Evidence>], seeds: &[usize]) -> Vec<usize> {
-    if seeds.is_empty() {
+    // Fusion produces distinct seeds. Only unranked neighbors of the top
+    // seeds can extend that list, so avoid building an unusable graph.
+    let leaders = &seeds[..seeds.len().min(8)];
+    if seeds.len() == evidence.len() {
         return Vec::new();
     }
-    let mut graph =
-        FxHashMap::<(&str, &str), Vec<usize>>::with_capacity_and_hasher(64, Default::default());
-    for (index, entry) in evidence.iter().enumerate().rev() {
-        if let Some(entry) = entry {
+    // Only leader nodes can be queried. Keep the full newest-first list for
+    // each of them: earlier nodes may already have claimed some neighbors.
+    let mut graph = FxHashMap::<(&str, &str), Vec<usize>>::default();
+    for &index in leaders {
+        if let Some(entry) = evidence[index] {
             for node in &entry.nodes {
-                graph
-                    .entry((&entry.timeline, node))
-                    .or_default()
-                    .push(index);
+                graph.entry((&entry.timeline, node)).or_default();
             }
         }
+    }
+    if graph.is_empty() {
+        return Vec::new();
     }
     let mut visited = [false; MEMORY_HISTORY_LIMIT];
     for &s in seeds {
@@ -238,14 +250,26 @@ pub(super) fn related(evidence: &[Option<&Evidence>], seeds: &[usize]) -> Vec<us
             visited[s] = true;
         }
     }
+    for (index, entry) in evidence.iter().enumerate().take(MEMORY_HISTORY_LIMIT).rev() {
+        if visited[index] {
+            continue;
+        }
+        if let Some(entry) = entry {
+            for node in &entry.nodes {
+                if let Some(neighbors) = graph.get_mut(&(entry.timeline.as_str(), node.as_str())) {
+                    neighbors.push(index);
+                }
+            }
+        }
+    }
     let mut results = Vec::new();
-    for &index in seeds.iter().take(8) {
+    for &index in leaders {
         if let Some(entry) = &evidence[index] {
             for node in &entry.nodes {
                 if let Some(neighbors) = graph.get(&(entry.timeline.as_str(), node.as_str())) {
                     let mut added = 0;
                     for neighbor in neighbors.iter().copied() {
-                        if neighbor < MEMORY_HISTORY_LIMIT && !visited[neighbor] {
+                        if !visited[neighbor] {
                             visited[neighbor] = true;
                             results.push(neighbor);
                             added += 1;
@@ -263,3 +287,7 @@ pub(super) fn related(evidence: &[Option<&Evidence>], seeds: &[usize]) -> Vec<us
     }
     results
 }
+
+#[cfg(test)]
+#[path = "memory_graph_tests.rs"]
+mod tests;

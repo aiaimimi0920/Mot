@@ -105,10 +105,13 @@ func (g *Gateway) authResponse(w http.ResponseWriter, user PublicUser, token str
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": user, "token": token, "operator": g.isOperator(user)})
 }
 
-// A probe or configuration round trip must not restore a concurrently
-// deleted provider, overwrite a newer URL, or transfer an earlier secret.
-func (g *Gateway) startProviderChange(w http.ResponseWriter, r *http.Request) bool {
+// Admit before reading, but never hold the directory lock across a slow upload.
+// Keep the whole probe/configuration and writeback atomic with respect to DELETE.
+func (g *Gateway) startProviderChange(w http.ResponseWriter, r *http.Request, body any) bool {
 	if !g.requireOperator(w, r) {
+		return false
+	}
+	if body != nil && (!decodeObject(w, r, body) || !g.requireOperator(w, r)) {
 		return false
 	}
 	if !g.providerMu.TryLock() {
@@ -116,4 +119,18 @@ func (g *Gateway) startProviderChange(w http.ResponseWriter, r *http.Request) bo
 		return false
 	}
 	return true
+}
+
+// Bind and unbind accept extra fields from older clients. Consume one bounded
+// document through EOF, then use the live session, not the admission snapshot.
+func (g *Gateway) readSlotWrite(w http.ResponseWriter, r *http.Request, body any) (PublicUser, bool) {
+	if _, ok := g.requireUser(w, r); !ok {
+		return PublicUser{}, false
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	if d.Decode(body) != nil || d.Decode(new(any)) != io.EOF {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return PublicUser{}, false
+	}
+	return g.requireUser(w, r)
 }

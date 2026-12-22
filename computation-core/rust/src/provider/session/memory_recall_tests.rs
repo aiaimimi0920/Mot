@@ -278,3 +278,84 @@ fn memory_recall_indexes_isolated_single_cjk_gauges_and_subsumes_progressive_ass
     );
     assert!(!recalled.contains(&draft_v1) && !recalled.contains(&draft_v2));
 }
+
+#[test]
+fn memory_recall_keeps_similar_or_contradictory_notes_in_mixed_history() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (service, session) = fixture(&listener);
+    let ns = session.lock().unwrap().namespace.clone();
+    let write = |kind, text: &str| {
+        service
+            .store
+            .append_memory_with_id(&ns, "tenant", "player", "slot", 2, "main", kind, text)
+            .unwrap();
+    };
+    write("passive", r#"{"rev":1,"seen":{"floor":2}}"#);
+    let notes = [
+        "北门已开",
+        "东北门已开",
+        "并非北门已开",
+        "北门已开启自动模式",
+    ];
+    for note in notes {
+        write("episodic", note);
+    }
+    let recalled = service.compose_epoch_memories(
+        &session,
+        &ns,
+        2,
+        &context(7, 0),
+        &[],
+        &HashSet::new(),
+        Some("之前对北门有哪些说法？"),
+    );
+    let reports: Vec<_> = recalled
+        .iter()
+        .filter(|r| is_assistant_memory_note(r))
+        .map(|r| serde_json::from_str::<serde_json::Value>(r).unwrap())
+        .collect();
+    assert_eq!(
+        reports
+            .iter()
+            .map(|r| r["assistant_note"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        notes
+    );
+    assert!(reports.iter().all(|r| r["timeline"] == "main"));
+    assert!(recalled.iter().any(|r| r.contains("floor")));
+}
+
+#[test]
+fn memory_recall_only_collapses_cumulative_note_prefixes_at_clause_breaks() {
+    let note =
+        |s: &str, timeline: &str| json!({"assistant_note":s,"timeline":timeline}).to_string();
+    for (short, long, timeline, collapse) in [
+        ("gate open", "not gate open", "hall", false),
+        (
+            "gate open",
+            "gate open only during inspection",
+            "hall",
+            false,
+        ),
+        ("valve_12", "valve_12_backup", "hall", false),
+        ("draft 1", "draft 10", "hall", false),
+        ("level 1", "level 1.5", "hall", false),
+        ("gate open", "gate open; next check", "hall", true),
+        ("北门已开", "北门已开，南门未开", "archive", false),
+        ("北门已开", "北门已开\n南门未开", "hall", true),
+    ] {
+        let old = note(short, "hall");
+        let new = note(long, timeline);
+        let result = select(vec!["direct".into(), old.clone(), new.clone()], Some(short));
+        assert!(result.contains(&new));
+        assert_eq!(!result.contains(&old), collapse, "{short:?} vs {long:?}");
+    }
+
+    // A lexical match may visit the older, longer note first during fill.
+    let earlier = note("gate open; bridge raised", "hall");
+    let later = note("gate open", "hall");
+    let mut rows = vec![earlier.clone(), later.clone()];
+    rows.extend((0..10).map(|i| format!("weather {i}")));
+    let result = select(rows, Some("bridge raised"));
+    assert!(result.contains(&earlier) && result.contains(&later));
+}

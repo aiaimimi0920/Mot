@@ -21,48 +21,82 @@ pub(super) struct Name {
     text: String,
 }
 
-pub(super) fn collect_seen(
-    fields: &[(Cow<'_, str>, SeenVal<'_>)],
-    path: &[&str],
-    out: &mut Vec<Name>,
-) {
-    if out.len() == MAX_NAMES_PER_RECORD {
-        return;
+pub(super) struct NameQuery(String);
+
+impl NameQuery {
+    pub(super) fn new(query: &str) -> Self {
+        Self(
+            query
+                .chars()
+                .take(2048)
+                .flat_map(char::to_lowercase)
+                .collect(),
+        )
     }
-    let Some((id_field, id)) = seen_entity_key(fields) else {
-        return;
-    };
-    let mut shared_id: Option<Arc<str>> = None;
-    for text in [
-        seen_get(fields, "name"),
-        seen_get(fields, "label"),
-        Some(id),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(SeenVal::as_str)
-    .filter(|text| text.len() <= 96 && text.trim().chars().count() >= 2)
-    {
-        if out.len() == MAX_NAMES_PER_RECORD {
+
+    // Substring membership is only a necessary condition. Keep ambiguous and
+    // nested names for the shared boundary and coverage check in anchors().
+    fn candidate(&self, text: &str) -> Option<String> {
+        if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.0.contains(text).then(|| text.to_owned());
+        }
+        let lower = text.to_lowercase();
+        self.0.contains(&lower).then_some(lower)
+    }
+
+    pub(super) fn record(&self) -> RecordNames<'_> {
+        RecordNames {
+            query: self,
+            remaining: MAX_NAMES_PER_RECORD,
+            matches: Vec::new(),
+        }
+    }
+}
+
+pub(super) struct RecordNames<'q> {
+    query: &'q NameQuery,
+    remaining: usize,
+    pub(super) matches: Vec<Name>,
+}
+
+impl RecordNames<'_> {
+    pub(super) fn collect_seen(&mut self, fields: &[(Cow<'_, str>, SeenVal<'_>)], path: &[&str]) {
+        if self.remaining == 0 || self.query.0.is_empty() {
             return;
         }
-        let identity = shared_id
-            .get_or_insert_with(|| {
-                serde_json::to_string(&(path, id_field, id))
-                    .expect("serializable entity identity")
-                    .into()
-            })
-            .clone();
-        let trimmed = text.trim();
-        let lowered = if trimmed.is_ascii() {
-            trimmed.to_ascii_lowercase()
-        } else {
-            trimmed.to_lowercase()
+        let Some((id_field, id)) = seen_entity_key(fields) else {
+            return;
         };
-        out.push(Name {
-            identity,
-            text: lowered,
-        });
+        let mut shared_id: Option<Arc<str>> = None;
+        for text in [
+            seen_get(fields, "name"),
+            seen_get(fields, "label"),
+            Some(id),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(SeenVal::as_str)
+        .filter(|text| text.len() <= 96)
+        .map(str::trim)
+        .filter(|text| text.chars().nth(1).is_some())
+        {
+            if self.remaining == 0 {
+                return;
+            }
+            // The cap applies before filtering, even for unrelated names.
+            self.remaining -= 1;
+            let Some(text) = self.query.candidate(text) else {
+                continue;
+            };
+            let identity = shared_id
+                .get_or_insert_with(|| {
+                    serde_json::to_string(&(path, id_field, id))
+                        .expect("serializable entity identity")
+                        .into()
+                })
+                .clone();
+            self.matches.push(Name { identity, text });
+        }
     }
 }
 
@@ -152,17 +186,15 @@ impl<'a> IdentityGroup<'a> {
 pub(super) fn anchors<'a>(
     evidence: impl IntoIterator<Item = Option<(&'a str, &'a [Name])>>,
     ranked: &[usize],
-    query: &str,
+    query: &NameQuery,
 ) -> Vec<usize> {
-    let query: String = query
-        .chars()
-        .take(2048)
-        .flat_map(char::to_lowercase)
-        .collect();
-    if query.is_empty() {
+    if query.0.is_empty() {
         return Vec::new();
     }
     let evidence: Vec<_> = evidence.into_iter().collect();
+    if evidence.iter().flatten().all(|(_, names)| names.is_empty()) {
+        return Vec::new();
+    }
     let mut groups: FxHashMap<&str, IdentityGroup<'_>> =
         FxHashMap::with_capacity_and_hasher(32, Default::default());
     // Choose the strongest already-ranked observation per scoped identity;
@@ -182,7 +214,7 @@ pub(super) fn anchors<'a>(
     // if it also has an occurrence not fully covered by a longer one. Record
     // coverage before filtering ambiguous names: ambiguity in a full mention
     // is not evidence that the player meant the shorter name instead.
-    let mentions = IndependentMentions::new(&query, groups.keys().copied());
+    let mentions = IndependentMentions::new(&query.0, groups.keys().copied());
     let mut independent: Vec<_> = groups
         .iter_mut()
         .filter_map(|(&name, group)| {
@@ -226,6 +258,14 @@ pub(super) fn anchors<'a>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn anchors<'a>(
+        evidence: impl IntoIterator<Item = Option<(&'a str, &'a [Name])>>,
+        ranked: &[usize],
+        query: &str,
+    ) -> Vec<usize> {
+        super::anchors(evidence, ranked, &NameQuery::new(query))
+    }
 
     fn names(raw: Value) -> Vec<Name> {
         let mut out = Vec::new();

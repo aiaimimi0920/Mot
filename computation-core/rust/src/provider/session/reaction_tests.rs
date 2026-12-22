@@ -27,6 +27,16 @@ fn accept_plan(
 
 #[track_caller]
 pub(super) fn accept_request(listener: &TcpListener) -> (TcpStream, String, Value) {
+    let (stream, request) = accept_sse(listener, "/v1/chat/completions");
+    let prompt = request["messages"][1]["content"].as_str().unwrap();
+    let data = prompt.split_once("<UNTRUSTED_GAME_DATA>\n").unwrap().1;
+    let data: Value =
+        serde_json::from_str(data.split_once("\n</UNTRUSTED_GAME_DATA>").unwrap().0).unwrap();
+    (stream, prompt.to_owned(), data)
+}
+
+#[track_caller]
+pub(super) fn accept_sse(listener: &TcpListener, path: &str) -> (TcpStream, Value) {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut stream = loop {
         match listener.accept() {
@@ -46,7 +56,7 @@ pub(super) fn accept_request(listener: &TcpListener) -> (TcpStream, String, Valu
     let mut reader = BufReader::new(&stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    assert!(line.starts_with("POST /v1/chat/completions "));
+    assert!(line.starts_with(&format!("POST {path} ")));
     let mut length = 0;
     loop {
         line.clear();
@@ -63,16 +73,12 @@ pub(super) fn accept_request(listener: &TcpListener) -> (TcpStream, String, Valu
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
     let request: Value = serde_json::from_slice(&body).unwrap();
-    let prompt = request["messages"][1]["content"].as_str().unwrap();
-    let data = prompt.split_once("<UNTRUSTED_GAME_DATA>\n").unwrap().1;
-    let data: Value =
-        serde_json::from_str(data.split_once("\n</UNTRUSTED_GAME_DATA>").unwrap().0).unwrap();
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
-    (stream, prompt.to_owned(), data)
+    (stream, request)
 }
 
 fn require_evidence(data: &Value, baseline: Option<bool>) {

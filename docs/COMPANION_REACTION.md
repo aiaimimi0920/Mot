@@ -217,3 +217,101 @@ go test ./internal/hub -run '^TestReaction' -count=1
 - 本批主动反应与查询专项运行 29 项通过；最终完整回归包含最后补充的执行者和回执身份断言。
 - 验证使用本地假模型及真实 Provider/Relay 路径，不代表真实模型决策质量或游戏响应延迟已改善。
 - 未切换运行实例、未打包部署、未提交或推送代码；保持其他工作树修改。
+
+### 提示意图、历史对象和流式解析（2026-12-21）
+
+- 玩家说「我自己来，只给提示！」或无标点的「我自己来你只给提示」时，本轮只答不动。
+  [巡灯回归](../computation-core/rust/src/provider/session/reaction_dispatch_tests.rs)中，前一种说法给模型的
+  `max_steps_this_round` 从 16 降到 0；即使环回模型仍给出「登梯」，Provider 也不发 `queue.submit`。
+- [历史字段回读](../computation-core/rust/src/provider/session/memory_refresh.rs)合并判断热缓存和已授权 SQLite 记录里的对象名。
+  「北侧压力阀」不再顺带选中「压力阀」，单独再问短名则保留两者。对象名里的「更新」或 `pressure`
+  不作为额外的查询要求。仍限制在 4 条、2 KiB 内，不向外部检索服务发送这些更新。
+- [实时解析](../computation-core/rust/src/provider/llm_stream.rs)跨分片保留顶层字段和动作游标，达到额度后停止展开动作，
+  仍可接收后续回复。早答与最终回复同样最多 400 个 Unicode 字符。零额度和末轮的回复等最终校验；
+  如果开头的 `<think>` 未闭合，不能用其中的 JSON 作为正式计划或连通性探测成功的依据。
+- Hub 的 8 个写入口在读完请求体后重新核验会话。上传期间注销，测试得到 401，无上游请求或服务商目录变更。
+  服务商配置上传不占目录锁，实际探测和写回仍互斥；不撤销已经转发的操作。`go -C intelligent-hub test ./...`
+  和 `go -C intelligent-hub test -race ./internal/platform -count=3` 均通过。
+
+**流式处理基准。** 同机 release，以 `102e8617` 的解析实现加同一基准为旧版。每条输入按 8 字节分片，
+先断言动作数、回复和关闭次数。新旧版交替执行 5 组，每组预热 10% 后取 5 批中位数，再取组间中位数。
+下表计入一条完整输入的扫描、动作展开和回调，不含网络、模型推理、最终计划校验或游戏执行。
+
+| [输入](../computation-core/rust/src/provider/llm_stream_tests.rs) | 旧版 ns/条 | 新版 ns/条 | 耗时下降 |
+| --- | ---: | ---: | ---: |
+| 单动作、短回复 | 5,807 | 2,230 | 61.6% |
+| 16 个动作在前 | 317,043 | 32,380 | 89.8% |
+| 3,072 字节摘要在前、单动作在末 | 861,778 | 6,673 | 99.2% |
+
+在 `computation-core/rust` 下复跑当前实现：
+
+```powershell
+cargo nextest run --locked --offline --release --lib --run-ignored only --test-threads 1 --success-output immediate -E 'test(perf_stream_progress)'
+```
+
+Rust release 全量 Nextest `9987aa53-ff99-4fec-9c55-080ad4dd8839`：507 通过、1 失败、53 跳过。
+唯一失败是原有 `suites::replay::catalog_batch` 零失配断言。报告 `target/scenario-replay-bea0c5e7a11e96edb2460b26b14006e1.json`
+与此前 `84cef7f4…` 相比仅有 4 处 `reason` 文案差异，仍为 227/230 检查点、96 通过、3 失配、1 未跑。
+原帧缺按键力度、配料剂量、堤防达标条件或安全灯相依据，见[证据边界](../computation-core/rust/GENERALIZATION.md#巡灯和原回放门禁)。
+另跑 Godot headless 的跨沟、兑色、盐田和巡灯 4 项练习测试，全部通过。它们验证本地 Agent 和公开规则，
+不计入原目录，也不代表外部模型或真人体验。改动文件格式检查通过；全仓 `cargo fmt --all --check`
+仍报告未改动的 `tests/suites/next_step.rs` 既有差异。
+
+### 首批动作、前置条件与授权校验（2026-12-21）
+
+- [首批合并](../computation-core/rust/src/provider/session/plan_batch.rs)只缩短本次有明确玩家命令、允许动作且 `steps` 尚未结束的首轮首批等待窗口（24 → 10 ms）。
+  已有 4 步或收到列表结束事件就不再等。主动反应和纠偏首批仍为 24 ms，后续批次仍为 130 ms。
+  这些是合并窗口，不是系统调度的硬时限。两步间隔落在新旧窗口之间时可能多一次队列往返。
+  与失败路线共享的前缀仍须等到分支明确或列表结束；断连不等同于正常闭合。
+- [前置动作](../computation-core/rust/src/provider/llm_prerequisite.rs)按完整方法编号或名称匹配，不能拿 `#01` 替代 `#010`。
+  仅允许同执行者、同目标已就绪、在授权范围内且参数校验通过的动作。没有明确指名的距离提示或空提示要求候选唯一，
+  资源缺口、矛盾或歧义不再任取第一个可用动作。补入的动作占本轮及目标额度；已知超额的批次不截尾执行，
+  晚到的超额批次不能撤销先前的有效回执，也不能凭模型草稿宣称成功。
+- [对照夹具](../computation-core/rust/src/provider/session/goal_dispatch_tests.rs)用同机环回 SSE，经过真实 Provider 至 Relay 收到首次 `queue.submit`。
+  每次都等首批抵达才发 `goal_status` 和 `[DONE]`，检查动作顺序、结算和单次模型调用。`invoke` 起算包含测试端的 5 ms 轮询，
+  首个 delta 写出前起算包含本机网络与解析。两者均不含真实推理、Hub 持久化及游戏执行。
+  在 `computation-core/rust` 下复跑当前实现：
+
+```powershell
+cargo nextest run --locked --offline --release --lib --run-ignored only --test-threads 1 --success-output immediate -E 'test(perf_first_queue)'
+```
+
+以上一轮流式解析优化后的版本加同一基准为对照。release 新旧交替 5 组，每种输入每组预热 1 次、采样 20 次。
+按版本和输入分别合并 100 个样本，P50/P95 取从小到大第 50/95 个值，单位 ms。
+
+| 首批输入 | delta → 提交 P50 旧 → 新 | delta → 提交 P95 旧 → 新 | invoke → 提交 P50 旧 → 新 |
+| --- | ---: | ---: | ---: |
+| 单步完成、列表仍开放 | 38.538 → 23.635 | 39.507 → 24.623 | 44.192 → 29.301 |
+| 单步与列表同时结束 | 0.118 → 0.118 | 0.161 → 0.206 | 5.738 → 5.772 |
+| 两个 SSE 分片一次写出 | 0.127 → 0.128 | 0.215 → 0.208 | 5.762 → 5.779 |
+| 第二片延后约 8 ms | 8.828 → 8.842 | 9.165 → 9.124 | 14.446 → 14.464 |
+
+两种双步输入在两个版本均为 0/100 拆批。收益集中在列表开放且下一片未到的情形，其他路径未见一致加速。
+另用[授权校验基准](../computation-core/rust/src/provider/llm_grant_tests.rs)测不含参数 schema 的单步，匹配项置于末尾。
+借用授权列表代替深复制后，1 项时 **2,670 → 1,348 ns/次**，128 项时 **161,130 → 3,440 ns/次**。
+各组预热 100 次后测 5 批 × 1,000 次，取批均值的组内、组间中位数。
+
+计算核心 release 全量 Nextest `46c3b955-829b-495d-8062-121b4570a9ed`：515 通过、1 失败、55 跳过。
+唯一失败仍是 `suites::replay::catalog_batch`，`target/scenario-replay-9bd8c99ca6e3f1fdebc8b6999bb2afd5.json`
+与上一轮 `bea0c5e7…` 报告的 SHA-256 相同，未调整回放断言。改动文件通过格式检查，全量格式差异仍仅在 `tests/suites/next_step.rs`。
+
+### Responses 只发完整计划时，首批动作不再等尾包（2026-12-21）
+
+当上游没有发有效文本增量时，[流式接收器](../computation-core/rust/src/provider/llm_responses_stream.rs)在成功的 `response.completed` 中拿到完整计划，先校验 JSON 对象，再交给现有动作和授权检查。截断或含重复键的计划不能提前派发。单独的 `response.output_text.done` 只代表一个分片；它和无类型旧网关响应都等流结束再回填。已有增量时不重放完整文本。
+
+[本地环回测试](../computation-core/rust/src/provider/session/goal_responses_tests.rs)扣住尾包，收到 `queue.submit` 才放行。`#01`、`#02` 按顺序同批提交，重复完成事件与迟到文本不会再触发一批。连接继续读取用量，尾包把输出从 12 更新为 15，保留输入 47，最终结算 62 tokens、1 次调用。
+
+计时对照将尾包**人为延后 40 ms**，从测试端写出计划前计至 Relay 收到首次 `queue.submit`。新旧 release 交替 5 组，每版每种输入每组预热 1 次、测 20 次；合并 100 个样本，按升序取第 50、95 个值。
+
+| 首批输入 | P50 旧 → 新（ms） | P95 旧 → 新（ms） |
+| --- | ---: | ---: |
+| 仅 `response.completed` | 40.864 → 0.177 | 41.833 → 0.688 |
+| 正常 delta 和完成事件同时写出 | 0.153 → 0.142 | 0.559 → 0.629 |
+
+收益是消除等待尾包的时间，不是加快模型推理。正常增量对照未见一致提速。仓库根目录复跑当前实现：
+
+```powershell
+cargo test --manifest-path computation-core/rust/Cargo.toml --locked --offline --release --lib -- --ignored --nocapture --test-threads 1 perf_responses_queue_dispatch
+```
+
+计算核心 release 全量 Nextest `8b5ea14f-064f-4434-ace9-e64c83c1de1f`：546 通过、1 失败、60 跳过。唯一失败仍是 `suites::replay::catalog_batch`（96 通过、3 失配、1 未跑）。本次 `target/scenario-replay-ca535a6e9c8995d3c32d2d9e47a2ebac.json` 与此前 `d53eda8c…` 报告的 SHA-256 均为 `62CD904F0A23478609046AC236213ED21268F58EF4630E616A1913E42BB71AD9`。全量格式检查仍仅在未改动的 `tests/suites/next_step.rs` 有差异。

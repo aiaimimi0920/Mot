@@ -1,0 +1,299 @@
+//! Resolve value lookups only inside one authorized, unambiguous collection.
+use super::{Evidence, NameQuery};
+use crate::fx::FxHashMap;
+use crate::provider::memory_observation::{
+    observation_with_revision, seen_entity_identity, seen_get, BorrowedObservation, SeenVal,
+};
+
+#[path = "memory_lookup_request.rs"]
+mod request;
+use request::{numbered, Lookup, Noun, Target};
+
+struct Member<'a> {
+    id: u64,
+    numbered_name: Option<&'a str>,
+    position: Option<&'a str>,
+    seen: &'a SeenVal<'a>,
+}
+
+fn members<'a>(
+    observations: &'a [Option<BorrowedObservation<'_>>],
+) -> Option<(&'a str, Vec<Member<'a>>)> {
+    let mut collection = None;
+    let mut previous_rev = 0;
+    let mut rows = Vec::with_capacity(observations.len());
+    for record in observations {
+        let row = record.as_ref()?;
+        // The same timeline may reappear after a reset. Do not join histories
+        // across a revision rollback or an ambiguous same-revision event.
+        if row.rev <= previous_rev {
+            return None;
+        }
+        previous_rev = row.rev;
+        let (Some(timeline), SeenVal::Obj(parts)) = (&row.timeline, &row.seen) else {
+            return None;
+        };
+        let [(part, SeenVal::Obj(fields))] = &parts[..] else {
+            return None;
+        };
+        let (list, SeenVal::Arr(items)) =
+            fields.iter().find(|(_, v)| matches!(v, SeenVal::Arr(_)))?
+        else {
+            return None;
+        };
+        let [SeenVal::Obj(entity)] = &items[..] else {
+            return None;
+        };
+        let mut ids = entity.iter().filter(|(k, v)| seen_entity_identity(k, v));
+        let (key, value) = ids.next()?;
+        let id = value.as_u64()?;
+        if id == 0
+            || !key.ends_with("_number")
+            || ids.next().is_some()
+            || entity
+                .iter()
+                .any(|(_, v)| matches!(v, SeenVal::Obj(_) | SeenVal::Arr(_)))
+        {
+            return None;
+        }
+        // A redundant event pointer (e.g. selected_sensor_number) may
+        // accompany the list, but never discard another subject or event.
+        if !fields.iter().all(|(k, v)| {
+            k == list
+                || (k
+                    .strip_suffix(key.as_ref())
+                    .is_some_and(|p| p.ends_with('_'))
+                    && v.as_u64() == Some(id))
+        }) {
+            return None;
+        }
+        let identity = (timeline, part, list, key);
+        if *collection.get_or_insert(identity) != identity {
+            return None;
+        }
+        let numbered_name = match seen_get(entity, "label")
+            .and_then(SeenVal::as_str)
+            .and_then(numbered)
+        {
+            Some((number, _)) if number != id => return None,
+            Some((_, name)) => Some(name),
+            None => None,
+        };
+        rows.push(Member {
+            id,
+            numbered_name,
+            position: seen_get(entity, "position").and_then(SeenVal::as_str),
+            seen: &row.seen,
+        });
+    }
+    Some((collection?.3.strip_suffix("_number")?, rows))
+}
+
+fn consistent_labels(rows: &[Member<'_>], noun: &str) -> bool {
+    rows.iter().all(|row| {
+        row.numbered_name
+            .is_some_and(|name| noun.is_empty() || name == noun)
+    })
+}
+
+fn resolve(target: Target<'_>, rows: &[Member<'_>], kind: &str) -> Option<u64> {
+    match target {
+        Target::Number(id, noun) => {
+            (consistent_labels(rows, noun) && rows.iter().any(|row| row.id == id)).then_some(id)
+        }
+        Target::Position(pos, noun) => {
+            match noun {
+                Some(Noun::IdentityField(name)) if name != kind => return None,
+                Some(Noun::DisplayLabel(name)) if !consistent_labels(rows, name) => return None,
+                _ => {}
+            }
+            // The location must name one object, and that object must not move.
+            let id = rows.iter().find(|row| row.position == Some(pos))?.id;
+            rows.iter()
+                .all(|row| {
+                    matches!(row.position, Some("left" | "center" | "right"))
+                        && (row.id == id) == (row.position == Some(pos))
+                })
+                .then_some(id)
+        }
+    }
+}
+
+fn scope(
+    lookup: Lookup<'_>,
+    observations: &[Option<BorrowedObservation<'_>>],
+) -> Option<Vec<bool>> {
+    let (kind, rows) = members(observations)?;
+    let resolve = |target| resolve(target, &rows, kind);
+    let (mut keep, compact): (Vec<bool>, _) = match lookup {
+        Lookup::One { target, compact } => {
+            let id = resolve(target)?;
+            (rows.iter().map(|row| row.id == id).collect(), compact)
+        }
+        Lookup::Pair(left, right) => {
+            let (a, b) = (resolve(left)?, resolve(right)?);
+            if a == b {
+                return None;
+            }
+            (
+                rows.iter().map(|row| row.id == a || row.id == b).collect(),
+                true,
+            )
+        }
+        Lookup::All(noun) => {
+            if !consistent_labels(&rows, noun) {
+                return None;
+            }
+            (vec![true; rows.len()], true)
+        }
+    };
+    if compact {
+        // Per object, keep the original first and last rows of each unchanged
+        // run. Another member can interleave; A -> B -> A is three runs.
+        let mut runs = FxHashMap::<u64, (usize, usize)>::default();
+        for (i, row) in rows.iter().enumerate() {
+            if !keep[i] {
+                continue;
+            }
+            let (first, last) = runs.entry(row.id).or_insert((i, i));
+            if rows[*last].seen != row.seen {
+                *first = i;
+            } else if *first != *last {
+                keep[*last] = false;
+            }
+            *last = i;
+        }
+    }
+    Some(keep)
+}
+
+pub(super) fn parse_evidence(
+    records: &mut Vec<String>,
+    query: &str,
+    names: &NameQuery,
+) -> Vec<Option<Evidence>> {
+    let Some(target) = request::parse(query) else {
+        return records
+            .iter()
+            .map(|text| Evidence::parse_for(text, names))
+            .collect();
+    };
+    let observations: Vec<_> = records
+        .iter()
+        .map(|text| observation_with_revision(text))
+        .collect();
+    let keep = scope(target, &observations);
+    let evidence = observations
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| keep.as_ref().is_none_or(|mask| mask[*i]))
+        .map(|(i, row)| {
+            row.map(|obs| {
+                Evidence::from_observation(records[i].len(), obs.timeline, obs.seen, names)
+            })
+        })
+        .collect();
+    if let Some(mask) = keep {
+        let mut mask = mask.into_iter();
+        records.retain(|_| mask.next().expect("one decision per record"));
+    }
+    evidence
+}
+
+#[cfg(test)]
+#[path = "memory_lookup_revision_tests.rs"]
+mod revisions;
+
+#[cfg(test)]
+mod tests {
+    use super::super::{select, MAX_RECORDS};
+    use serde_json::json;
+
+    fn row(rev: usize, id: usize, position: &str, value: usize) -> String {
+        json!({"rev":rev, "timeline":"main", "seen":{"lab":{"gauges":[{
+            "gauge_number":id, "label":format!("{id}号仪表"), "position":position, "reading":value
+        }]}}})
+        .to_string()
+    }
+
+    #[test]
+    fn memory_single_lookup_preserves_history_for_the_requested_number_or_position() {
+        let first = row(1, 2, "left", 17);
+        let updated = row(2, 2, "left", 20);
+        let mut pool = vec![first.clone(), updated.clone()];
+        pool.extend((3..=48).map(|rev| {
+            if rev % 2 == 0 {
+                row(rev, 7, "center", 34)
+            } else {
+                row(rev, 1, "right", 88)
+            }
+        }));
+        for query in [
+            "二号仪表的读数是多少？",
+            "第２号的读数是多少？",
+            "左边的读数是多少？",
+        ] {
+            let result = select(pool.clone(), Some(query));
+            assert_eq!(result, [first.clone(), updated.clone()], "{query}");
+        }
+        assert_eq!(select(pool, Some("中间的是多少？")).len(), 23);
+    }
+
+    #[test]
+    fn memory_single_lookup_preserves_context_for_unresolved_or_compound_requests() {
+        let rows = vec![
+            row(1, 2, "left", 17),
+            row(2, 7, "center", 34),
+            row(3, 1, "right", 88),
+        ];
+        for query in [
+            "哪个最高？",
+            "左边和中间的读数是多少？",
+            "二号与七号差多少？",
+            "第12号的读数是多少？",
+            "左边比右边高多少？",
+            "把二号调高到多少？",
+            "二号右边的读数是多少？",
+            "不是二号，之前是多少？",
+            "二号的读数是多少？一号呢？",
+            "二号的读数是多少",
+            "０２号的读数是多少？",
+            "18446744073709551618号的读数是多少？",
+        ] {
+            assert_eq!(select(rows.clone(), Some(query)), rows, "{query}");
+        }
+        for other in [
+            row(4, 1, "left", 72),
+            row(4, 2, "right", 45),
+            row(4, 2, "left", 9).replace("main", "old"),
+            row(4, 2, "left", 10).replace("gauges", "valves"),
+            row(4, 2, "left", 10).replace("gauge_number", "valve_number"),
+            row(4, 2, "left", 10).replace("\"gauges\":", "\"selected_gauge_number\":7,\"gauges\":"),
+            row(4, 2, "left", 10).replace("\"gauges\":", "\"others\":[],\"gauges\":"),
+            json!({"rev":4,"seen":{"lab":{"gauges":[{"gauge_number":2},{"gauge_number":1}]}}})
+                .to_string(),
+            "unstructured observation".into(),
+        ] {
+            let mut mixed = rows.clone();
+            mixed.push(other);
+            assert_eq!(select(mixed.clone(), Some("左边的读数是多少？")), mixed);
+        }
+        let uniform = (1..=40).map(|rev| row(rev, 7, "center", 34)).collect();
+        assert_eq!(select(uniform, Some("中间的是多少？")).len(), MAX_RECORDS);
+    }
+
+    #[test]
+    fn memory_number_lookup_requires_unambiguous_displayed_numbers() {
+        let item = row(1, 12, "center", 99);
+        let other = row(2, 2, "right", 3);
+        let rows = vec![item.clone(), other.clone()];
+        assert_eq!(
+            select(rows, Some("第１２号仪表的读数是多少？")),
+            [item.clone()]
+        );
+        for label in ["2号仪表", "二号仪表", "１２号与二号仪表", "仪表"] {
+            let rows = vec![item.replace("12号仪表", label), other.clone()];
+            assert_eq!(select(rows.clone(), Some("二号是多少？")), rows);
+        }
+    }
+}

@@ -129,10 +129,6 @@ func (g *Gateway) Handler() http.Handler {
 			}
 			return
 		}
-		if !g.startProviderChange(w, r) {
-			return
-		}
-		defer g.providerMu.Unlock()
 		switch r.Method {
 		case http.MethodPost:
 			var req struct {
@@ -145,9 +141,10 @@ func (g *Gateway) Handler() http.Handler {
 				BaseCreditsPerCall *int64 `json:"base_credits_per_call"`
 				CreditsPer1KTokens *int64 `json:"credits_per_1k_tokens"`
 			}
-			if !decodeObject(w, r, &req) {
+			if !g.startProviderChange(w, r, &req) {
 				return
 			}
+			defer g.providerMu.Unlock()
 			info, probeErr := g.bridge.ProbeProvider(req.BaseURL, req.APIKey, req.AllowInsecureHTTP)
 			pid := strings.TrimSpace(req.ProviderID)
 			if pid == "" && probeErr == nil {
@@ -203,6 +200,10 @@ func (g *Gateway) Handler() http.Handler {
 				"probe_error": errString(probeErr),
 			})
 		case http.MethodDelete:
+			if !g.startProviderChange(w, r, nil) {
+				return
+			}
+			defer g.providerMu.Unlock()
 			pid := strings.TrimSpace(r.URL.Query().Get("provider_id"))
 			if pid == "" {
 				writeErr(w, http.StatusBadRequest, "provider_id required")
@@ -214,7 +215,9 @@ func (g *Gateway) Handler() http.Handler {
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		default:
-			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			if g.requireOperator(w, r) {
+				writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			}
 		}
 	})
 
@@ -223,16 +226,13 @@ func (g *Gateway) Handler() http.Handler {
 			writeErr(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		if !g.startProviderChange(w, r) {
-			return
-		}
-		defer g.providerMu.Unlock()
 		var req struct {
 			ProviderID string `json:"provider_id"`
 		}
-		if !decodeObject(w, r, &req) {
+		if !g.startProviderChange(w, r, &req) {
 			return
 		}
+		defer g.providerMu.Unlock()
 		prov, ok := g.store.GetProvider(req.ProviderID)
 		if !ok {
 			writeErr(w, http.StatusNotFound, "服务商不存在")
@@ -262,10 +262,6 @@ func (g *Gateway) Handler() http.Handler {
 			writeErr(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		if !g.startProviderChange(w, r) {
-			return
-		}
-		defer g.providerMu.Unlock()
 		var req struct {
 			ProviderID      string `json:"provider_id"`
 			BaseURL         string `json:"base_url"`
@@ -278,9 +274,10 @@ func (g *Gateway) Handler() http.Handler {
 			Verify          bool   `json:"verify"`
 			Clear           bool   `json:"clear"`
 		}
-		if !decodeObject(w, r, &req) {
+		if !g.startProviderChange(w, r, &req) {
 			return
 		}
+		defer g.providerMu.Unlock()
 		prov, ok := g.store.GetProvider(strings.TrimSpace(req.ProviderID))
 		if !ok {
 			writeErr(w, http.StatusNotFound, "服务商不存在")
@@ -331,18 +328,14 @@ func (g *Gateway) Handler() http.Handler {
 			writeErr(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		user, ok := g.requireUser(w, r)
-		if !ok {
-			return
-		}
 		var req struct {
 			SlotID         string `json:"slot_id"`
 			ProviderID     string `json:"provider_id"`
 			PlannerMode    string `json:"planner_mode"`
 			AllowProactive bool   `json:"allow_proactive"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid JSON")
+		user, ok := g.readSlotWrite(w, r, &req)
+		if !ok {
 			return
 		}
 		prov, _, errCheck := g.store.CheckBalanceForProvider(user.UserID, req.ProviderID)
@@ -389,14 +382,14 @@ func (g *Gateway) Handler() http.Handler {
 			writeErr(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		user, ok := g.requireUser(w, r)
-		if !ok {
-			return
-		}
 		var req struct {
 			SlotID string `json:"slot_id"`
 		}
-		if json.NewDecoder(r.Body).Decode(&req) != nil || strings.TrimSpace(req.SlotID) == "" {
+		user, ok := g.readSlotWrite(w, r, &req)
+		if !ok {
+			return
+		}
+		if strings.TrimSpace(req.SlotID) == "" {
 			writeErr(w, http.StatusBadRequest, "slot_id required")
 			return
 		}

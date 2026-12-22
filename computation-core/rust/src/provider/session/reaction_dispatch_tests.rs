@@ -410,7 +410,6 @@ fn hint_only_command_on_salt_trial_never_emits_queue_submit() {
 
     // Verify "只给提示" on periodic lamp trial also strips action budget and blocks rogue steps.
     let mut lamp = salt.clone();
-    lamp["rev"] = json!(9);
     lamp["state_brief"]["trial"] = json!({
         "id": "08-practice",
         "turn": 1,
@@ -435,21 +434,26 @@ fn hint_only_command_on_salt_trial_never_emits_queue_submit() {
             "check_phase": "after_action"
         }
     });
-    lamp["player_command"] = json!("我自己操作，你只给我提示。");
-    push_context(&service, "lamp-hint-only", lamp.clone());
-    let (stream3, _, prompt3) = accept_request(&listener);
-    assert_eq!(prompt3["active_goal"]["max_steps_this_round"], 0);
-    finish_plan(
-        stream3,
-        r##"{"steps":[["#40","player",{"choice":"登梯"}]],"reply_text":"本拍熄灭，现在可以登梯。","goal_status":"completed"}"##,
-    );
-    let deadline3 = Instant::now() + Duration::from_secs(5);
-    while session.lock().unwrap().active_goals_in_flight > 0 {
-        if let Ok(raw) = down.recv_timeout(Duration::from_millis(20)) {
-            let frame: Value = serde_json::from_str(&raw).unwrap();
-            let op = frame["body"]["operation"].as_str().unwrap();
-            assert_ne!(op, "queue.submit");
-            service
+    for (rev, command) in [
+        (9, "我自己操作，你只给我提示。"),
+        (10, "我自己来，只给提示！"),
+    ] {
+        lamp["rev"] = json!(rev);
+        lamp["player_command"] = json!(command);
+        push_context(&service, &format!("lamp-hint-only-{rev}"), lamp.clone());
+        let (stream3, _, prompt3) = accept_request(&listener);
+        assert_eq!(prompt3["active_goal"]["max_steps_this_round"], 0);
+        finish_plan(
+            stream3,
+            r##"{"steps":[["#40","player",{"choice":"登梯"}]],"reply_text":"本拍熄灭，现在可以登梯。","goal_status":"completed"}"##,
+        );
+        let deadline3 = Instant::now() + Duration::from_secs(5);
+        while session.lock().unwrap().active_goals_in_flight > 0 {
+            if let Ok(raw) = down.recv_timeout(Duration::from_millis(20)) {
+                let frame: Value = serde_json::from_str(&raw).unwrap();
+                let op = frame["body"]["operation"].as_str().unwrap();
+                assert_ne!(op, "queue.submit");
+                service
                 .relay
                 .handle_uplink(
                     "hub",
@@ -465,11 +469,12 @@ fn hint_only_command_on_salt_trial_never_emits_queue_submit() {
                     }),
                 )
                 .unwrap();
+            }
+            assert!(Instant::now() < deadline3, "lamp hint turn did not finish");
         }
-        assert!(Instant::now() < deadline3, "lamp hint turn did not finish");
-    }
-    while let Ok(raw) = down.try_recv() {
-        let frame: Value = serde_json::from_str(&raw).unwrap();
-        assert_ne!(frame["body"]["operation"], "queue.submit");
+        while let Ok(raw) = down.try_recv() {
+            let frame: Value = serde_json::from_str(&raw).unwrap();
+            assert_ne!(frame["body"]["operation"], "queue.submit");
+        }
     }
 }

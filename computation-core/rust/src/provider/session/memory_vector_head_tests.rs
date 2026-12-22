@@ -70,3 +70,37 @@ fn memory_vector_head_keeps_recent_evidence_with_query_support() {
     assert!(!baseline.contains(&HEAD.to_owned()));
     assert_eq!(recall(&rows, 16, false, true), baseline);
 }
+
+#[test]
+fn memory_goal_replay_requires_a_surviving_comparison_to_suppress_vector_recovery() {
+    let rows = history(HEAD);
+    let without_order = recall(&rows, 16, false, true);
+    let with_order = recall(&rows, 16, true, true);
+    assert_eq!(without_order[0], HEAD);
+    assert!(!with_order.iter().any(|text| text == HEAD));
+
+    // The original rerank compared archive records. The next round has a
+    // different pool, but still has the independently ranked vector lane.
+    let mut initial = rows[..16].to_vec();
+    initial.extend((0..32).map(|i| format!("revoked archive entry {i}")));
+    for surviving in [0, 1, 2] {
+        let paid: Vec<_> = (1..=surviving).chain(16..48 - surviving).collect();
+        let captured = GoalRanks {
+            vector: goal_ranks::capture(&initial, &(0..16).collect::<Vec<_>>()),
+            reranked: goal_ranks::capture(&initial, &paid),
+            ..Default::default()
+        };
+        let replay = select_ranked(rows.clone(), QUERY, "", Ranking::Continue(&captured));
+        assert!(replay.iter().all(|text| !text.contains("revoked archive")));
+        assert_eq!(
+            replay,
+            if surviving < 2 {
+                &without_order
+            } else {
+                &with_order
+            }
+            .as_slice(),
+            "surviving={surviving}"
+        );
+    }
+}
