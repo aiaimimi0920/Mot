@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt;
 
-const MAX_ROW_BYTES: usize = 2048;
+pub(super) const MAX_ROW_BYTES: usize = 2048;
 
 pub(super) fn entity_identity(key: &str, value: &Value) -> bool {
     (key == "id" || key.ends_with("_id") || key.ends_with("_number"))

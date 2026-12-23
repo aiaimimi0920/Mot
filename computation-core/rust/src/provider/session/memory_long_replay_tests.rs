@@ -220,6 +220,7 @@ fn evaluate(
                 | "golden-middle"
                 | "royal-right"
                 | "golden-english"
+                | "golden-sides"
         ) {
             assert_eq!(hybrid, expected, "{id}: unrelated object in selection");
             assert_eq!(actual, expected, "{id}: unrelated object in prompt");

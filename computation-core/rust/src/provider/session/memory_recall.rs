@@ -233,7 +233,7 @@ fn select_core<V: Into<VectorMatches>>(
         }
     }
     let name_query = NameQuery::new(query);
-    let evidence = single_lookup::parse_evidence(&mut records, query, &name_query);
+    let (evidence, pair_latest) = single_lookup::parse_evidence(&mut records, query, &name_query);
     let representatives = memory_graph::ranking_representatives(&evidence);
     let rank_len = representatives.len();
     let graph_evidence: Vec<_> = representatives
@@ -321,10 +321,17 @@ fn select_core<V: Into<VectorMatches>>(
         &ranked,
         &name_query,
     );
-    let anchors: Vec<_> = clause_anchors
+    // A busy object must not crowd out the other side of an explicit pair.
+    // Each validated observation fits in 2 KiB; reserve both before recency.
+    let anchors: Vec<_> = pair_latest
         .into_iter()
-        .chain(names)
-        .map(|index| representatives[index])
+        .flatten()
+        .chain(
+            clause_anchors
+                .into_iter()
+                .chain(names)
+                .map(|index| representatives[index]),
+        )
         .collect();
     for index in &mut ranked {
         *index = representatives[*index];
@@ -352,10 +359,16 @@ fn select_core<V: Into<VectorMatches>>(
         .filter(|&index| recent_notes.admit(index, &records[index]))
         .take(RECENT_RECORDS)
         .collect();
-    let priority = recent
-        .iter()
-        .copied()
-        .map(|index| (index, Priority::Recent))
+    let priority = pair_latest
+        .into_iter()
+        .flatten()
+        .map(|index| (index, Priority::Fill))
+        .chain(
+            recent
+                .iter()
+                .copied()
+                .map(|index| (index, Priority::Recent)),
+        )
         // A broad clause can have enough lexical/RRF hits to crowd out a
         // different, well-supported clause. At most two existing candidates
         // get early consideration, followed by bounded literal entity anchors.

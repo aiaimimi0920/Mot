@@ -186,12 +186,30 @@ fn english_position(question: &str) -> Option<Lookup<'_>> {
     })
 }
 
+// Only a complete trailing answer constraint is transparent to retrieval.
+// This does not change the command passed to planning or authorize a timeline.
+fn question_body(text: &str) -> Option<&str> {
+    let (question, tail) = text.split_once(['？', '?'])?;
+    let tail = tail.trim();
+    if !tail.is_empty() {
+        let tail = tail.strip_suffix(['。', '.']).unwrap_or(tail);
+        let tail = tail.strip_prefix("不要操作，").unwrap_or(tail);
+        if !matches!(
+            tail,
+            "只答数字" | "只答数字或未知" | "不要操作" | "不要用别的房间的" | "只用本房间的记录"
+        ) {
+            return None;
+        }
+    }
+    Some(question)
+}
+
 pub(super) fn parse(query: &str) -> Option<Lookup<'_>> {
     if query.len() > 120 {
         return None;
     }
     let text = query.trim();
-    let question = text.strip_suffix(['？', '?']);
+    let question = question_body(text);
     if let Some(q) = question.filter(|q| q.is_ascii()) {
         return english_position(q);
     }
@@ -207,7 +225,17 @@ pub(super) fn parse(query: &str) -> Option<Lookup<'_>> {
             .strip_prefix(['个', '台', '只', '件'])?;
         return Some(Lookup::All(noun.strip_suffix('的').unwrap_or(noun)));
     }
-    if let Some(q) = without(q, &["哪个更高", "哪个更低", "哪个更大", "哪个更小"]) {
+    if let Some(q) = without(
+        q,
+        &[
+            "哪个更高",
+            "哪个更低",
+            "哪个更大",
+            "哪个更小",
+            "相差多少",
+            "差多少",
+        ],
+    ) {
         let subject = field(q)?;
         return pair(subject.strip_suffix('的').unwrap_or(subject));
     }

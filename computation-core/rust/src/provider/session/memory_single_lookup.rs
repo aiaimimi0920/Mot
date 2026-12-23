@@ -1,14 +1,16 @@
 //! Resolve value lookups only inside one authorized, unambiguous collection.
 use super::{Evidence, NameQuery};
 use crate::fx::FxHashMap;
-use crate::provider::memory_observation::{
-    observation_with_revision, seen_entity_identity, seen_get, BorrowedObservation, SeenVal,
-};
+use crate::provider::memory_observation::{seen_entity_identity, seen_get, SeenVal};
 
+#[path = "memory_lookup_rows.rs"]
+mod lookup_rows;
 #[path = "memory_lookup_request.rs"]
 mod request;
+use lookup_rows::Parsed;
 use request::{numbered, Lookup, Noun, Target};
 
+#[derive(Clone, Copy)]
 struct Member<'a> {
     id: u64,
     numbered_name: Option<&'a str>,
@@ -16,20 +18,28 @@ struct Member<'a> {
     seen: &'a SeenVal<'a>,
 }
 
-fn members<'a>(
-    observations: &'a [Option<BorrowedObservation<'_>>],
-) -> Option<(&'a str, Vec<Member<'a>>)> {
+fn members<'a>(observations: &'a [Parsed<'_>]) -> Option<(&'a str, Vec<Member<'a>>)> {
     let mut collection = None;
     let mut previous_rev = 0;
     let mut rows = Vec::with_capacity(observations.len());
     for record in observations {
-        let row = record.as_ref()?;
+        let rev = match record {
+            Parsed::Original(row) => row.as_ref()?.rev,
+            Parsed::Repeat { rev, .. } => *rev,
+        };
         // The same timeline may reappear after a reset. Do not join histories
         // across a revision rollback or an ambiguous same-revision event.
-        if row.rev <= previous_rev {
+        if rev <= previous_rev {
             return None;
         }
-        previous_rev = row.rev;
+        previous_rev = rev;
+        let row = match record {
+            Parsed::Repeat { source, .. } => {
+                rows.push(rows[*source]);
+                continue;
+            }
+            Parsed::Original(row) => row.as_ref()?,
+        };
         let (Some(timeline), SeenVal::Obj(parts)) = (&row.timeline, &row.seen) else {
             return None;
         };
@@ -119,12 +129,16 @@ fn resolve(target: Target<'_>, rows: &[Member<'_>], kind: &str) -> Option<u64> {
     }
 }
 
-fn scope(
-    lookup: Lookup<'_>,
-    observations: &[Option<BorrowedObservation<'_>>],
-) -> Option<Vec<bool>> {
+struct Scope {
+    keep: Vec<bool>,
+    // Indices after filtering, never indices into the original candidate pool.
+    pair_latest: Option<[usize; 2]>,
+}
+
+fn scope(lookup: Lookup<'_>, observations: &[Parsed<'_>]) -> Option<Scope> {
     let (kind, rows) = members(observations)?;
     let resolve = |target| resolve(target, &rows, kind);
+    let mut pair = None;
     let (mut keep, compact): (Vec<bool>, _) = match lookup {
         Lookup::One { target, compact } => {
             let id = resolve(target)?;
@@ -135,6 +149,7 @@ fn scope(
             if a == b {
                 return None;
             }
+            pair = Some([a, b]);
             (
                 rows.iter().map(|row| row.id == a || row.id == b).collect(),
                 true,
@@ -164,40 +179,53 @@ fn scope(
             *last = i;
         }
     }
-    Some(keep)
+    let pair_latest = pair.map(|ids| {
+        let mut latest = [0; 2];
+        for (i, row) in rows
+            .iter()
+            .zip(&keep)
+            .filter_map(|(row, keep)| keep.then_some(row))
+            .enumerate()
+        {
+            latest[usize::from(row.id == ids[1])] = i;
+        }
+        latest
+    });
+    Some(Scope { keep, pair_latest })
 }
 
 pub(super) fn parse_evidence(
     records: &mut Vec<String>,
     query: &str,
     names: &NameQuery,
-) -> Vec<Option<Evidence>> {
+) -> (Vec<Option<Evidence>>, Option<[usize; 2]>) {
     let Some(target) = request::parse(query) else {
-        return records
+        let evidence = records
             .iter()
             .map(|text| Evidence::parse_for(text, names))
             .collect();
+        return (evidence, None);
     };
-    let observations: Vec<_> = records
-        .iter()
-        .map(|text| observation_with_revision(text))
-        .collect();
-    let keep = scope(target, &observations);
+    let observations = lookup_rows::parse(records);
+    let scope = scope(target, &observations);
     let evidence = observations
         .into_iter()
         .enumerate()
-        .filter(|(i, _)| keep.as_ref().is_none_or(|mask| mask[*i]))
-        .map(|(i, row)| {
-            row.map(|obs| {
+        .filter(|(i, _)| scope.as_ref().is_none_or(|s| s.keep[*i]))
+        .map(|(i, row)| match row {
+            // Reparse only retained repeats, without cloning any borrowed tree.
+            Parsed::Repeat { .. } => Evidence::parse_for(&records[i], names),
+            Parsed::Original(row) => row.map(|obs| {
                 Evidence::from_observation(records[i].len(), obs.timeline, obs.seen, names)
-            })
+            }),
         })
         .collect();
-    if let Some(mask) = keep {
-        let mut mask = mask.into_iter();
+    if let Some(scope) = scope {
+        let mut mask = scope.keep.into_iter();
         records.retain(|_| mask.next().expect("one decision per record"));
+        return (evidence, scope.pair_latest);
     }
-    evidence
+    (evidence, None)
 }
 
 #[cfg(test)]

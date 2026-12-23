@@ -29,6 +29,90 @@ fn originals(rows: &[String], indices: &[usize]) -> Vec<String> {
 }
 
 #[test]
+fn memory_value_pair_keeps_both_latest_readings_under_rank_and_byte_pressure() {
+    for padding in [0, 1500] {
+        let mut rows = vec![gauge(1, 2, 17), gauge(2, 2, 19), gauge(3, 7, 999)];
+        rows.extend((4..=96).map(|rev| gauge(rev, 1, rev)));
+        for row in &mut rows {
+            *row = row.replace(
+                "\"reading\":",
+                &format!("\"note\":\"{}\",\"reading\":", "x".repeat(padding)),
+            );
+        }
+        let query = "左边和右边的读数分别是多少？";
+        for result in [
+            select(rows.clone(), Some(query)),
+            select_with_rankers(
+                rows.clone(),
+                query,
+                "",
+                |pool| (0..pool.len()).rev().collect(),
+                |_, ranked| ranked.sort_unstable_by(|a, b| b.cmp(a)),
+            ),
+        ] {
+            assert!(
+                result.contains(&rows[1]),
+                "lost left update, padding={padding}"
+            );
+            assert_eq!(result.last(), rows.last());
+            assert!(!result.contains(&rows[2]));
+            assert!(
+                result.len() <= 24 && result.iter().map(String::len).sum::<usize>() <= 12 * 1024
+            );
+        }
+    }
+}
+
+#[test]
+fn memory_value_bounded_pair_comparisons_and_answer_constraints() {
+    let rows = stable(18);
+    for (query, indices) in [
+        ("左边仪表和七号仪表的读数相差多少？", [0, 1, 15, 16]),
+        ("右边和中间的温度差多少？只答数字。", [1, 2, 16, 17]),
+        ("两边的都多少钱？不要用别的房间的", [0, 2, 15, 17]),
+        (
+            "二号与一号的读数各是多少？不要操作，只答数字或未知。",
+            [0, 2, 15, 17],
+        ),
+    ] {
+        assert_eq!(
+            select(rows.clone(), Some(query)),
+            originals(&rows, &indices),
+            "{query}"
+        );
+    }
+    for query in [
+        "二号与七号差多少？",
+        "两侧的读数差了多少次？",
+        "两侧的读数相差多少？再调整中间的",
+        "两边的都多少钱？不要用别的房间的，改用中间的",
+        "两边的读数各是多少？只答数字。然后操作",
+        "二号和左侧的读数差多少？",
+        "左边和右边的读数相差多少？中间呢？",
+    ] {
+        assert_eq!(select(rows.clone(), Some(query)), rows, "{query}");
+    }
+}
+
+#[test]
+fn memory_value_repeated_body_still_checks_each_revision_and_timeline() {
+    let rows = stable(18);
+    for change in [
+        rows[3].replace("\"rev\":4", "\"rev\":2"),
+        rows[3].replace("\"rev\":4", "\"rev\":04"),
+        rows[3].replace("\"rev\":4", "\"rev\":18446744073709551616"),
+        rows[3].replace("\"lab\"", "\"other\""),
+    ] {
+        let mut mixed = rows.clone();
+        mixed[3] = change;
+        assert_eq!(
+            select(mixed.clone(), Some("两侧的读数差多少？只答数字。")),
+            mixed
+        );
+    }
+}
+
+#[test]
 fn memory_value_english_positions_bind_only_the_observed_object_type() {
     let rows = stable(18);
     for (query, indices) in [
