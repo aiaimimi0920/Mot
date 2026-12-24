@@ -14,6 +14,8 @@ mod goal;
 pub(super) use goal::{bounded_example, receipt_window, NO_ACTIONS};
 #[path = "llm_memory_focus.rs"]
 mod memory_focus;
+#[cfg(test)]
+pub(super) use memory_focus::{short_prompt_data, short_prompt_snapshot};
 #[path = "llm_memory_lookup.rs"]
 mod memory_lookup;
 #[path = "llm_memory_relation.rs"]
@@ -1003,8 +1005,47 @@ fn turn_prompt(turn: &PlanningTurn<'_>) -> (String, usize, EffortTier) {
         provenance_note.push_str("\n`historical_field_updates` records changes to a known object's fields at that revision and in the shown collection. They do not prove any other field or event, including membership in a different collection.");
     }
     if !player_cmd.is_empty() {
+        if let Some(pair) = super::memory_lookup_request::endpoint_question(player_cmd) {
+            use super::memory_lookup_request::Span;
+            let guidance = match pair.span {
+                Span::FirstLast => memory_lookup::ENDPOINT_GUIDANCE,
+                Span::Recent(2) => memory_lookup::RECENT_PAIR_GUIDANCE,
+                Span::Recent(n) => {
+                    let (key, guidance) = match pair.statistic {
+                        None => ("observed_steps", memory_lookup::TREND_GUIDANCE),
+                        Some(stat) => {
+                            provenance_note.push_str(memory_lookup::statistic_intro(stat));
+                            (
+                                "observed_statistic",
+                                memory_lookup::statistic_guidance(stat),
+                            )
+                        }
+                    };
+                    if let Some(summary) =
+                        super::session::observed_series(recalled_memories, n, pair.statistic)
+                    {
+                        untrusted_map.insert(key.into(), summary);
+                    }
+                    guidance
+                }
+            };
+            provenance_note.push_str(guidance);
+        } else if super::memory_mentions::observed_identity_question(player_cmd) {
+            provenance_note.push_str(memory_lookup::OBSERVED_IDENTITY_GUIDANCE);
+        } else if super::memory_lookup_request::followup(player_cmd).is_some() {
+            provenance_note.push_str(memory_lookup::FOLLOWUP_GUIDANCE);
+        } else if super::memory_lookup_request::latest_pair(player_cmd).is_some() {
+            provenance_note.push_str(memory_lookup::LATEST_PAIR_GUIDANCE);
+        } else if super::memory_lookup_request::number_question(player_cmd).is_some()
+            || super::memory_lookup_request::position_question(player_cmd).is_some()
+        {
+            provenance_note.push_str(memory_lookup::NUMBER_GUIDANCE);
+        }
         let (index, index_complete) = memory_focus::indexed_observations(recalled_memories);
-        if !index.is_empty() {
+        if index.is_empty() {
+            let matches = memory_focus::short_pair_matches(recalled_memories, player_cmd);
+            memory_lookup::append_matches(&mut untrusted_map, &mut provenance_note, matches);
+        } else {
             let matches = memory_lookup::query_observed_matches(&index, player_cmd);
             let timeline = context["allowed_timeline_tags"]
                 .as_array()
@@ -1039,16 +1080,7 @@ fn turn_prompt(turn: &PlanningTurn<'_>) -> (String, usize, EffortTier) {
                 if !unmatched.is_empty() {
                     untrusted_map.insert("unmatched_list_terms".into(), json!(unmatched));
                 }
-                if !matches.is_empty() {
-                    if matches
-                        .iter()
-                        .any(|row| row.get("approximate_mention").is_some())
-                    {
-                        provenance_note.push_str(memory_lookup::LIST_GUIDANCE);
-                    }
-                    untrusted_map.insert("query_observed_matches".into(), Value::Array(matches));
-                    provenance_note.push_str(memory_lookup::GUIDANCE);
-                }
+                memory_lookup::append_matches(&mut untrusted_map, &mut provenance_note, matches);
             }
             if !related.is_empty() {
                 untrusted_map.insert("current_to_history_matches".into(), Value::Array(related));

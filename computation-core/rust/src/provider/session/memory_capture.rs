@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 const MAX_DELTA_BYTES: usize = 480;
 const MAX_FRAGMENTS: usize = 8;
 const MAX_FRAGMENT_NODES: usize = 96;
-const OBSERVATION_WINDOW: usize = 32;
+pub(super) const OBSERVATION_WINDOW: usize = 32;
 const REFRESH_WINDOW: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

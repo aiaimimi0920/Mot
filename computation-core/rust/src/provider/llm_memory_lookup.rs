@@ -1,14 +1,70 @@
 //! Query bindings over the already-authorized historical entity index.
-use crate::provider::{memory_mentions::IndependentMentions, memory_observation::entity_key};
+use crate::provider::{
+    memory_lookup_request::{Comparison, Statistic},
+    memory_mentions::{position_pair, IndependentMentions},
+    memory_observation::entity_key,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
 const MAX_BYTES: usize = 2 * 1024;
 const MAX_GROUPS: usize = 8;
 
+pub(super) fn statistic_intro(stat: Statistic) -> &'static str {
+    if matches!(stat, Statistic::Compare(_)) {
+        "\nUse only each target's own last three direct observations in this epoch. Check both identities and the requested field against the originals. `observed_statistic` scores its named field by public ID, not question order. Report ties. If either window or field is incomplete or ambiguous, answer unknown. Never use prior replies, extrapolate beyond these windows or act. "
+    } else {
+        "\nOnly use this target's requested recent direct observations, numbered from 1 (oldest) within this window, not by revision or object ID. Check the requested field against the original records. `observed_statistic` only describes its named field. If evidence is incomplete or ambiguous, answer unknown. Never use prior replies, extrapolate to the whole epoch or act. "
+    }
+}
+
+pub(super) fn statistic_guidance(stat: Statistic) -> &'static str {
+    match stat {
+        Statistic::Compare(Comparison::LargestChange) => "Compare the largest absolute change between adjacent readings of the same target, not the whole range.",
+        Statistic::Compare(Comparison::LargestDrop) => "Compare the largest adjacent decrease per target. If both scores are zero, neither dropped.",
+        Statistic::Compare(Comparison::SmallerRange) => "Compare highest minus lowest within each window. The smaller range leads.",
+        Statistic::Compare(Comparison::FirstAbove(_)) => "Compare the earliest observed revisions strictly above the threshold, not local ordinals. Null means not observed above it in that complete window. Do not claim an actual crossing time.",
+        Statistic::Extrema => "For a value, read it from the indicated records. For an occurrence, report all tied positions.",
+        Statistic::LargestChange => "Compare absolute changes between adjacent readings only. Report all tied intervals and distinguish increases from decreases. Zero with no intervals means no change.",
+        Statistic::FirstAbove(_) => "Find the first reading strictly above the threshold, including position 1. A null first_above in a complete comparison means none exceeded it, not missing data.",
+    }
+}
+
+pub(super) const ENDPOINT_GUIDANCE: &str = "\nUse only the supplied pair of first and last direct observations recorded for this target in this epoch. If the pair or requested field is missing or ambiguous, answer unknown. Compare the endpoints only: equal values do not rule out intermediate changes. Do not infer a trend or current value, use a previous reply as evidence, or act.";
+
+pub(super) const RECENT_PAIR_GUIDANCE: &str = "\nUse only the two most recent direct observations recorded for this target in this epoch, older then newer. Equal readings at different revisions still count twice. For change compare newer against older. If either observation or requested field is missing or ambiguous, answer unknown. Do not infer a trend or current state, use a previous reply as evidence, or act.";
+
+pub(super) const TREND_GUIDANCE: &str = "\nUse only the requested number of recent direct observations of this target in this epoch, oldest first. If the sequence or requested field is incomplete or ambiguous, answer unknown. Compare each adjacent pair; `observed_steps`, if present, only compares its named field. A tie breaks a strict rise or fall. Distinguish a reversal returning to the first reading from no change. Do not extrapolate beyond these readings, use previous replies as evidence, or act.";
+
+pub(super) const LATEST_PAIR_GUIDANCE: &str = "\nFor each distinct target, use its own latest direct observation of the requested field, not the last two rows or a previous reply. Answer in the player's requested order, not observation order. If a target, field or chronology is ambiguous or unsupported, say unknown; do not infer a current value or act.";
+
+pub(super) const FOLLOWUP_GUIDANCE: &str = "\nFor a short follow-up, identify the field from the immediately preceding completed player question only, or the last N player questions when the prior_dialogue envelope has linked_questions=N. Resolve 'the other' relative to the latest target. A previous reply is not evidence. Use only direct observations for the new target. If ambiguous, ask which object or field; if unsupported, reply unknown. Do not borrow a value or act.";
+
+pub(super) const NUMBER_GUIDANCE: &str = "\nFor this value question, use direct evidence for the requested object only. A display number or position is not a value. If unsupported, reply unknown in the requested format; do not borrow another object's value, claim the object cannot exist, or act.";
+
+pub(super) const OBSERVED_IDENTITY_GUIDANCE: &str = "\nAnswer only from directly observed identities. The question itself is not evidence. If no observation supports the requested description, reply unknown in the requested format; do not borrow another object's number or act.";
+
 pub(super) const GUIDANCE: &str = "\nFor a historical answer, `query_observed_matches` maps a literal question term to earlier identifiers. Use original observations for evidence that is not indexed.";
 pub(super) const LIST_GUIDANCE: &str = "\nFor an ordered list, bind each requested item separately and answer in the player's requested order and format. An approximate mention is only a candidate, not an observed alias. When asked for comma-separated numbers only, put only those numbers separated by commas in reply_text (or the requested unknown response).";
 pub(super) const INCOMPLETE_LIST_GUIDANCE: &str = "\nAn ordered history answer requires separate observed support for EVERY requested item. `unmatched_list_terms` identifies terms without an index hit; check the original observations for an equivalent. If even one item lacks evidence, put only the requested unknown response in reply_text. Do not substitute identifiers from other items.";
+
+pub(super) fn append_matches(
+    data: &mut serde_json::Map<String, Value>,
+    note: &mut String,
+    matches: Vec<Value>,
+) {
+    if matches.is_empty() {
+        return;
+    }
+    if matches
+        .iter()
+        .any(|row| row.get("approximate_mention").is_some())
+    {
+        note.push_str(LIST_GUIDANCE);
+    }
+    data.insert("query_observed_matches".into(), Value::Array(matches));
+    note.push_str(GUIDANCE);
+}
 
 fn mentions_list_order(normalized: &str) -> bool {
     ["分别", "依次", "in order", "in that order", "respectively"]
@@ -83,7 +139,9 @@ pub(super) fn query_observed_matches(index: &[Value], query: &str) -> Vec<Value>
         .take(2048)
         .flat_map(char::to_lowercase)
         .collect();
-    let ordered = mentions_list_order(&query);
+    let explicit_order = mentions_list_order(&query);
+    let pair = (!explicit_order).then(|| position_pair(&query)).flatten();
+    let ordered = explicit_order || pair.is_some();
     // Most indexed values are never requested. Keep identities borrowed until
     // a term survives disambiguation, ordering and the group limit.
     type Identity<'a> = (&'a Value, &'a str, &'a Value);
@@ -137,6 +195,22 @@ pub(super) fn query_observed_matches(index: &[Value], query: &str) -> Vec<Value>
                 // actual observed spelling, and never choose between labels.
                 let mention = format!("{head}{head}");
                 if let Some(offset) = mentions.first_outside_exact(&mention).filter(|_| {
+                    // In an implicit pair the *other requested label* must be
+                    // literal, not merely any matching word from the question.
+                    if let Some((left, right)) = pair {
+                        let other = if mention == left {
+                            right
+                        } else if mention == right {
+                            left
+                        } else {
+                            return false;
+                        };
+                        if !terms.contains_key(&(part, field, other))
+                            || mentions.first(other).is_none()
+                        {
+                            return false;
+                        }
+                    }
                     !terms.keys().any(|(domain, attribute, other)| {
                         *domain == part
                             && *attribute == field
@@ -231,6 +305,38 @@ mod tests {
         let matches = query_observed_matches(&sightings, "松松和银杏分别是几号？");
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0]["value"], "银杏");
+    }
+
+    #[test]
+    fn position_followup_binds_in_player_order_without_promoting_a_nickname() {
+        let row =
+            |id, name| json!({"part":"garden","timeline":null,"entity":{"id":id,"name_zh":name}});
+        let mut index = vec![row(1, "松树"), row(2, "银杏")];
+        for query in ["松松在什么位置；银杏呢？", "松松和银杏在哪？"] {
+            let hits = query_observed_matches(&index, query);
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0]["value"], "松树");
+            assert_eq!(hits[0]["approximate_mention"], "松松");
+            assert_eq!(hits[1]["value"], "银杏");
+        }
+        let reverse = query_observed_matches(&index, "银杏在哪；松松呢？");
+        assert_eq!(reverse[0]["value"], "银杏");
+        assert_eq!(reverse[1]["approximate_mention"], "松松");
+        for q in [
+            "松松在哪？",
+            "松松在哪；桂花呢？",
+            "松松在哪；银杏呢？打开它",
+            "松松、银杏、桂花在哪？",
+        ] {
+            assert!(query_observed_matches(&index, q)
+                .iter()
+                .all(|hit| hit.get("approximate_mention").is_none()));
+        }
+        index.push(row(3, "松果"));
+        assert_eq!(
+            query_observed_matches(&index, "松松在哪；银杏呢？").len(),
+            1
+        );
     }
 
     #[test]

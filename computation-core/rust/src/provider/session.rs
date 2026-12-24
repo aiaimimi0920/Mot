@@ -28,6 +28,8 @@ mod goal_flow;
 mod goal_history;
 mod goal_recovery;
 mod memory_capture;
+mod memory_composition;
+mod memory_dialogue;
 mod memory_entity_rank;
 mod memory_graph;
 #[cfg(test)]
@@ -37,6 +39,8 @@ mod memory_rank;
 mod memory_recall;
 mod memory_refresh;
 use memory_capture::{record_entity_refresh, record_passive_epistemic_delta};
+use memory_dialogue::{DialogueTurn, NumberAnchor};
+pub(super) use memory_recall::observed_series;
 use memory_recall::Ranking as MemoryRanking;
 mod plan_batch;
 mod plan_stream;
@@ -111,23 +115,6 @@ pub struct ProviderSession {
     pub updated_ms: u64,
 }
 
-struct DialogueTurn {
-    epoch: u64,
-    objective: String,
-    goal_status: String,
-    delivered_reply: String,
-}
-
-impl DialogueTurn {
-    fn prompt_value(&self) -> Value {
-        json!({
-            "objective": self.objective,
-            "goal_status": self.goal_status,
-            "delivered_reply": self.delivered_reply,
-        })
-    }
-}
-
 struct ResidentContext {
     value: Value,
     json_bytes: usize,
@@ -169,61 +156,6 @@ impl ProviderSession {
         self.epoch_observation_count = 0;
         self.dialogue_turns.clear();
         self.dialogue_reset = self.dialogue_reset.wrapping_add(1);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn commit_dialogue(
-        &mut self,
-        generation: u64,
-        epoch: u64,
-        reset: u64,
-        objective: &str,
-        goal_status: &str,
-        reply: &str,
-    ) {
-        let reply = reply.trim();
-        if self.state != "active"
-            || epoch == 0
-            || self.memory_epoch != epoch
-            || self.goal_generation != generation
-            || self.dialogue_reset != reset
-            || reply.is_empty()
-            || reply.starts_with('⚡')
-        {
-            return;
-        }
-        if self.dialogue_turns.len() == 6 {
-            self.dialogue_turns.pop_front();
-        }
-        self.dialogue_turns.push_back(DialogueTurn {
-            epoch,
-            objective: prompt_bounded_text(objective, 440),
-            goal_status: goal_status.to_owned(),
-            delivered_reply: prompt_bounded_text(reply, 420),
-        });
-    }
-
-    fn recall_dialogue(&self, epoch: u64) -> Option<String> {
-        if epoch == 0 || self.memory_epoch != epoch {
-            return None;
-        }
-        let mut turns = VecDeque::new();
-        let mut result = None;
-        for turn in self
-            .dialogue_turns
-            .iter()
-            .rev()
-            .filter(|t| t.epoch == epoch)
-            .take(3)
-        {
-            turns.push_front(turn.prompt_value());
-            let record = json!({"prior_dialogue": turns}).to_string();
-            if record.len() > 1024 {
-                break;
-            }
-            result = Some(record);
-        }
-        result
     }
 
     fn context(&self) -> Option<&Value> {
@@ -1115,6 +1047,9 @@ impl ProviderService {
 
         let live_ai = self.current_ai_config();
         let goal_epoch = cur_context["epoch"].as_u64().unwrap_or(0);
+        let number_anchor = current_instruction
+            .filter(|q| q.trim() == objective)
+            .and_then(|q| NumberAnchor::capture(q, &cur_context, my_gen));
         let goal_fence = GoalFence::new(&arc_s, my_gen, goal_epoch);
         if ai_override.is_none() && live_ai.is_none() {
             let notice = "⚠️ 服务商伴玩智能体保持 100% 规则中立（内置零具体游戏规则），尚未连接后置 AI 推理服务（组件 6）。请先在本地商业化聚合平台 (http://127.0.0.1:19300) 填写后置 AI 端点与 API Key。";
@@ -2476,6 +2411,7 @@ impl ProviderService {
                             &objective,
                             &final_goal_status,
                             reply,
+                            number_anchor.filter(|_| all_submitted_steps.is_empty()),
                         );
                     }
                 }
@@ -2568,103 +2504,6 @@ impl ProviderService {
         endpoint
             .call_core("chat.send", Some(g2a_sid), chat_payload)
             .is_ok()
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    fn compose_epoch_memories(
-        &self,
-        arc_s: &Arc<Mutex<ProviderSession>>,
-        namespace: &str,
-        epoch: u64,
-        cur_context: &Value,
-        prior_command_outcomes: &[Value],
-        goal_memory_ids: &HashSet<i64>,
-        memory_query: Option<&str>,
-    ) -> Vec<String> {
-        self.compose_epoch_memories_ranked(
-            arc_s,
-            namespace,
-            epoch,
-            cur_context,
-            prior_command_outcomes,
-            goal_memory_ids,
-            memory_query,
-            MemoryRanking::Local,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn compose_epoch_memories_ranked(
-        &self,
-        arc_s: &Arc<Mutex<ProviderSession>>,
-        namespace: &str,
-        epoch: u64,
-        cur_context: &Value,
-        prior_command_outcomes: &[Value],
-        goal_memory_ids: &HashSet<i64>,
-        memory_query: Option<&str>,
-        ranking: MemoryRanking<'_, '_>,
-    ) -> Vec<String> {
-        let timelines = extract_allowed_timeline_tags(cur_context);
-        let (candidates, refreshes) = memory_refresh::split(self.store.recall_excluding_outcomes(
-            namespace,
-            epoch,
-            &timelines,
-            MEMORY_HISTORY_LIMIT,
-            Some(goal_memory_ids),
-        ));
-        // Only current projected state can ground references; never assistant
-        // prose, older context, or a hidden state field. It stays local.
-        let state_query = memory_input::state_query(cur_context);
-        let mut out = match memory_query {
-            Some(command) => {
-                memory_recall::select_ranked(candidates, command, &state_query, ranking)
-            }
-            None => {
-                memory_recall::select_ranked(candidates, &state_query, "", MemoryRanking::Local)
-            }
-        };
-        let mut hot_refreshes = VecDeque::new();
-        if let Ok(s) = arc_s.lock() {
-            if epoch == 0 || s.memory_epoch == 0 || s.memory_epoch == epoch {
-                for obs in s.epoch_observations.iter().rev().take(20).rev() {
-                    let serialized = obs.to_string();
-                    if !out.contains(&serialized) {
-                        out.push(serialized);
-                    }
-                }
-                if let Some(dialogue) = s.recall_dialogue(epoch) {
-                    out.push(dialogue);
-                }
-                if memory_query.is_some() && s.memory_epoch == epoch {
-                    hot_refreshes.clone_from(&s.epoch_refreshes);
-                }
-            }
-        }
-        if let Some(command) = memory_query {
-            out.extend(memory_refresh::select(
-                hot_refreshes
-                    .into_iter()
-                    .rev()
-                    .chain(refreshes.into_iter().rev()),
-                command,
-            ));
-        }
-        for po in prior_command_outcomes.iter().rev().take(24).rev() {
-            out.push(
-                json!({
-                    "prior_command_step": {
-                        "m": po["method_id"],
-                        "args": po["args"],
-                        "st": po["state"],
-                        "eff": po["effect_summary"],
-                    }
-                })
-                .to_string(),
-            );
-        }
-        out
     }
 
     fn capture_passive_observation(&self, s: &mut ProviderSession, ctx: &Value) {
@@ -3623,12 +3462,20 @@ mod tests {
     #[test]
     fn dialogue_recall_is_same_epoch_bounded_and_clear_fenced() {
         let mut s = make_session("fixture", 0, now_ms());
-        s.commit_dialogue(1, 2, 0, "old generation", "completed", "answer");
-        s.commit_dialogue(0, 0, 0, "unknown epoch", "completed", "answer");
-        s.commit_dialogue(0, 2, 0, "ack only", "completed", "⚡ ack");
+        s.commit_dialogue(1, 2, 0, "old generation", "completed", "answer", None);
+        s.commit_dialogue(0, 0, 0, "unknown epoch", "completed", "answer", None);
+        s.commit_dialogue(0, 2, 0, "ack only", "completed", "⚡ ack", None);
         assert!(s.recall_dialogue(2).is_none());
         for n in 0..7 {
-            s.commit_dialogue(0, 2, 0, &format!("request {n}"), "completed", "answer");
+            s.commit_dialogue(
+                0,
+                2,
+                0,
+                &format!("request {n}"),
+                "completed",
+                "answer",
+                None,
+            );
         }
         assert_eq!(s.dialogue_turns.len(), 6);
         assert!(s.recall_dialogue(3).is_none());
@@ -3637,13 +3484,29 @@ mod tests {
         assert_eq!(decoded["prior_dialogue"].as_array().unwrap().len(), 3);
         assert_eq!(decoded["prior_dialogue"][0]["objective"], "request 4");
         assert_eq!(decoded["prior_dialogue"][2]["delivered_reply"], "answer");
-        s.commit_dialogue(0, 2, 0, &"测".repeat(900), "completed", &"\0".repeat(900));
+        s.commit_dialogue(
+            0,
+            2,
+            0,
+            &"测".repeat(900),
+            "completed",
+            &"\0".repeat(900),
+            None,
+        );
         assert!(s.recall_dialogue(2).unwrap().len() <= 1024);
         s.clear_epoch_memory();
-        s.commit_dialogue(0, 2, 0, "before clear", "completed", "answer");
+        s.commit_dialogue(0, 2, 0, "before clear", "completed", "answer", None);
         assert!(s.recall_dialogue(2).is_none());
         s.state = "closed".into();
-        s.commit_dialogue(0, 2, s.dialogue_reset, "after close", "completed", "answer");
+        s.commit_dialogue(
+            0,
+            2,
+            s.dialogue_reset,
+            "after close",
+            "completed",
+            "answer",
+            None,
+        );
         assert!(s.recall_dialogue(2).is_none());
     }
 

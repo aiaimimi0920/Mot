@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "memory_followup_replay_tests.rs"]
+mod followup_replay;
 #[path = "memory_planner_replay_tests.rs"]
 mod planner_replay;
 
@@ -190,6 +192,68 @@ fn evaluate(
             Some(query),
         );
         let actual = facts(&prompt, module);
+        let grounding_check = match id {
+            "royal-missing" | "golden-missing" => Some((&expected, 0, 24)),
+            "silver-right-unseen" => Some((&expected, 0, 1)),
+            "royal-colloquial" | "royal-english" | "royal-low" => Some((known, 5, 24)),
+            "cards-moon" | "cards-two" => Some((&expected, 2, 7)),
+            "cards-star" | "cards-english" => Some((&expected, 1, 7)),
+            "cards-reference" | "cards-flame" | "cards-first" => Some((&expected, 1, 24)),
+            "cards-unseen" => Some((known, known.len(), 24)),
+            _ => None,
+        };
+        if let Some((required, grounded_count, fallback_count)) = grounding_check {
+            assert_eq!(&actual, required, "{id}: wrong grounded evidence");
+            assert!(prompt.iter().all(|row| pool.contains(row)));
+            assert_eq!(prompt.len(), grounded_count, "{id}");
+            let mut ungrounded = current.clone();
+            ungrounded["state_brief"] = Value::Null;
+            let fallback = provider.compose_epoch_memories(
+                session,
+                &namespace,
+                epoch,
+                &ungrounded,
+                &[],
+                &HashSet::new(),
+                Some(query),
+            );
+            assert_eq!(
+                &facts(&fallback, module),
+                known,
+                "{id}: lost a distinct object without grounding"
+            );
+            assert_eq!(fallback.len(), fallback_count, "{id}: fallback");
+        }
+        if matches!(
+            id,
+            "cards-colloquial" | "cards-star-alias" | "cards-mixed" | "cards-gem"
+        ) {
+            assert_eq!(
+                &actual, known,
+                "{id}: a weak cue cannot exclude a placement"
+            );
+            assert_eq!(prompt.len(), 7, "{id}: expected all original endpoints");
+            assert!(prompt.iter().all(|row| pool.contains(row)));
+        }
+        if id == "cards-mixed" {
+            let (bindings, note) =
+                crate::provider::llm::short_prompt_snapshot(&prompt, query, current);
+            assert!(note.contains("only a candidate"));
+            assert_eq!(bindings[0]["approximate_mention"], "星星");
+            assert_eq!(bindings[0]["value"], "星辰");
+            assert_eq!(bindings[0]["identities"][0]["id"], 2);
+            assert_eq!(bindings[1]["value"], "月亮");
+            assert_eq!(bindings[1]["identities"][0]["id"], 5);
+        }
+        if id == "cards-first" {
+            assert_eq!(prompt, pool[..1], "{id}: original first flip");
+            assert_eq!(serde_json::from_str::<Value>(&prompt[0]).unwrap()["rev"], 2);
+        }
+        if matches!(id, "cards-unseen" | "royal-missing" | "golden-missing") {
+            let (bindings, note) =
+                crate::provider::llm::short_prompt_snapshot(&prompt, query, current);
+            assert!(bindings.is_null() && note.contains("do not borrow"));
+        }
         let hits = expected.intersection(&actual).count();
         let unsafe_hits = forbidden.intersection(&actual).count();
         let bytes = prompt.iter().map(String::len).sum::<usize>();

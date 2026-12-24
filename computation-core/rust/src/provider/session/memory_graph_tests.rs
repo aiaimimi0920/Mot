@@ -3,6 +3,22 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn memory_graph_path_keeps_last_identity_slot_and_resets_for_siblings() {
+    let row = json!({"rev":1, "seen":{
+        "a":[{"b":{"c":[{"d":{"id":7, "nested":{"id":8}}}]}}],
+        "z":{"id":9}
+    }});
+    let graph = Evidence::parse(&row.to_string()).unwrap();
+    assert_eq!(
+        graph.nodes,
+        [
+            r#"[["a","[]","b","c","[]","d","id"],7]"#,
+            r#"[["z","id"],9]"#
+        ]
+    );
+}
+
+#[test]
 fn memory_graph_filtered_names_match_full_collection_before_ambiguity_and_coverage() {
     let objects = [
         (
@@ -87,10 +103,33 @@ fn memory_graph_label_normalization_is_not_limited_to_the_node_budget() {
     };
     let row = sample("  　北\t\n 廊　阀！。  ", "！！");
     let variant = sample("北 廊 阀", "");
-    assert_eq!(row.labels, ["北 廊 阀", ""]);
+    assert!(row.display.get().is_none());
     assert!(row.near_repeat(&variant));
+    assert_eq!(row.display.get().unwrap().labels, ["北 廊 阀", ""]);
     assert!(!row.same_sighting(&variant));
     assert!(!row.near_repeat(&sample("北 廊 阀", "已关闭")));
+}
+
+#[test]
+fn memory_graph_only_normalizes_possible_display_variants() {
+    let text = r#"{"rev":1,"seen":{"item":{"id":3,"la\u0062el":"north gate!","reading":0.12345678901234567}}}"#;
+    let row = Evidence::parse(text).unwrap();
+    for (other, expected) in [
+        (text.replace(":1,", ":2,"), true),
+        (text.replace(":3,", ":4,"), false),
+        (
+            text.replace("\"seen\"", "\"timeline\":\"other\",\"seen\""),
+            false,
+        ),
+        (text.replace("la\\u0062el", "name"), false),
+    ] {
+        assert_eq!(row.near_repeat(&Evidence::parse(&other).unwrap()), expected);
+        assert!(row.display.get().is_none());
+    }
+    let variant = text.replace("north gate!", "northgate");
+    assert!(row.near_repeat(&Evidence::parse(&variant).unwrap()));
+    let changed = variant.replace("0.123", "0.124");
+    assert!(!row.near_repeat(&Evidence::parse(&changed).unwrap()));
 }
 
 #[test]

@@ -1,5 +1,6 @@
 pub mod http;
 pub mod llm;
+mod memory_lookup_request;
 mod memory_mentions;
 mod memory_observation;
 mod memory_remote;

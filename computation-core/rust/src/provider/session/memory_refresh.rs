@@ -8,16 +8,19 @@ use std::collections::{HashMap, HashSet};
 const MAX_RECORDS: usize = 4;
 const MAX_BYTES: usize = 2 * 1024;
 
-pub(super) fn split(records: Vec<String>) -> (Vec<String>, Vec<Value>) {
-    let mut primary = Vec::new();
+pub(super) fn split(mut records: Vec<String>) -> (Vec<String>, Vec<Value>) {
+    // Usually all records are primary. Keep their allocation and order even
+    // when an ambiguous question falls back to ranking the whole history.
     let mut refresh = Vec::new();
-    for row in records {
-        match entity_refresh(&row) {
-            Some(value) => refresh.push(value),
-            None => primary.push(row),
+    records.retain(|row| {
+        if let Some(value) = entity_refresh(row) {
+            refresh.push(value);
+            false
+        } else {
+            true
         }
-    }
-    (primary, refresh)
+    });
+    (records, refresh)
 }
 
 fn collect_ids<'a>(value: &'a Value, ids: &mut HashMap<&'a str, String>) {

@@ -30,8 +30,15 @@ fn chinese_digit(text: &str) -> Option<u64> {
 
 pub(super) fn numbered(text: &str) -> Option<(u64, &str)> {
     let (digits, noun) = text.strip_prefix('第').unwrap_or(text).split_once('号')?;
+    if noun.contains('号') {
+        return None;
+    }
+    Some((positive_number(digits)?, noun))
+}
+
+fn positive_number(digits: &str) -> Option<u64> {
     let digits = digits.trim();
-    if digits.is_empty() || digits.starts_with(['0', '０']) || noun.contains('号') {
+    if digits.is_empty() || digits.starts_with(['0', '０']) {
         return None;
     }
     let id = if let Some((tens, units)) = digits.split_once('十') {
@@ -58,7 +65,7 @@ pub(super) fn numbered(text: &str) -> Option<(u64, &str)> {
             n.checked_mul(10)?.checked_add(digit)
         })?
     };
-    Some((id, noun))
+    Some(id)
 }
 
 fn single_noun(noun: &str) -> bool {
@@ -115,6 +122,41 @@ fn pair(subject: &str) -> Option<Lookup<'_>> {
     }
     let (a, b) = subject.split_once(['和', '与'])?;
     Some(Lookup::Pair(target(a)?, target(b)?))
+}
+
+#[path = "memory_epoch_pair.rs"]
+mod epoch_pair;
+pub(super) use epoch_pair::{endpoint_question, Comparison, EpochReadings, Span, Statistic};
+
+// Only the latest sighting of each target. Event order, changes and the
+// earliest sighting cannot be established from a bounded history window.
+pub(super) fn latest_pair(query: &str) -> Option<(Target<'_>, Target<'_>)> {
+    if query.len() > 120 || !query.contains('最') {
+        return None;
+    }
+    let q = question_body(query.trim())?;
+    let stem = field(without(
+        q,
+        &["分别是多少", "各是多少", "分别多少", "各多少"],
+    )?)?;
+    let subject = without(
+        stem,
+        &[
+            "最后一次看到的",
+            "最近一次看到的",
+            "最后看到的",
+            "最后一次的",
+            "最近一次的",
+            "最后一次",
+            "最近一次",
+            "最新的",
+            "最新",
+        ],
+    )?;
+    let Lookup::Pair(a, b) = pair(subject.strip_suffix('的').unwrap_or(subject))? else {
+        return None;
+    };
+    Some((a, b))
 }
 
 // A complete request for two historical values need not end in a question
@@ -202,6 +244,148 @@ fn question_body(text: &str) -> Option<&str> {
         }
     }
     Some(question)
+}
+
+// A display ordinal is not an event ordinal. Only the public collection can
+// establish that its display order and its labels both agree with this number.
+pub(super) fn number_question(query: &str) -> Option<(u64, &str)> {
+    if query.len() > 120 || !query.contains(['第', '号']) {
+        return None;
+    }
+    let text = query.trim();
+    let q = question_body(text).or_else(|| {
+        let (body, tail) = text.split_once(['？', '?'])?;
+        let tail = tail.strip_suffix('。').unwrap_or(tail);
+        let format = tail
+            .strip_prefix("不执行动作，")
+            .or_else(|| tail.strip_prefix("不要操作，"))?;
+        matches!(format, "只答金额数字或未知" | "只答读数或未知").then_some(body)
+    })?;
+    let recall = q.strip_prefix("还记得").or_else(|| q.strip_prefix("记得"));
+    let q = recall.unwrap_or(q);
+    let q = ["这里", "这个房间", "这间房", "本房间"]
+        .iter()
+        .find_map(|p| q.strip_prefix(p))
+        .unwrap_or(q);
+    let subject = if let Some(s) = q.strip_suffix("里有什么") {
+        s
+    } else {
+        let stem = without(q, &["是多少", "是什么", "多少"])
+            .or_else(|| recall.and_then(|_| q.strip_suffix('吗')))?;
+        let stem = field(stem)?;
+        without(stem, &["过去的", "以前的", "过去", "以前", "的"])?
+    };
+    let (number, noun) = display_number(subject)?;
+    (!noun.is_empty()).then_some((number, noun))
+}
+
+fn display_number(subject: &str) -> Option<(u64, &str)> {
+    let (number, noun) = if subject.contains('号') {
+        numbered(subject)?
+    } else {
+        let (digits, noun) = subject
+            .strip_prefix('第')?
+            .split_once(['只', '个', '台', '件'])?;
+        (positive_number(digits)?, noun)
+    };
+    (single_noun(noun) && !noun.contains(['第', '次', '再', '先', '后', '开', '选']))
+        .then_some((number, noun))
+}
+
+pub(super) enum Followup<'a> {
+    Number(u64, &'a str),
+    Side(&'static str),
+    Other,
+}
+
+pub(super) fn followup(query: &str) -> Option<Followup<'_>> {
+    if query.len() > 120 || !query.contains('呢') {
+        return None;
+    }
+    let subject = question_body(query.trim())?.strip_suffix('呢')?;
+    let subject = subject.strip_prefix('那').unwrap_or(subject);
+    if matches!(subject, "另一个" | "另一台" | "另一只" | "另一件") {
+        return Some(Followup::Other);
+    }
+    let side = subject.strip_suffix('的').unwrap_or(subject);
+    if let Some(Target::Position(pos, None)) = target(side) {
+        return Some(Followup::Side(pos));
+    }
+    let (id, noun) = display_number(subject)?;
+    Some(Followup::Number(id, noun))
+}
+
+// Only explicitly addressed location questions, never a relative location
+// such as "二号右边" or a yes/no question containing a suggested answer.
+pub(super) fn position_question(query: &str) -> Option<(&'static str, Option<Noun<'_>>)> {
+    if query.len() > 120 || !(query.is_ascii() || query.contains(['左', '中', '右'])) {
+        return None;
+    }
+    let q = question_body(query.trim())?;
+    let location = if let Some(subject) = q.strip_suffix("里确认过多少") {
+        target(subject)?
+    } else {
+        let Lookup::One {
+            target,
+            compact: true,
+        } = parse(query)?
+        else {
+            return None;
+        };
+        target
+    };
+    match location {
+        Target::Position(pos, noun) => Some((pos, noun)),
+        _ => None,
+    }
+}
+
+// A comparison can compact repeats for *all* members, never bind a synonym
+// to an identity. Counts, ordered events and follow-up actions are not values.
+pub(super) fn value_comparison(query: &str) -> bool {
+    if query.len() > 120 {
+        return false;
+    }
+    let Some((q, tail)) = query.trim().split_once(['？', '?']) else {
+        return false;
+    };
+    if !matches!(tail, "" | "只对比以前探过的" | "只对比看过的" | "不要操作") {
+        return false;
+    }
+    if q.is_ascii() {
+        let lower = q.to_ascii_lowercase();
+        let Some((noun, rest)) = lower.strip_prefix("which ").and_then(|s| s.split_once(' '))
+        else {
+            return false;
+        };
+        let Some((order, metric)) = rest
+            .strip_prefix("had the ")
+            .and_then(|s| s.split_once(' '))
+        else {
+            return false;
+        };
+        return !noun.is_empty()
+            && noun.bytes().all(|c| c.is_ascii_alphabetic())
+            && matches!(
+                order,
+                "highest" | "lowest" | "greatest" | "smallest" | "largest"
+            )
+            && matches!(
+                metric,
+                "payout" | "price" | "reward" | "value" | "reading" | "score"
+            );
+    }
+    let words = ["最值钱", "最便宜", "最贵", "最亏", "最划算"];
+    if let Some(adj) = q.strip_suffix("的是哪个") {
+        return words.contains(&adj);
+    }
+    without(q, &words)
+        .and_then(|s| s.strip_prefix('哪')?.strip_prefix(['个', '台', '只', '件']))
+        .is_some_and(|noun| {
+            (1..=4).contains(&noun.chars().count())
+                && single_noun(noun)
+                && !noun.contains(['次', '第', '再', '开', '选', '先', '后'])
+        })
 }
 
 pub(super) fn parse(query: &str) -> Option<Lookup<'_>> {

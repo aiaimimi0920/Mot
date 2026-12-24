@@ -1,16 +1,19 @@
 use crate::provider::{now_ms, UsageMetrics};
 use g2a_origin::jcs;
 use rusqlite::{params, Connection};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
 mod memory_retention;
 mod settlement;
+mod timeline;
 pub(super) use settlement::DesktopBilling;
 
 pub(super) const MEMORY_HISTORY_LIMIT: usize = 384;
+const HISTORY_WINDOW: &str = "SELECT content, epoch, timeline_tag, id, kind FROM provider_memories
+             WHERE namespace = ?1 ORDER BY id DESC LIMIT ?2";
 
 pub struct ProviderStore {
     conn: Mutex<Connection>,
@@ -229,6 +232,43 @@ impl ProviderStore {
         self.recall_excluding_outcomes(namespace, current_epoch, allowed_timelines, limit, None)
     }
 
+    // Unlike general recall, an epoch pair cannot be taken from a previous
+    // visit, a tag-rewritten record or a best-effort partial query. The caller
+    // also checks the raw envelopes and the live session's observation count.
+    pub(super) fn epoch_sightings(
+        &self,
+        namespace: &str,
+        epoch: u64,
+        tag: &str,
+        max_sightings: usize,
+    ) -> Option<Vec<String>> {
+        let guard = self.conn.lock().ok()?;
+        let mut stmt = guard.prepare_cached(HISTORY_WINDOW).ok()?;
+        let mut rows = stmt
+            .query(params![namespace, MEMORY_HISTORY_LIMIT as i64])
+            .ok()?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().ok()? {
+            if row.get::<_, i64>(1).ok()? as u64 != epoch {
+                continue;
+            }
+            match row.get_ref(4).ok()?.as_str().ok()? {
+                "outcome" | "episodic" => continue,
+                "passive" if row.get_ref(2).ok()?.as_str().ok()? == tag => {
+                    out.push(row.get::<_, String>(0).ok()?);
+                    // Count only actual sightings. Notes and older epochs
+                    // cannot displace a sighting within the bounded scan.
+                    if out.len() == max_sightings {
+                        break;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        out.reverse();
+        Some(out)
+    }
+
     pub(super) fn recall_excluding_outcomes(
         &self,
         namespace: &str,
@@ -244,15 +284,12 @@ impl ProviderStore {
         let Ok(guard) = self.conn.lock() else {
             return Vec::new();
         };
-        let Ok(mut stmt) = guard.prepare_cached(
-            "SELECT content, epoch, timeline_tag, id, kind FROM provider_memories
-             WHERE namespace = ?1
-             ORDER BY id DESC LIMIT ?2",
-        ) else {
+        let Ok(mut stmt) = guard.prepare_cached(HISTORY_WINDOW) else {
             return Vec::new();
         };
         // Scan the bounded history, not just `limit` raw rows: a disallowed
         // timeline or an already-injected outcome must not consume a slot.
+        let mut tags = timeline::ValidatedTags::default();
         let Ok(rows) = stmt.query_map(params![namespace, MEMORY_HISTORY_LIMIT as i64], |r| {
             let ep = r.get::<_, i64>(1)? as u64;
             let tag = r.get_ref(2)?.as_str()?;
@@ -288,7 +325,7 @@ impl ProviderStore {
             } else if tag.is_empty() {
                 content.to_owned()
             } else {
-                with_timeline(content, tag)
+                tags.attach(content, tag)
             }))
         }) else {
             return Vec::new();
@@ -405,154 +442,6 @@ pub(super) fn is_assistant_memory_note(record: &str) -> bool {
     record.starts_with(r#"{"assistant_note":"#)
 }
 
-fn scan_plain_str(b: &[u8], start: usize) -> Option<(&[u8], usize)> {
-    if b.get(start) != Some(&b'"') {
-        return None;
-    }
-    let mut i = start + 1;
-    while i < b.len() {
-        if b[i] == b'"' {
-            return Some((&b[start + 1..i], i + 1));
-        }
-        i += 1;
-    }
-    None
-}
-
-fn scan_canonical_json(b: &[u8], start: usize, depth: usize) -> Option<usize> {
-    if depth > 16 || start >= b.len() {
-        return None;
-    }
-    match b[start] {
-        b'{' => {
-            if b.get(start + 1) == Some(&b'}') {
-                return (depth > 0).then_some(start + 2);
-            }
-            let mut pos = start + 1;
-            let mut prev_key: Option<&[u8]> = None;
-            loop {
-                let (key, after_key) = scan_plain_str(b, pos)?;
-                if prev_key.is_some_and(|prev| prev >= key) {
-                    return None;
-                }
-                if depth == 0 && key >= b"timeline".as_slice() {
-                    return None;
-                }
-                prev_key = Some(key);
-                if b.get(after_key) != Some(&b':') {
-                    return None;
-                }
-                pos = scan_canonical_json(b, after_key + 1, depth + 1)?;
-                match b.get(pos)? {
-                    b',' => {
-                        pos += 1;
-                        if b.get(pos) != Some(&b'"') {
-                            return None;
-                        }
-                    }
-                    b'}' => return Some(pos + 1),
-                    _ => return None,
-                }
-            }
-        }
-        b'[' => {
-            if b.get(start + 1) == Some(&b']') {
-                return Some(start + 2);
-            }
-            let mut pos = start + 1;
-            loop {
-                pos = scan_canonical_json(b, pos, depth + 1)?;
-                match b.get(pos)? {
-                    b',' => {
-                        pos += 1;
-                        if b.get(pos) == Some(&b']') {
-                            return None;
-                        }
-                    }
-                    b']' => return Some(pos + 1),
-                    _ => return None,
-                }
-            }
-        }
-        b'"' => scan_plain_str(b, start).map(|(_, next)| next),
-        b't' => b[start..].starts_with(b"true").then_some(start + 4),
-        b'f' => b[start..].starts_with(b"false").then_some(start + 5),
-        b'n' => b[start..].starts_with(b"null").then_some(start + 4),
-        b'-' | b'0'..=b'9' => {
-            let mut pos = start;
-            let neg = b[pos] == b'-';
-            if neg {
-                pos += 1;
-            }
-            let first = *b.get(pos)?;
-            if first == b'0' {
-                if neg {
-                    return None;
-                }
-                pos += 1;
-            } else if first.is_ascii_digit() {
-                let digit_start = pos;
-                while pos < b.len() && b[pos].is_ascii_digit() {
-                    pos += 1;
-                }
-                if pos - digit_start > 18 {
-                    return None;
-                }
-            } else {
-                return None;
-            }
-            if b.get(pos)
-                .is_some_and(|c| c.is_ascii_digit() || matches!(*c, b'.' | b'e' | b'E'))
-            {
-                return None;
-            }
-            Some(pos)
-        }
-        _ => None,
-    }
-}
-
-fn can_append_timeline_in_place(b: &[u8]) -> bool {
-    b.len() >= 4
-        && b[0] == b'{'
-        && b[b.len() - 1] == b'}'
-        && !b.iter().any(|&c| c < 0x20 || c == b'\\')
-        && scan_canonical_json(b, 0, 0) == Some(b.len())
-}
-
-fn with_timeline(content: &str, tag: &str) -> String {
-    if tag.is_empty() {
-        return content.to_owned();
-    }
-    if !content.trim_start().starts_with('{') {
-        #[derive(serde::Serialize)]
-        struct TextNote<'a> {
-            text: &'a str,
-            timeline: &'a str,
-        }
-        return serde_json::to_string(&TextNote {
-            text: content,
-            timeline: tag,
-        })
-        .expect("serializable text note");
-    }
-    let bytes = content.as_bytes();
-    if can_append_timeline_in_place(bytes) {
-        let mut out = Vec::with_capacity(bytes.len() + tag.len() + 16);
-        out.extend_from_slice(&bytes[..bytes.len() - 1]);
-        out.extend_from_slice(br#","timeline":"#);
-        serde_json::to_writer(&mut out, tag).expect("serializable timeline tag");
-        out.push(b'}');
-        return String::from_utf8(out).expect("valid UTF-8 timeline JSON");
-    }
-    let mut observation = match serde_json::from_str::<Value>(content) {
-        Ok(value @ Value::Object(_)) => value,
-        _ => json!({"text": content}),
-    };
-    observation["timeline"] = json!(tag);
-    observation.to_string()
-}
-
 #[cfg(test)]
 #[test]
 fn recall_omits_only_outcomes_persisted_by_the_current_goal() {
@@ -586,178 +475,4 @@ fn recall_omits_only_outcomes_persisted_by_the_current_goal() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cached_statements_preserve_usage_and_recall_contracts() {
-        let store = ProviderStore::open(":memory:").unwrap();
-        let last = MEMORY_HISTORY_LIMIT + 3;
-        for i in 0..=last {
-            let (epoch, tag) = if i == last - 1 {
-                (2, "shared")
-            } else {
-                (1, "")
-            };
-            store
-                .append_memory_for_epoch_and_timeline(
-                    "ns",
-                    "tenant",
-                    "user",
-                    "slot",
-                    epoch,
-                    tag,
-                    "seen",
-                    &format!("entry-{i}"),
-                )
-                .unwrap();
-        }
-        let recent = store.recall_recent("ns", last + 1);
-        assert_eq!(recent.len(), MEMORY_HISTORY_LIMIT);
-        assert_eq!(recent.first().unwrap(), "entry-4");
-        assert_eq!(
-            store.recall_for_epoch("ns", 1, 2),
-            [format!("entry-{}", last - 2), format!("entry-{last}")]
-        );
-        assert_eq!(
-            store.recall_for_epoch_and_timelines("ns", 1, &["shared".into()], 2),
-            [
-                format!(r#"{{"text":"entry-{}","timeline":"shared"}}"#, last - 1),
-                format!("entry-{last}")
-            ],
-        );
-        assert!(store.recall_recent("other", 2).is_empty());
-
-        let usage = UsageMetrics {
-            billable_calls: 1,
-            prompt_tokens: 60,
-            completion_tokens: 40,
-            total_tokens: 100,
-            ..Default::default()
-        };
-        store.record_usage("tenant", &usage);
-        store.record_usage("other", &usage);
-        store.record_usage("tenant", &usage);
-        store.record_usage("tenant", &UsageMetrics::default());
-        assert_eq!(store.tenant_usage_totals("tenant"), (2, 120, 80, 200));
-        let conn = store.conn.lock().unwrap();
-        for (pragma, expected) in [
-            ("temp_store", 2),
-            ("busy_timeout", 5000),
-            ("synchronous", 1),
-        ] {
-            let actual: i64 = conn.pragma_query_value(None, pragma, |r| r.get(0)).unwrap();
-            assert_eq!(actual, expected, "{pragma}");
-        }
-    }
-
-    #[test]
-    fn tagged_epoch_zero_memories_require_the_allowed_timeline() {
-        let store = ProviderStore::open(":memory:").unwrap();
-        store
-            .append_memory("ns", "tenant", "user", "slot", "seen", "legacy")
-            .unwrap();
-        store
-            .append_memory_for_epoch_and_timeline(
-                "ns",
-                "tenant",
-                "user",
-                "slot",
-                0,
-                "side-route",
-                "passive",
-                "hidden clue",
-            )
-            .unwrap();
-        assert_eq!(store.recall_for_epoch("ns", 0, 8), ["legacy"]);
-        assert_eq!(store.recall_for_epoch("ns", 7, 8), ["legacy"]);
-        assert_eq!(
-            store.recall_for_epoch_and_timelines("ns", 7, &["main-route".into()], 8),
-            ["legacy"]
-        );
-        let allowed = store.recall_for_epoch_and_timelines("ns", 7, &["side-route".into()], 8);
-        assert_eq!(allowed.len(), 2);
-        assert!(allowed[1].contains("hidden clue"));
-    }
-
-    #[test]
-    fn with_timeline_fast_path_matches_serde_value_across_edge_cases() {
-        let ref_with_timeline = |content: &str, tag: &str| -> String {
-            if tag.is_empty() {
-                return content.to_owned();
-            }
-            let mut observation = match serde_json::from_str::<Value>(content) {
-                Ok(value @ Value::Object(_)) => value,
-                _ => json!({"text": content}),
-            };
-            observation["timeline"] = json!(tag);
-            observation.to_string()
-        };
-        let cases = [
-            r#"{"rev":12,"seen":{"gate":"琥珀舱门","status":"locked"}}"#,
-            r#"{"entity_refresh":true,"rev":7,"seen":{"items":[1,2,true,false,null,-5,0]}}"#,
-            r#"{"rev":1,"seen":{"note":"a\"b\\c\nd"}}"#,
-            r#"{"rev":1,"timeline":"old"}"#,
-            r#"{"rev":1,"z_last":9}"#,
-            r#"{"b":1,"a":2}"#,
-            r#"{"a":1,"a":2}"#,
-            r#"{"a":-0,"b":1.50}"#,
-            r#"{ "rev": 1 }"#,
-            r#"{}"#,
-            r#"[1,2,3]"#,
-            "plain text clue",
-        ];
-        assert!(can_append_timeline_in_place(cases[0].as_bytes()));
-        assert!(can_append_timeline_in_place(cases[1].as_bytes()));
-        assert!(!can_append_timeline_in_place(cases[2].as_bytes()));
-        assert!(!can_append_timeline_in_place(cases[3].as_bytes()));
-        assert!(!can_append_timeline_in_place(cases[4].as_bytes()));
-        for tag in ["", "main", "支线\"A\\B"] {
-            for sample in cases {
-                assert_eq!(
-                    with_timeline(sample, tag),
-                    ref_with_timeline(sample, tag),
-                    "sample={sample} tag={tag}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "manual paired release benchmark"]
-    fn perf_module_one_sqlite() {
-        let store = ProviderStore::open(":memory:").unwrap();
-        for i in 0..96 {
-            store
-                .append_memory_for_epoch_and_timeline(
-                    "ns",
-                    "tenant",
-                    "user",
-                    "slot",
-                    i % 4,
-                    "public",
-                    "seen",
-                    "observation sample",
-                )
-                .unwrap();
-        }
-        let usage = UsageMetrics {
-            billable_calls: 1,
-            prompt_tokens: 60,
-            completion_tokens: 40,
-            total_tokens: 100,
-            ..Default::default()
-        };
-        let allowed = vec!["active".to_owned()];
-        assert_eq!(
-            store
-                .recall_for_epoch_and_timelines("ns", 1, &allowed, 12)
-                .len(),
-            12
-        );
-        crate::provider::perf::measure("sqlite-usage-and-recall", 3000, || {
-            store.record_usage("tenant", &usage);
-            std::hint::black_box(store.recall_for_epoch_and_timelines("ns", 1, &allowed, 12));
-        });
-    }
-}
+mod tests;

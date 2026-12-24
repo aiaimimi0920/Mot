@@ -84,7 +84,7 @@ fn memory_hybrid_fuzzy_defers_format_variants_but_never_rewrites_facts() {
     let different_label = memory_graph::Evidence::parse(&observation(3, "2号铁箱", 10)).unwrap();
     assert!(!different_label.near_repeat(&b));
     assert_eq!(
-        memory_graph::ranking_representatives(&[Some(a), Some(b), Some(changed)]),
+        memory_graph::ranking_representatives(&[Some(&a), Some(&b), Some(&changed)]),
         [0, 1, 2],
         "display variants may be distinct search terms even when they are fuzzy repeats"
     );

@@ -37,7 +37,12 @@ impl NameQuery {
     // Substring membership is only a necessary condition. Keep ambiguous and
     // nested names for the shared boundary and coverage check in anchors().
     fn candidate(&self, text: &str) -> Option<String> {
-        if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        // Literal Han labels and lowercase ASCII ids need no temporary String
+        // for the common negative check. Other scripts retain full case folding.
+        if text.chars().all(|c| match c {
+            '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' => true,
+            _ => c.is_ascii() && !c.is_ascii_uppercase(),
+        }) {
             return self.0.contains(text).then(|| text.to_owned());
         }
         let lower = text.to_lowercase();

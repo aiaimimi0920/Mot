@@ -1,20 +1,28 @@
 //! A transient evidence graph. Nodes are observed entities, edges point to
 //! records in the current authorized pool; no assertions are inferred or persisted.
 use super::memory_entity_rank::{Name, NameQuery, RecordNames};
-use crate::fx::{FxHashMap, FxHashSet};
+use crate::fx::FxHashMap;
+#[cfg(test)]
+use crate::fx::FxHashSet;
 use crate::provider::memory_observation::{
     observation_borrowed, seen_entity_identity, seen_get, seen_get_mut, SeenVal,
 };
 use crate::provider::store::MEMORY_HISTORY_LIMIT;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 
 pub(super) struct Evidence {
     timeline: String,
     nodes: Vec<String>,
+    exact_seen: String,
+    label_source: Option<Box<str>>,
+    display: OnceCell<DisplayVariant>,
+    names: Vec<Name>,
+}
+
+struct DisplayVariant {
     fingerprint: String,
     labels: Vec<String>,
-    exact_seen_with_labels: Option<String>,
-    names: Vec<Name>,
 }
 
 impl Evidence {
@@ -25,51 +33,68 @@ impl Evidence {
 
     pub(super) fn parse_for(text: &str, query: &NameQuery) -> Option<Self> {
         let (timeline, seen) = observation_borrowed(text)?;
-        Some(Self::from_observation(text.len(), timeline, seen, query))
+        Some(Self::from_observation(text, timeline, seen, query))
     }
 
     pub(super) fn from_observation(
-        size: usize,
+        text: &str,
         timeline: Option<Cow<'_, str>>,
-        mut seen: SeenVal<'_>,
+        seen: SeenVal<'_>,
         query: &NameQuery,
     ) -> Self {
         let (nodes, names) = entities(&seen, query);
-        let mut exact_buf = Vec::with_capacity(size);
+        let mut exact_buf = Vec::with_capacity(text.len());
         serde_json::to_writer(&mut exact_buf, &seen).expect("serializable seen");
         let exact_seen = String::from_utf8(exact_buf).expect("valid UTF-8 seen");
-        let mut labels = Vec::new();
-        if !nodes.is_empty() {
-            extract_labels(&mut seen, &mut labels);
-        }
-        let (fingerprint, exact_seen_with_labels) = if labels.is_empty() {
-            (exact_seen, None)
-        } else {
-            let mut fp_buf = Vec::with_capacity(exact_seen.len());
-            serde_json::to_writer(&mut fp_buf, &seen).expect("serializable seen");
-            (
-                String::from_utf8(fp_buf).expect("valid UTF-8 seen"),
-                Some(exact_seen),
-            )
-        };
+        // Check the canonical key (including escaped input keys), but keep the
+        // original decoder input so numbers are never rounded a second time.
+        let label_source =
+            (!nodes.is_empty() && exact_seen.contains("\"label\":")).then(|| Box::from(text));
         Self {
             timeline: timeline.map_or_else(String::new, Cow::into_owned),
             nodes,
-            fingerprint,
-            labels,
-            exact_seen_with_labels,
+            exact_seen,
+            label_source,
+            display: OnceCell::new(),
             names,
         }
     }
 
+    fn display_variant(&self, source: &str) -> &DisplayVariant {
+        self.display.get_or_init(|| {
+            let (_, mut seen) = observation_borrowed(source).expect("validated observation");
+            let mut labels = Vec::new();
+            extract_labels(&mut seen, &mut labels);
+            let fingerprint = serde_json::to_string(&seen).expect("serializable seen");
+            DisplayVariant {
+                fingerprint,
+                labels,
+            }
+        })
+    }
+
     pub(super) fn near_repeat(&self, other: &Self) -> bool {
-        self.timeline == other.timeline
-            && self.fingerprint == other.fingerprint
-            && self.labels.len() == other.labels.len()
-            && self
+        if self.timeline != other.timeline {
+            return false;
+        }
+        if self.exact_seen == other.exact_seen {
+            return true;
+        }
+        let (Some(a), Some(b)) = (&self.label_source, &other.label_source) else {
+            return false;
+        };
+        // Replacing a display string by null cannot change an identity node,
+        // its path, or the number of nodes visited by the bounded walk.
+        if self.nodes != other.nodes {
+            return false;
+        }
+        let (left, right) = (self.display_variant(a), other.display_variant(b));
+        left.fingerprint == right.fingerprint
+            && left.labels.len() == right.labels.len()
+            && left
                 .labels
                 .iter()
-                .zip(&other.labels)
+                .zip(&right.labels)
                 .all(|(a, b)| near_label(a, b))
     }
 
@@ -88,12 +113,7 @@ impl Evidence {
     pub(super) fn ranking_key(&self) -> (&str, &str) {
         // Wording variants can match different queries; only exactly equal
         // observations in the same timeline share a rank representative.
-        (
-            &self.timeline,
-            self.exact_seen_with_labels
-                .as_deref()
-                .unwrap_or(&self.fingerprint),
-        )
+        (&self.timeline, &self.exact_seen)
     }
 }
 
@@ -161,64 +181,64 @@ fn near_label(a: &str, b: &str) -> bool {
 }
 
 fn entities(seen: &SeenVal<'_>, query: &NameQuery) -> (Vec<String>, Vec<Name>) {
+    // At depth six the identity key itself can still be the seventh segment.
+    // Reuse this path across siblings without allocating a Vec per sighting.
+    const PATH_CAP: usize = 7;
     fn walk<'a>(
         value: &'a SeenVal<'a>,
-        path: &mut Vec<&'a str>,
+        path: &mut [&'a str; PATH_CAP],
+        depth: usize,
         remaining: &mut usize,
         out: &mut Vec<String>,
         names: &mut RecordNames<'_>,
     ) {
-        if *remaining == 0 || path.len() > 6 || out.len() == 12 {
+        if *remaining == 0 || depth == PATH_CAP || out.len() == 12 {
             return;
         }
         *remaining -= 1;
         match value {
             SeenVal::Obj(fields) => {
-                names.collect_seen(fields, path);
+                names.collect_seen(fields, &path[..depth]);
                 for (key, val) in fields {
                     if *remaining == 0 || out.len() == 12 {
                         break;
                     }
-                    path.push(key.as_ref());
+                    path[depth] = key.as_ref();
                     if seen_entity_identity(key.as_ref(), val) {
                         out.push(
-                            serde_json::to_string(&(path.as_slice(), val))
+                            serde_json::to_string(&(&path[..=depth], val))
                                 .expect("serializable entity node"),
                         );
                     }
-                    walk(val, path, remaining, out, names);
-                    path.pop();
+                    walk(val, path, depth + 1, remaining, out, names);
                 }
             }
             // Deltas drop unchanged array elements; identity must not use index.
             SeenVal::Arr(values) => {
-                path.push("[]");
+                path[depth] = "[]";
                 for val in values {
                     if *remaining == 0 || out.len() == 12 {
                         break;
                     }
-                    walk(val, path, remaining, out, names);
+                    walk(val, path, depth + 1, remaining, out, names);
                 }
-                path.pop();
             }
             _ => {}
         }
     }
     let mut out = Vec::new();
     let mut names = query.record();
-    walk(seen, &mut Vec::new(), &mut 96, &mut out, &mut names);
+    walk(seen, &mut [""; PATH_CAP], 0, &mut 96, &mut out, &mut names);
     (out, names.matches)
 }
 
-pub(super) fn ranking_representatives(evidence: &[Option<Evidence>]) -> Vec<usize> {
+// Reference implementation without slot reuse for equivalence tests.
+#[cfg(test)]
+pub(super) fn ranking_representatives(evidence: &[Option<&Evidence>]) -> Vec<usize> {
     let mut keys = FxHashSet::with_capacity_and_hasher(evidence.len(), Default::default());
     let mut representatives: Vec<_> = (0..evidence.len())
         .rev()
-        .filter(|&i| {
-            evidence[i]
-                .as_ref()
-                .is_none_or(|entry| keys.insert(entry.ranking_key()))
-        })
+        .filter(|&i| evidence[i].is_none_or(|entry| keys.insert(entry.ranking_key())))
         .collect();
     representatives.reverse();
     representatives

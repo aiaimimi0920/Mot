@@ -1,5 +1,79 @@
 //! Literal mentions shared by recall anchors and planner evidence bindings.
 
+// Recognize a request for identity, not the identity itself. The description
+// may be a synonym; never turn a failed text match into negative evidence.
+pub(super) fn observed_identity_question(query: &str) -> bool {
+    if query.len() > 192 {
+        return false;
+    }
+    let q = query.trim();
+    let Some(rest) = ["只根据", "只按", "只看"]
+        .iter()
+        .find_map(|p| q.strip_prefix(p))
+    else {
+        return false;
+    };
+    let Some(question) = rest
+        .strip_prefix("已经")
+        .unwrap_or(rest)
+        .strip_prefix("见过的牌，")
+    else {
+        return false;
+    };
+    let Some((body, tail)) = question.split_once(['?', '？']) else {
+        return false;
+    };
+    if !matches!(
+        tail,
+        "" | "不要翻牌，只答编号数字或未知。" | "不要操作，只答编号数字或未知。"
+    ) {
+        return false;
+    }
+    let Some(label) = body
+        .strip_prefix("哪张是")
+        .or_else(|| body.strip_prefix("哪一张是"))
+    else {
+        return false;
+    };
+    let label = label.strip_suffix("图案").unwrap_or(label);
+    (2..=4).contains(&label.chars().count())
+        && label.chars().all(|c| matches!(c, '\u{3400}'..='\u{9fff}'))
+        && !label.contains([
+            '和', '与', '或', '第', '次', '先', '后', '最', '再', '翻', '开', '选', '找', '的',
+            '几', '遍', '回', '过', '被', '又', '曾',
+        ])
+        && !label.contains("出现")
+        && !label.contains("重复")
+}
+
+// Two complete position requests, including an elliptical follow-up. Do not
+// turn a general semicolon, an action or a longer list into an ordered lookup.
+pub(super) fn position_pair(query: &str) -> Option<(&str, &str)> {
+    if query.len() > 192 {
+        return None;
+    }
+    let q = query.trim().strip_suffix(['?', '？'])?;
+    let subject = |s: &str| {
+        (2..=8).contains(&s.chars().count())
+            && s.chars().all(|c| matches!(c, '\u{3400}'..='\u{9fff}'))
+            && !s.contains(['和', '与', '第'])
+    };
+    let suffixes = ["在什么位置", "在哪里", "在哪张", "在哪", "是几号"];
+    let (left, right) = if let Some((first, next)) = q.split_once(['；', ';']) {
+        (
+            suffixes.iter().find_map(|s| first.trim().strip_suffix(s))?,
+            next.trim().strip_suffix('呢')?,
+        )
+    } else {
+        let pair = suffixes.iter().find_map(|s| q.strip_suffix(s))?;
+        pair.strip_suffix("分别")
+            .unwrap_or(pair)
+            .split_once(['和', '与', '、'])?
+    };
+    let (left, right) = (left.trim(), right.trim());
+    (left != right && subject(left) && subject(right)).then_some((left, right))
+}
+
 pub(super) struct IndependentMentions<'a> {
     query: &'a str,
     covering_end: Vec<usize>,

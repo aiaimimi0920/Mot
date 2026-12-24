@@ -13,13 +13,32 @@ use std::collections::HashSet;
 
 #[path = "memory_goal_ranks.rs"]
 mod goal_ranks;
+#[path = "memory_lookup_rows.rs"]
+mod lookup_rows;
 #[path = "memory_note_budget.rs"]
 mod note_budget;
+#[path = "memory_placements.rs"]
+mod placements;
+pub(super) use placements::{compact_placements, focused_placements};
 #[path = "memory_prompt_diversity.rs"]
 mod prompt_diversity;
 #[path = "memory_single_lookup.rs"]
 mod single_lookup;
 pub(super) use goal_ranks::GoalRanks;
+pub(in crate::provider) use single_lookup::observed_series;
+pub(super) use single_lookup::{focused_endpoints, focused_followup, focused_number};
+
+pub(super) struct FocusedRows {
+    pub(super) rows: Vec<String>,
+    pub(super) coverage: Coverage,
+}
+
+pub(super) enum Coverage {
+    Recent,
+    RecentSeries,
+    FullEpoch,
+    NumberedCollection,
+}
 
 #[cfg(test)]
 use memory_rank::{query_terms, tokens};
@@ -136,35 +155,13 @@ fn select_core<V: Into<VectorMatches>>(
     diversify: bool,
 ) -> Vec<String> {
     // Keep the newest exact duplicate, without merging different observations.
-    let start_idx = candidates.len().saturating_sub(MEMORY_HISTORY_LIMIT);
-    let mut keep = [false; MEMORY_HISTORY_LIMIT];
-    let mut kept_count = 0usize;
-    {
-        let mut seen = crate::fx::FxHashSet::with_capacity_and_hasher(
-            candidates.len() - start_idx,
-            Default::default(),
-        );
-        for (offset, text) in candidates[start_idx..].iter().enumerate().rev() {
-            if seen.insert(text.as_str()) {
-                keep[offset] = true;
-                kept_count += 1;
-            }
-        }
-    }
-    let mut records = Vec::with_capacity(kept_count);
-    for (offset, text) in candidates.into_iter().skip(start_idx).enumerate() {
-        if keep[offset] {
-            records.push(text);
-        }
-    }
+    let mut records = lookup_rows::newest_unique(candidates);
     let name_query = NameQuery::new(query);
-    let (evidence, pair_latest) = single_lookup::parse_evidence(&mut records, query, &name_query);
-    let representatives = memory_graph::ranking_representatives(&evidence);
+    let (rows, pair_latest) = single_lookup::parse_evidence(&mut records, query, &name_query);
+    let evidence = rows.view();
+    let representatives = rows.ranking_representatives();
     let rank_len = representatives.len();
-    let graph_evidence: Vec<_> = representatives
-        .iter()
-        .map(|&i| evidence[i].as_ref())
-        .collect();
+    let graph_evidence: Vec<_> = representatives.iter().map(|&i| evidence[i]).collect();
     // Only a live ranker needs a contiguous text slice. Continuations can
     // use the same representative indices and parsed evidence as the graph.
     let narrowed = (rankers.is_some() && rank_len != records.len()).then(|| {
@@ -196,7 +193,7 @@ fn select_core<V: Into<VectorMatches>>(
         let (vectors, order) = previous.replay(
             representatives
                 .iter()
-                .map(|&i| (records[i].as_str(), evidence[i].as_ref())),
+                .map(|&i| (records[i].as_str(), evidence[i])),
         );
         (vectors, order, None)
     } else {
@@ -307,11 +304,8 @@ fn select_core<V: Into<VectorMatches>>(
         // match. Give a few distinct sightings priority over repeats, without
         // assuming they answer the request or displacing ranked unique evidence.
         .chain((0..records.len()).rev().filter_map(|index| {
-            (has_query
-                && evidence[index]
-                    .as_ref()
-                    .is_some_and(memory_graph::Evidence::names_entity))
-            .then_some((index, Priority::DistinctBackfill))
+            (has_query && evidence[index].is_some_and(memory_graph::Evidence::names_entity))
+                .then_some((index, Priority::DistinctBackfill))
         }))
         .chain(ranked.iter().map(|&index| (index, Priority::Fill)))
         // Reclaim all unused budget in recency order, including skipped items.
@@ -348,7 +342,7 @@ fn select_core<V: Into<VectorMatches>>(
         {
             continue;
         }
-        if let Some(entry) = evidence.get(index).and_then(Option::as_ref) {
+        if let Some(entry) = evidence[index] {
             let repeat = selected_evidence.iter().any(|old| entry.near_repeat(old));
             if defer_repeat && repeat {
                 continue;
@@ -393,10 +387,10 @@ fn select_core<V: Into<VectorMatches>>(
                     || !other_head.is_some_and(|other| selected[other])
             }) || selected[head]
                 || is_assistant_memory_note(&records[head])
-                || evidence[head].as_ref().is_some_and(|entry| {
+                || evidence[head].is_some_and(|entry| {
                     (0..records.len())
                         .filter(|&i| selected[i])
-                        .filter_map(|i| evidence[i].as_ref())
+                        .filter_map(|i| evidence[i])
                         .any(|old| entry.near_repeat(old))
                 })
             {
@@ -433,10 +427,10 @@ fn select_core<V: Into<VectorMatches>>(
                     !selected[i]
                         && !is_assistant_memory_note(&records[i])
                         && bytes - records[donor].len() + records[i].len() <= MAX_BYTES
-                        && evidence[i].as_ref().is_none_or(|entry| {
+                        && evidence[i].is_none_or(|entry| {
                             (0..records.len())
                                 .filter(|&j| selected[j])
-                                .filter_map(|j| evidence[j].as_ref())
+                                .filter_map(|j| evidence[j])
                                 .all(|old| !entry.near_repeat(old))
                         })
                 }) {
